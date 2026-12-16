@@ -26,3 +26,33 @@ Host facilities are separate capabilities:
 
 The Git-shaped interpretation and Datalog query views are therefore usable for a
 browser UI even when clone/push and host filesystem projection remain server-side.
+
+## Reading cold snapshots
+
+The existing arities of `geschichte.query` views and `content/info` return
+direct values and require resident indexes. Pass a final `{:sync? false}`
+to compose a partial-CPS read. For example, in a CLJS `async` body with
+`db` bound to one immutable Datahike value, use
+
+```clojure
+(let [conn (atom db)
+      tree (await (query/worktree db {:sync? false}))
+      id   (get-in tree ["notes.txt" :content])]
+  (when id
+    (await (content/consume-range-by-id! conn id 0 12 consume!))))
+```
+
+A list reads metadata. A chunked range validates the manifest and fetches
+only overlapping chunks. Full representations and deltas reconstruct the
+whole file. For a known path use `repo/read` or `repo/read-at` directly to
+avoid listing the tree. `repo/source-view` and `repo/tree` explicitly
+materialize tree metadata. These operations follow platform defaults.
+On the JVM the optional CPS view wraps a direct Datahike query.
+
+The host opens the store, supplies the authorized snapshot and keeps the
+store and reachable commits alive for the entire read. Use a Datahike
+version that awaits cold schema metadata for checkpoint reads and a
+Konserve version that honors IndexedDB binary offsets. A mutable branch
+name can be stale in a frontend-first cache. Resolve the commit ID at
+the authority before reading. Status, log, checkpoint verification, merge
+budgets and mutation paths still need locally available indexes.

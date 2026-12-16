@@ -7,7 +7,8 @@
             [geschichte.budget :as budget]
             [is.simm.partial-cps.async :refer [await]]
             [konserve.core :as k]
-            #?(:cljs [cljs.core.async :as core-async]))
+            [konserve.binary :as binary]
+            [clojure.core.async :as core-async])
   #?(:cljs (:require-macros [geschichte.macros :refer [async+sync]]
                             [is.simm.partial-cps.async :refer [async]]))
   #?(:clj (:require [geschichte.macros :refer [async+sync]]
@@ -127,51 +128,28 @@
                  (.write output scratch 0 n)
                  (recur (+ size n)))))))))
 
-#?(:clj
-   (defn- sync-binary [{:keys [input-stream blob] :as value} {:keys [merge-budget] :as opts}]
-     (cond
-       (bytes/byte-buffer? value) (do (account-read! opts (bytes/length value)) value)
-       (bytes/byte-buffer? input-stream) (do (account-read! opts (bytes/length input-stream)) input-stream)
-       input-stream (if merge-budget (bounded-stream input-stream opts)
-                        (.readAllBytes ^java.io.InputStream input-stream))
-       (bytes/byte-buffer? blob) (do (account-read! opts (bytes/length blob)) blob)
-       :else (throw (ex-info "Unsupported Konserve binary value"
-                             {:value-type (type value)})))))
+(defn- bounded-binary [{:keys [input-stream blob] :as value} opts]
+  (let [handle (or input-stream blob value)]
+    (cond
+      (bytes/byte-buffer? handle)
+      (do (account-read! opts (bytes/length handle)) handle)
 
-#?(:cljs
-   (defn- value-channel [value]
-     (let [out (core-async/promise-chan)]
-       (core-async/put! out value)
-       out)))
+      input-stream
+      #?(:clj (bounded-stream input-stream opts)
+         :cljs (budget/unsupported! (:merge-budget opts) :node-borrowed-stream))
 
-#?(:cljs
-   (defn- stream-channel [stream]
-     (let [out (core-async/promise-chan)
-           chunks (atom [])]
-       (.on ^js stream "data" #(swap! chunks conj %))
-       (.once ^js stream "end"
-              #(core-async/put!
-                out
-                (if (seq @chunks)
-                  (apply bytes/concat-bytes @chunks)
-                  (bytes/empty-bytes))))
-       (.once ^js stream "error" #(core-async/put! out %))
-       out)))
+      :else (throw (ex-info "Unsupported Konserve binary value"
+                            {:value-type (type value)})))))
 
-#?(:cljs
-   (defn- async-binary [{:keys [input-stream blob] :as value} {:keys [merge-budget] :as opts}]
-     (try
-       (cond
-         (bytes/byte-buffer? value) (do (account-read! opts (bytes/length value)) (value-channel value))
-         (bytes/byte-buffer? input-stream) (do (account-read! opts (bytes/length input-stream)) (value-channel input-stream))
-         (bytes/byte-buffer? blob) (do (account-read! opts (bytes/length blob)) (value-channel blob))
-         input-stream (if merge-budget
-                        (budget/unsupported! merge-budget :node-borrowed-stream)
-                        (stream-channel input-stream))
-         :else (value-channel
-                (ex-info "Unsupported Konserve binary value"
-                         {:value-type (type value)})))
-       (catch :default error (value-channel error)))))
+(defn- reader-for [{:keys [merge-budget sync?] :as opts}]
+  (cond
+    (nil? merge-budget) (binary/to-bytes opts)
+    sync? #(bounded-binary % opts)
+    :else (fn [value]
+            (let [out (core-async/promise-chan)]
+              (core-async/put! out (try (bounded-binary value opts)
+                                        (catch #?(:clj Throwable :cljs :default) e e)))
+              out))))
 
 (defn get-bytes
   "Read a binary payload by content ID.
@@ -187,7 +165,6 @@
                     (await
                      (execution/io-result
                       (k/bget (:store (or (:read-db opts) @conn)) id
-                              #?(:clj #(sync-binary % opts)
-                                 :cljs #(async-binary % opts))
+                              (reader-for opts)
                               (dissoc opts :merge-budget :read-db :content-seen :content-depth :byte-limit-metric :read-metric))
                       opts))))))))

@@ -89,15 +89,17 @@
 (defn current-ref [conn]
   (query/current-ref @conn))
 
-(defn- ref-entity [db ref-name]
-  (d/q '[:find (pull ?ref [:db/id :geschichte.ref/name
-                           {:geschichte.ref/target
-                            [:db/id :geschichte.commit/id
-                             :geschichte.commit/snapshot
-                             {:geschichte.commit/parents [:geschichte.commit/id]}]}]) .
-         :in $ ?name
-         :where [?ref :geschichte.ref/name ?name]]
-       db ref-name))
+(defn- ref-entity
+  ([db ref-name] (ref-entity db ref-name nil))
+  ([db ref-name opts]
+   (query/view '[:find (pull ?ref [:db/id :geschichte.ref/name
+                                   {:geschichte.ref/target
+                                    [:db/id :geschichte.commit/id
+                                     :geschichte.commit/snapshot
+                                     {:geschichte.commit/parents [:geschichte.commit/id]}]}]) .
+                 :in $ ?name
+                 :where [?ref :geschichte.ref/name ?name]]
+               [db ref-name] opts)))
 
 (defn head-commit [conn]
   (some-> (ref-entity @conn (current-ref conn)) :geschichte.ref/target))
@@ -105,13 +107,16 @@
 (defn commit-by-id [conn id]
   (query/commit @conn id))
 
-(defn- work-row [db path]
-  (d/q '[:find (pull ?entry [:db/id :geschichte.work/path
-                             :geschichte.work/size :geschichte.work/mode
-                             {:geschichte.work/content
-                              [:geschichte.content/id]}]) .
-         :in $ ?path
-         :where [?entry :geschichte.work/path ?path]] db path))
+(defn- work-row
+  ([db path] (work-row db path nil))
+  ([db path opts]
+   (query/view '[:find (pull ?entry [:db/id :geschichte.work/path
+                                     :geschichte.work/size :geschichte.work/mode
+                                     {:geschichte.work/content
+                                      [:geschichte.content/id]}]) .
+                 :in $ ?path
+                 :where [?entry :geschichte.work/path ?path]]
+               [db path] opts)))
 
 (defn- explicit-directories [db]
   (when (contains? (d/schema db) :geschichte.work-dir/path)
@@ -154,21 +159,26 @@
     :geschichte.work/size size
     :geschichte.work/mode mode}])
 
-(defn- stage-row [db path]
-  (d/q '[:find (pull ?entry [:db/id :geschichte.stage/path
-                             :geschichte.stage/state :geschichte.stage/size
-                             :geschichte.stage/mode
-                             {:geschichte.stage/content
-                              [:geschichte.content/id]}]) .
-         :in $ ?path
-         :where [?entry :geschichte.stage/path ?path]] db path))
+(defn- stage-row
+  ([db path] (stage-row db path nil))
+  ([db path opts]
+   (query/view '[:find (pull ?entry [:db/id :geschichte.stage/path
+                                     :geschichte.stage/state :geschichte.stage/size
+                                     :geschichte.stage/mode
+                                     {:geschichte.stage/content
+                                      [:geschichte.content/id]}]) .
+                 :in $ ?path
+                 :where [?entry :geschichte.stage/path ?path]] [db path] opts)))
 
-(defn- stage-map [db]
+(defn- present-entries [entries]
   (into (sorted-map)
         (keep (fn [[path {:keys [state] :as entry}]]
                 (when (= :present state)
                   [path (dissoc entry :state)])))
-        (query/stage db)))
+        entries))
+
+(defn- stage-map [db]
+  (present-entries (query/stage db)))
 
 (defn- snapshot-db [conn commit]
   (platform-async
@@ -191,9 +201,10 @@
   (platform-async
    (let [db @conn
          commit (cond
-                  (or (nil? source) (= source :head)) (head-commit (atom db))
+                  (or (nil? source) (= source :head)) (let [ref (await (query/current-ref db execution/default-opts))]
+                                                        (:geschichte.ref/target (await (ref-entity db ref execution/default-opts))))
                   (map? source) source
-                  (uuid? source) (query/commit db source))
+                  (uuid? source) (await (query/commit db source execution/default-opts)))
          snapshot (when commit (await (snapshot-db (atom db) commit)))]
      (cond
        (#{:empty :index :worktree} source) {:db db}
@@ -211,9 +222,9 @@
    (let [{:keys [db commit] :as view} (await (resolve-source conn source))]
      (assoc view :tree (cond
                          (= source :empty) {}
-                         (= source :index) (stage-map db)
-                         (= source :worktree) (query/worktree db)
-                         commit (stage-map db)
+                         (= source :worktree) (await (query/worktree db execution/default-opts))
+                         (or (= source :index) commit)
+                         (present-entries (await (query/stage db execution/default-opts)))
                          :else {})))))
 
 (defn index-tree
@@ -328,11 +339,23 @@
   ([conn] (tree conn :head))
   ([conn commit] (tree conn commit)))
 
-(defn read-at [conn commit path]
+(defn- read-path [conn source path]
   (platform-async
-   (let [{:keys [db tree]} (await (source-view conn commit))]
-     (when-let [id (get-in tree [(normalize-path path) :content])]
-       (await (content/read-by-id (atom db) id))))))
+   (let [{:keys [db commit]} (await (resolve-source conn source))
+         path (normalize-path path)
+         id (cond
+              (= :worktree source)
+              (get-in (await (work-row db path execution/default-opts))
+                      [:geschichte.work/content :geschichte.content/id])
+
+              (or commit (= source :index))
+              (let [row (await (stage-row db path execution/default-opts))]
+                (when (= :present (:geschichte.stage/state row))
+                  (get-in row [:geschichte.stage/content :geschichte.content/id]))))]
+     (when id (await (content/read-by-id (atom db) id))))))
+
+(defn read-at [conn commit path]
+  (read-path conn commit path))
 
 (defn write!
   "Write bytes into the working tree through the delta representation layer."
@@ -375,11 +398,7 @@
 (defn read
   "Read working-tree bytes, or nil when absent."
   [conn path]
-  (platform-async
-   (when-let [id (some-> (work-row @conn (normalize-path path))
-                         :geschichte.work/content
-                         :geschichte.content/id)]
-     (await (content/read-by-id conn id)))))
+  (read-path conn :worktree path))
 
 #?(:clj
    (defn copy-to!

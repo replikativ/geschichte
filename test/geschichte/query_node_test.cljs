@@ -3,7 +3,8 @@
             [cljs.test :refer-macros [async deftest is]]
             [datahike.api :as d]
             [geschichte.query :as query]
-            [geschichte.schema :as schema]))
+            [geschichte.schema :as schema]
+            [is.simm.partial-cps.core-async :as bridge]))
 
 (deftest node-datahike-query-views
   (async done
@@ -33,6 +34,13 @@
                  (is (= commit-id (get (query/refs @conn) "refs/heads/main")))
                  (is (= "from node"
                         (:geschichte.commit/message (query/commit @conn commit-id))))
+                 (doseq [view [query/repository query/initialized? query/configuration
+                               query/current-ref query/refs query/commits query/worktree
+                               query/stage query/git-refs query/git-packs
+                               #(apply query/commit %1 commit-id %&)
+                               #(apply query/content %1 commit-id %&)]]
+                   (is (= (view @conn)
+                          (bridge/unwrap-result (<! (bridge/->chan (view @conn {:sync? false})))))))
                  (d/release conn))
                (catch :default error
                  (is false (str "Node Datahike query test failed: " (.-message error))))

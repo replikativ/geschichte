@@ -149,7 +149,7 @@
     (when-not (and (= (d/commit-id db) (d/commit-id child))
                    (= (state db) (state child))
                    (same-checkpoint-roots? (checkpoint-roots db) (checkpoint-roots child))
-                   (= (dissoc (:config db) :branch) (dissoc (:config child) :branch))
+                   (= (query/snapshot-config db) (query/snapshot-config child))
                    (= (branch-key branch) (get-in child [:config :branch])))
       (throw (ex-info "Checkpoint child changed during construction" {:type ::checkpoint-child-changed}))))
   child)

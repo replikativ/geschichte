@@ -68,7 +68,7 @@
                      (assoc-in chunks [(dec (count chunks)) :geschichte.chunk/index] 0)
                      (pop chunks)]]
         (doseq [manifest invalid length [0 1]]
-          (with-redefs [content/content-entity (fn [_ _] (assoc entity :geschichte.content/chunks manifest))
+          (with-redefs [content/content-entity (fn [_ _ _] (assoc entity :geschichte.content/chunks manifest))
                         payload/get-bytes (fn [& _] (throw (AssertionError. "Invalid manifest read a payload")))]
             (is (thrown? clojure.lang.ExceptionInfo (read-range conn id 0 length)))))))))
 
@@ -94,7 +94,7 @@
             id (:content (repo/write! conn "note.txt" value))
             entity (#'content/content-entity @conn id)]
         (is (bytes/same-bytes? (bytes/utf8 "mall") (read-range conn id 1 4)))
-        (with-redefs [content/content-entity (fn [_ _] (update entity :geschichte.content/size inc))]
+        (with-redefs [content/content-entity (fn [_ _ _] (update entity :geschichte.content/size inc))]
           (is (thrown? clojure.lang.ExceptionInfo (read-range conn id 0 (inc (bytes/length value))))))))))
 
 (deftest selected-chunk-hash-and-size-are-checked-before-consumption
@@ -112,7 +112,7 @@
                           (update-in [1 :geschichte.chunk/offset] inc)
                           (update-in [1 :geschichte.chunk/size] dec))]
           (with-redefs [content/content-entity
-                        (fn [_ _] (assoc entity :geschichte.content/chunks shifted))]
+                        (fn [_ _ _] (assoc entity :geschichte.content/chunks shifted))]
             (is (thrown? clojure.lang.ExceptionInfo
                          (content/consume-range-by-id! conn id 0 1 (fn [_] (swap! consumed inc)))))
             (is (zero? @consumed))))))))
@@ -131,8 +131,16 @@
         (is (bytes/same-bytes? (bytes/utf8 (subs target offset (+ offset 16)))
                                (read-range conn id offset 16)))
         (with-redefs [content/content-entity
-                      (fn [db selected]
-                        (cond-> (original db selected)
+                      (fn [db selected opts]
+                        (cond-> (original db selected opts)
                           (= selected id) (update :geschichte.content/size inc)))]
           (is (thrown? clojure.lang.ExceptionInfo
                        (read-range conn id 0 (inc (bytes/length (bytes/utf8 target)))))))))))
+
+(deftest explicit-cps-reads-use-async-binary-callbacks
+  (with-content
+    (fn [conn id value]
+      (let [done (promise)
+            read! (content/read-by-id conn id {:sync? false})]
+        (read! #(deliver done %) #(deliver done %))
+        (is (bytes/same-bytes? value (deref done 5000 nil)))))))
