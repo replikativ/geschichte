@@ -50,9 +50,9 @@ materialize tree metadata. These operations follow platform defaults.
 On the JVM the optional CPS view wraps a direct Datahike query.
 
 The host opens the store, supplies the authorized snapshot and keeps the
-store and reachable commits alive for the entire read. Use a Datahike
-version that awaits cold schema metadata for checkpoint reads and a
-Konserve version that honors IndexedDB binary offsets. A mutable branch
+store and reachable commits alive for the entire read. Datahike 0.8.2035
+awaits cold schema metadata for checkpoint reads. Konserve 0.9.424 honors
+IndexedDB binary offsets. A mutable branch
 name can be stale in a frontend-first cache. Resolve the commit ID at
 the authority before reading. Status, log, checkpoint verification, merge
 budgets and mutation paths still need locally available indexes.
