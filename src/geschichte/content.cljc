@@ -6,6 +6,7 @@
             [datahike.blob :as blob]
             [datahike.gc-guard :as guard]
             [geschichte.async :as execution]
+            [geschichte.query :as query]
             [geschichte.bytes :as bytes]
             [geschichte.budget :as budget]
             [geschichte.merge.delta :as merge-delta]
@@ -39,23 +40,25 @@
   "Consumer return value that stops `consume-by-id!` after the current chunk."
   ::stop-consumption)
 
-(defn- content-entity [db id]
-  (d/q '[:find (pull ?e [:db/id :geschichte.content/id
-                         :geschichte.content/kind :geschichte.content/payload
-                         :geschichte.content/depth :geschichte.content/size
-                         :geschichte.content/chunking-algorithm
-                         :geschichte.content/chunking-version
-                         :geschichte.content/chunk-min-size
-                         :geschichte.content/chunk-size
-                         :geschichte.content/chunk-max-size
-                         {:geschichte.content/chunks
-                          [:geschichte.chunk/index :geschichte.chunk/offset
-                           :geschichte.chunk/payload
-                           :geschichte.chunk/size]}
-                         {:geschichte.content/base [:geschichte.content/id]}]) .
-         :in $ ?id
-         :where [?e :geschichte.content/id ?id]]
-       db id))
+(defn- content-entity
+  ([db id] (content-entity db id nil))
+  ([db id opts]
+   (query/view '[:find (pull ?e [:db/id :geschichte.content/id
+                                 :geschichte.content/kind :geschichte.content/payload
+                                 :geschichte.content/depth :geschichte.content/size
+                                 :geschichte.content/chunking-algorithm
+                                 :geschichte.content/chunking-version
+                                 :geschichte.content/chunk-min-size
+                                 :geschichte.content/chunk-size
+                                 :geschichte.content/chunk-max-size
+                                 {:geschichte.content/chunks
+                                  [:geschichte.chunk/index :geschichte.chunk/offset
+                                   :geschichte.chunk/payload
+                                   :geschichte.chunk/size]}
+                                 {:geschichte.content/base [:geschichte.content/id]}]) .
+                 :in $ ?id
+                 :where [?e :geschichte.content/id ?id]]
+               [db id] opts)))
 
 (defn- bounded-content-entity [db id operation]
   (when-let [entity (d/pull db [:db/id :geschichte.content/id
@@ -169,6 +172,7 @@
   ([conn id] (read-by-id conn id nil))
   ([conn id provided-opts]
    (let [opts (execution/opts provided-opts)
+         conn (atom @conn)
          operation (:merge-budget opts)
          opts (if operation (assoc opts :read-db (or (:read-db opts) @conn)) opts)]
      (when id
@@ -184,7 +188,7 @@
                                      (update :content-seen (fnil conj #{}) id)) opts)
                           entity (or (if operation
                                        (bounded-content-entity (:read-db opts) id operation)
-                                       (content-entity @conn id))
+                                       (await (content-entity @conn id opts)))
                                      (throw (ex-info "Unknown content"
                                                      {:content id})))
                           _ (budget/bound! operation :object-bytes (:geschichte.content/size entity))
@@ -198,9 +202,10 @@
 
 (defn info
   "Return representation metadata without loading the physical payload."
-  [conn id]
-  (some-> (content-entity @conn id)
-          (dissoc :db/id)))
+  ([conn id] (info conn id {:sync? true}))
+  ([conn id opts]
+   (async+sync (not (false? (:sync? opts)))
+               (async (dissoc (await (content-entity @conn id opts)) :db/id)))))
 
 (defn consume-by-id!
   "Pass logical content to `consume!` one bounded byte buffer at a time.
@@ -216,7 +221,8 @@
    (let [opts (execution/opts provided-opts)]
      (async+sync (:sync? opts)
                  (async
-                  (let [entity (or (content-entity @conn id)
+                  (let [conn (atom @conn)
+                        entity (or (await (content-entity @conn id opts))
                                    (throw (ex-info "Unknown content"
                                                    {:content id})))]
                     (if (= :chunks (:geschichte.content/kind entity))
@@ -288,7 +294,7 @@
      (async+sync (:sync? opts)
                  (async
                   (let [snapshot (atom @conn)
-                        entity (or (content-entity @snapshot id)
+                        entity (or (await (content-entity @snapshot id opts))
                                    (throw (ex-info "Unknown content" {:content id})))
                         size (:geschichte.content/size entity)
                         _ (when-not (and (range-integer? size) (<= offset size)

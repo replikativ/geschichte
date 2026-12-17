@@ -61,6 +61,7 @@
                                :chunk-size 257
                                :chunk-max-size 1024}))))
                        seen (atom [])]
+                   (is (bytes/same-bytes? restored (content/read-by-id conn target-id {:sync? true})))
                    (is (= (mapv blob/blob-id raw-values) raw-ids))
                    (is (= :full
                           (:geschichte.content/kind

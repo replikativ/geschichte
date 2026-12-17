@@ -14,6 +14,7 @@
             [geschichte.git.pkt-line :as pkt]
             [geschichte.git.receive-pack :as receive]
             [geschichte.merge.policy :as merge-policy]
+            [geschichte.query :as query]
             [geschichte.text-budget :as text]
             [geschichte.tree :as tree]))
 
@@ -82,7 +83,7 @@
 
 (defn- snapshot-tree [db row op]
   (let [snapshot (d/commit-as-db db (:geschichte.commit/snapshot row))]
-    (when-not (and snapshot (= (dissoc (:config db) :branch) (dissoc (:config snapshot) :branch)))
+    (when-not (and snapshot (= (query/snapshot-config db) (query/snapshot-config snapshot)))
       (refuse! :missing-snapshot))
     (let [entries
           (reduce
