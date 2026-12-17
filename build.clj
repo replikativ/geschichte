@@ -77,7 +77,7 @@
                   "-Os" "-H:+UnlockExperimentalVMOptions"
                   "-H:BuildOutputJSONFile=target/native-build.json"
                   "-R:MaxHeapSize=3221225472"
-                  "-H:-UnlockExperimentalVMOptions" "-J-Xmx4g"
+                  "-H:-UnlockExperimentalVMOptions"
                   "-o" output "-cp" (str "classes:" classpath)
                   "geschichte.cli"]})]
     (when-not (zero? (:exit result))

@@ -5,6 +5,14 @@ only `--help`. The smoke test covers physical init/discovery, status, add,
 commit, history, branch checkout materialization, nested `-C`, and failure
 atomicity for an unsupported mutating option.
 
+## Build memory
+
+Leave the image builder heap to GraalVM’s host sizing. A fixed 4 GiB build
+heap caused heavy garbage collection during analysis on the macOS ARM runner
+and the watchdog stopped two builds during graph processing. The executable’s
+runtime heap limit stays at 3 GiB. To limit local build resources explicitly,
+use e.g. `NATIVE_IMAGE_OPTIONS="-J-Xmx6g --parallelism=4" clojure -T:build native`.
+
 ## 2026-07-17 baseline and first reduction
 
 The previous stripped Linux executable was 141,429,072 bytes (about 135 MiB):
