@@ -923,9 +923,9 @@
                              (process-roots!))
                            (process-external-bases!))
                         unresolved
-                        (loop [index 0 count 0 sample []]
+                        (loop [index 0 unresolved-count 0 sample []]
                           (if (= index object-count)
-                            {:count count :sample sample}
+                            {:count unresolved-count :sample sample}
                             (if (and (> (bit-and
                                          0xff
                                          (aget storage-types index))
@@ -933,11 +933,11 @@
                                      (zero? (bit-and
                                              0xff
                                              (aget resolved-types index))))
-                              (recur (inc index) (inc count)
+                              (recur (inc index) (inc unresolved-count)
                                      (if (< (count sample) 32)
                                        (conj sample index)
                                        sample))
-                              (recur (inc index) count sample))))
+                              (recur (inc index) unresolved-count sample))))
                         _ (when (pos? (:count unresolved))
                             (throw
                              (ex-info
