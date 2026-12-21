@@ -43,7 +43,16 @@ the reconstruction. Imported frontier stubs outside receiver-known ancestry
 refuse. This deliberately does not promise arbitrary imported-history export
 to a different empty remote.
 
-Native parent relations are unordered, so projected parent OIDs are sorted.
+Native parent relations are unordered. A merge therefore also records its first
+parent, the commit that was checked out; it is exported first and the remaining
+parent OIDs are sorted. Merges recorded before that attribute existed export all
+their parents sorted, as they did then, so their OIDs do not change.
+
+Author and committer are exported as recorded when they are `Name <email>`; a
+bare name gets a placeholder address. Commits that record no committer keep the
+older projection, which appends a placeholder address to every author. This
+bounded push refuses such a commit when its author already has an address.
+
 Limits cover graph visits and edges, stage entries, paths, depth, content reads,
 object sizes, accumulated output, compressed pack bytes and HTTP response bytes.
 The pack writer charges before growing its output buffer and uses bounded

@@ -499,13 +499,20 @@
   With `:amend? true`, replace the current ref tip while retaining the
   amended commit's parents. Pending merges cannot be amended. The old commit
   remains addressable by ID, matching Git's immutable-object model and making
-  reflog support possible later."
-  [conn {:keys [message author time amend?]
+  reflog support possible later.
+
+  `:committer` names who records the commit and defaults to `:author`. Give both
+  as `Name <email>` to keep the address when exporting to Git."
+  [conn {:keys [message author committer time amend?]
          :or {author "unknown"}}]
   (platform-async
    (when (str/blank? message)
      (throw (ex-info "Commit message must not be blank" {})))
    (let [head (head-commit conn)
+         ;; The ref view omits parent order, which an amended merge must keep.
+         head (if (and head amend?)
+                (commit-by-id conn (:geschichte.commit/id head))
+                head)
          second-parent (merge-parent conn)
          _ (when (and amend? second-parent)
              (throw (ex-info "Cannot amend while a merge is pending"
@@ -530,19 +537,29 @@
                        second-parent
                        (conj [:geschichte.commit/id
                               (:geschichte.commit/id second-parent)])))
+           ;; An amended merge without a recorded order stays without one.
+           first-parent (if amend?
+                          (some->> (get-in head [:geschichte.commit/first-parent
+                                                 :geschichte.commit/id])
+                                   (vector :geschichte.commit/id))
+                          (when second-parent (first parents)))
            commit (cond-> {:geschichte.commit/id id
                            :geschichte.commit/snapshot snapshot
                            :geschichte.commit/message message
                            :geschichte.commit/author author
+                           :geschichte.commit/committer (or committer author)
                            :geschichte.commit/time
                            (or time #?(:clj (java.util.Date.)
                                        :cljs (js/Date.)))}
                     (seq parents)
-                    (assoc :geschichte.commit/parents parents))
+                    (assoc :geschichte.commit/parents parents)
+                    first-parent
+                    (assoc :geschichte.commit/first-parent first-parent))
            tx-data
-           (cond-> [commit
-                    {:geschichte.ref/name ref-name
-                     :geschichte.ref/target [:geschichte.commit/id id]}]
+           (cond-> (into (schema/missing-commit-identity (d/schema @conn))
+                         [commit
+                          {:geschichte.ref/name ref-name
+                           :geschichte.ref/target [:geschichte.commit/id id]}])
              second-parent
              (conj [:db/retract
                     (:db/id (query/repository @conn))
@@ -564,7 +581,7 @@
    transaction invalidates this short-lived plan, even an unrelated one. It is
    not a durable queue item or a history-retention pin. Amend and pending merges
    are deliberately unsupported. Preparation does not mutate the repository."
-  [conn {:keys [message author time amend?] :or {author "unknown"}}]
+  [conn {:keys [message author committer time amend?] :or {author "unknown"}}]
   (platform-async
    (when (or amend? (str/blank? message))
      (throw (ex-info "Prepared commits require a message and do not support amend"
@@ -588,6 +605,7 @@
                              :geschichte.commit/snapshot snapshot
                              :geschichte.commit/message message
                              :geschichte.commit/author author
+                             :geschichte.commit/committer (or committer author)
                              :geschichte.commit/time
                              (or time #?(:clj (java.util.Date.) :cljs (js/Date.)))}
                       head (assoc :geschichte.commit/parents
@@ -601,7 +619,8 @@
 
 (defn prepared-commit-tx
   "Validate a trusted host-prepared plan against the transaction's input DB,
-   returning only commit/ref tx data (empty for a validated no-op). Invoke this
+   returning only commit/ref tx data (empty for a validated no-op), preceded by
+   any commit attributes an older repository still lacks. Invoke this
    INSIDE a Datahike transaction function, never as a preflight followed by a
    separate transact. Application receipt deduplication must happen BEFORE
    validation, so a completed publication can be recovered after later edits."
@@ -627,8 +646,9 @@
   (path-tree/assert-valid! index)
   (if (:noop? plan)
     []
-    [commit {:geschichte.ref/name ref
-             :geschichte.ref/target [:geschichte.commit/id (:geschichte.commit/id commit)]}]))
+    (into (schema/missing-commit-identity (d/schema db))
+          [commit {:geschichte.ref/name ref
+                   :geschichte.ref/target [:geschichte.commit/id (:geschichte.commit/id commit)]}])))
 
 (defn create-ref!
   "Create a logical ref at `commit` (or current HEAD when omitted)."
@@ -976,7 +996,15 @@
   ([conn] (log conn {}))
   ([conn {:keys [limit start starts exclude] :or {limit 100 exclude #{}}}]
    (let [starts (or (seq starts)
-                    (when-let [start (or start (head-commit conn))] [start]))]
+                    (when-let [start (or start (head-commit conn))] [start]))
+         pattern (query/with-commit-identity
+                   @conn
+                   [:geschichte.commit/id :geschichte.commit/snapshot
+                    :geschichte.commit/message :geschichte.commit/author
+                    :geschichte.commit/time
+                    {:geschichte.commit/parents
+                     [:geschichte.commit/id
+                      :geschichte.commit/snapshot]}])]
      (loop [queue (vec starts)
             seen #{}
             result []]
@@ -986,15 +1014,8 @@
                id (:geschichte.commit/id commit)]
            (if (or (seen id) (contains? exclude id))
              (recur (subvec queue 1) seen result)
-             (let [full (d/pull
-                         @conn
-                         [:geschichte.commit/id :geschichte.commit/snapshot
-                          :geschichte.commit/message :geschichte.commit/author
-                          :geschichte.commit/time
-                          {:geschichte.commit/parents
-                           [:geschichte.commit/id
-                            :geschichte.commit/snapshot]}]
-                         [:geschichte.commit/id id])
+             (let [full (query/ordered-parents
+                         (d/pull @conn pattern [:geschichte.commit/id id]))
                    parents (vec (:geschichte.commit/parents full))]
                (recur (into (subvec queue 1) parents)
                       (conj seen id)

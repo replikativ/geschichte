@@ -67,35 +67,55 @@
                                   (get-in ref [:geschichte.ref/target :geschichte.commit/id])]))
                           rows)))))
 
+(defn ^:no-doc with-commit-identity
+  "Extend a commit pull pattern with the later-added identity attributes `db`
+  has. Pulling an attribute the schema lacks would throw."
+  [db pattern]
+  (let [installed (d/schema db)]
+    (cond-> pattern
+      (contains? installed :geschichte.commit/committer)
+      (conj :geschichte.commit/committer)
+      (contains? installed :geschichte.commit/first-parent)
+      (conj {:geschichte.commit/first-parent [:geschichte.commit/id]}))))
+
+(defn ^:no-doc ordered-parents
+  "Put a pulled commit's recorded first parent first. Parents without one keep
+  their order."
+  [commit]
+  (if-let [id (get-in commit [:geschichte.commit/first-parent
+                              :geschichte.commit/id])]
+    (update commit :geschichte.commit/parents
+            #(vec (sort-by (fn [parent] (not= id (:geschichte.commit/id parent)))
+                           %)))
+    commit))
+
+(defn- commit-pull [db]
+  (list 'pull '?commit
+        (with-commit-identity db
+          [:geschichte.commit/id
+           :geschichte.commit/snapshot
+           :geschichte.commit/message
+           :geschichte.commit/author
+           :geschichte.commit/time
+           :geschichte.commit/git-oid
+           {:geschichte.commit/parents [:geschichte.commit/id]}])))
+
 (defn commit
+  "One commit's metadata. A merge lists its first parent first when recorded."
   ([db id] (commit db id nil))
   ([db id opts]
-   (view '[:find (pull ?commit [:geschichte.commit/id
-                                :geschichte.commit/snapshot
-                                :geschichte.commit/message
-                                :geschichte.commit/author
-                                :geschichte.commit/time
-                                :geschichte.commit/git-oid
-                                {:geschichte.commit/parents
-                                 [:geschichte.commit/id]}]) .
-           :in $ ?id
-           :where [?commit :geschichte.commit/id ?id]]
-         [db id] opts)))
+   (view [:find (commit-pull db) '.
+          :in '$ '?id
+          :where '[?commit :geschichte.commit/id ?id]]
+         [db id] opts ordered-parents)))
 
 (defn commits
   "All logical commit metadata currently catalogued in this workspace."
   ([db] (commits db nil))
   ([db opts]
-   (view '[:find [(pull ?commit [:geschichte.commit/id
-                                 :geschichte.commit/snapshot
-                                 :geschichte.commit/message
-                                 :geschichte.commit/author
-                                 :geschichte.commit/time
-                                 :geschichte.commit/git-oid
-                                 {:geschichte.commit/parents
-                                  [:geschichte.commit/id]}]) ...]
-           :where [?commit :geschichte.commit/id]]
-         [db] opts)))
+   (view [:find [(commit-pull db) '...]
+          :where '[?commit :geschichte.commit/id]]
+         [db] opts #(mapv ordered-parents %))))
 
 (defn worktree
   "Current worktree metadata without loading content payloads."

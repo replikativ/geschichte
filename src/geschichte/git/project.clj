@@ -1,6 +1,7 @@
 (ns geschichte.git.project
   "Pure projection of Geschichte snapshots into canonical Git object graphs."
   (:require [clojure.string :as str]
+            [geschichte.git.identity :as identity]
             [geschichte.git.object :as object]
             [geschichte.git.store :as store]
             [geschichte.repo :as repo]
@@ -33,11 +34,6 @@
                    :oid (project-trie! objects child)}))
               node)]
     (add-object! objects :tree (object/tree-payload entries))))
-
-(defn- default-identity [author]
-  (let [name (if (str/blank? author) "unknown" author)
-        local (-> name str/lower-case (str/replace #"[^a-z0-9]+" "."))]
-    (str name " <" local "@geschichte.invalid>")))
 
 (defn- git-person [identity date]
   (str identity " " (quot (.getTime ^java.util.Date date) 1000) " +0000"))
@@ -91,10 +87,9 @@
 
   Returns {:oid root-commit-oid, :objects {oid {:type :payload}},
   :commits {geschichte-uuid git-oid}}. `:identity-fn` maps Geschichte's author
-  string to a Git `Name <email>` identity."
+  and committer strings to Git `Name <email>` identities."
   ([conn commit-id] (project conn commit-id nil))
-  ([conn commit-id {:keys [identity-fn object-store]
-                    :or {identity-fn default-identity}}]
+  ([conn commit-id {:keys [identity-fn object-store]}]
    (store/with-store
      (or object-store conn)
      (fn [object-store]
@@ -128,12 +123,19 @@
                                                       (repo/read-at conn id path))))
                                       {} tree))
                                tree-oid (project-trie! objects trie)
-                               person (git-person
-                                       (identity-fn (:geschichte.commit/author commit))
-                                       (:geschichte.commit/time commit))
+                               {:geschichte.commit/keys [author committer time]} commit
+                               identity-fn (or identity-fn
+                                               (if committer
+                                                 identity/person
+                                                 identity/legacy-person))
+                               parents (if-let [id (get-in commit [:geschichte.commit/first-parent
+                                                                   :geschichte.commit/id])]
+                                         (identity/parent-order parents (get @commits id))
+                                         parents)
                                payload (object/commit-payload
                                         {:tree tree-oid :parents parents
-                                         :author person :committer person
+                                         :author (git-person (identity-fn author) time)
+                                         :committer (git-person (identity-fn (or committer author)) time)
                                          :message (:geschichte.commit/message commit)})
                                oid (add-object! objects :commit payload)]
                            (swap! commits assoc id oid)

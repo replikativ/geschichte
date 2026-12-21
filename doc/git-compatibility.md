@@ -57,6 +57,9 @@ path ambiguity diagnostics matching Git.
 
 ## Deliberately incomplete behavior
 
+- A native commit records one time, used for both the author and the committer.
+  Imported commits keep their exact Git objects, but their native record names
+  only the author.
 - Standalone clone creates storage and a physical projection, but remote
   differential scenarios still need deeper fault injection. A newly created
   failed clone is removed atomically; `--no-checkout` preserves a successfully

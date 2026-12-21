@@ -317,8 +317,9 @@
 
 (deftest clean-cherry-pick-and-rebase
   (let [{:keys [conn] :as f} (fixture)
+        config (atom {"user.name" "Ada"})
         run #(command/execute
-              {:conn conn :root "/project" :config (atom {"user.name" "Ada"})
+              {:conn conn :root "/project" :config config
                :repo-relative identity} %)
         commit-file! (fn [path text message]
                        (repo/write! conn path (.getBytes text "UTF-8"))
@@ -337,7 +338,11 @@
       (is (= #{"base.txt" "feature.txt" "main.txt"}
              (set (repo/files conn))))
       (repo/checkout! conn "main")
+      (reset! config {"user.name" "Grace" "user.email" "grace@example.test"})
       (is (zero? (:exit (run ["cherry-pick" "feature"]))))
+      (is (= "Ada|Grace|grace@example.test\n"
+             (:stdout (run ["log" "-1" "--format=%an|%cn|%ce"])))
+          "a cherry-pick keeps the author and records who applied it")
       (is (= "feature\n"
              (String. ^bytes (repo/read conn "feature.txt") "UTF-8")))
       (finally (cleanup f)))))
@@ -394,7 +399,7 @@
              (out ["log" "-1" "--format=%B"])))
       (is (= "Ada|ada@example.test" (out ["log" "-1" "--format=%an|%ae"])))
       (is (= "Ada|ada@example.test" (out ["log" "-1" "--format=%cn|%cE"]))
-          "committer spellings render the recorded author")
+          "the author commits their own work")
       (is (= "%" (out ["log" "-1" "--format=%%"])))
       (is (= "a\nb" (out ["log" "-1" "--format=a%nb"])))
       (let [id (out ["log" "-1" "--format=%H"])

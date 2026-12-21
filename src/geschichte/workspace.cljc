@@ -18,6 +18,7 @@
             [geschichte.merge.core :as graph]
             [geschichte.query :as query]
             [geschichte.repo :as repo]
+            [geschichte.schema :as schema]
             [geschichte.tree :as path-tree]
             [is.simm.partial-cps.async :refer [await]])
   #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]))
@@ -235,9 +236,15 @@
                           :geschichte.commit/snapshot
                           :geschichte.commit/message
                           :geschichte.commit/author
+                          :geschichte.commit/committer
                           :geschichte.commit/time
                           :geschichte.commit/git-oid])
-      (seq parents) (assoc :geschichte.commit/parents parents))))
+      (seq parents) (assoc :geschichte.commit/parents parents)
+      (:geschichte.commit/first-parent commit)
+      (assoc :geschichte.commit/first-parent
+             [:geschichte.commit/id
+              (get-in commit [:geschichte.commit/first-parent
+                              :geschichte.commit/id])]))))
 
 (def ^:private content-pattern
   [:geschichte.content/id
@@ -319,6 +326,11 @@
      :tx-data
      (vec
       (concat
+       ;; An older target may lack attributes the copied commits carry.
+       (when (some #(or (:geschichte.commit/committer %)
+                        (:geschichte.commit/first-parent %))
+                   copied-commits)
+         (schema/missing-commit-identity (d/schema target)))
        ;; Establish identities before any base/parent lookup refs resolve.
        (map (fn [entity]
               {:geschichte.content/id (:geschichte.content/id entity)})
