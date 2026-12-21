@@ -77,6 +77,16 @@ Next large-pack work, in order:
 - keep `clone --no-checkout` as the ingestion boundary so checkout failures can
   be diagnosed without discarding a successfully published pack.
 
+## Reading a whole history
+
+`clojure -M:bench-objects /path/to/git/repository` imports a repository and
+reads every object reachable from HEAD, the work a Git server does for a clone.
+On Datahike's repository (19,080 objects, 208 MB inflated, 2026-12-21), a walk
+took about 10.4 s while each object read dereferenced the Datahike connection
+to learn its store id, and about 2.0 s once the object store captured that id
+and its opened pack sources. Native `git rev-list --objects` lists the same
+objects in about 50 ms without reading blob contents.
+
 ## Node CLJS checkpoint
 
 `clojure -M:cljs-bench` and `node target/node-bench.js` compile with advanced
