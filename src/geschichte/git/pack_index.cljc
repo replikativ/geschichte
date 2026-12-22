@@ -340,6 +340,37 @@
 (defn contains? [index oid]
   (boolean (lookup index oid)))
 
+#?(:clj
+   (defn entry-layout
+     "The physical layout of a pack from all its open index shards: ascending
+     entry `:offsets` and the raw `:oids` in the same order. An entry ends
+     where the next one starts."
+     [indexes]
+     (let [total (int (reduce + (map :count indexes)))
+           oid-size (int (:oid-size (first indexes) 20))
+           offsets (long-array total)
+           offset-at (fn ^long [{:keys [buffer offsets-start large-start]} position]
+                       (let [encoded (long (read-u32 buffer (+ (long offsets-start)
+                                                               (* 4 (long position)))))]
+                         (if (< encoded large-offset-flag)
+                           encoded
+                           (long (read-u64 buffer (+ (long large-start)
+                                                     (* 8 (- encoded large-offset-flag))))))))]
+       (reduce (fn [start index]
+                 (dotimes [position (:count index)]
+                   (aset offsets (+ (int start) position) (long (offset-at index position))))
+                 (+ (int start) (int (:count index))))
+               0 indexes)
+       (Arrays/sort offsets)
+       (let [oids (byte-array (* total oid-size))]
+         (doseq [{:keys [buffer oids-start] :as index} indexes
+                 position (range (:count index))]
+           (System/arraycopy ^bytes buffer (int (+ (long oids-start) (* (long position) oid-size)))
+                             oids (* oid-size (Arrays/binarySearch
+                                               offsets (long (offset-at index position))))
+                             oid-size))
+         {:offsets offsets :oids oids :oid-size oid-size}))))
+
 (defn entries
   "Decode all index entries. Intended for imports and diagnostics, not reads."
   [index]

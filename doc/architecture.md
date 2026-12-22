@@ -178,7 +178,9 @@ repository use and synchronization do not depend on the shell being present.
    have exercised packs dominated by both OFS_DELTA and REF_DELTA entries.
 3. Initially undeltified valid pack writer. **Implemented:** pack-v2 object
    headers, zlib payloads, deterministic order, and SHA-1 trailer. Generated
-   packs are accepted by native `git index-pack --stdin`.
+   packs are accepted by native `git index-pack --stdin`. Objects that already
+   lie in a stored pack are copied without inflating them
+   (`geschichte.git.pack-write`).
 4. Bundle import/export and native `git fsck` differential tests.
 5. Smart HTTP capability discovery, protocol-v2 `ls-refs` and fetch. **Started:**
    strict pkt-line framing, capability advertisements, and transport-independent

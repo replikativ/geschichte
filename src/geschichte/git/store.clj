@@ -193,6 +193,28 @@
          ;; its manifest. A miss is the inexpensive invalidation boundary.
           (object-in-packs store (refresh-packs! store) oid nil)))))
 
+(defn locate
+  "Metadata of the stored objects among `oids`, by OID, from one reading of the
+  pack catalog."
+  [store oids]
+  (ensure-open! store)
+  (let [packs (refresh-packs! store)]
+    (into {}
+          (keep #(when-let [found (object-in-packs store packs % nil)] [% found]))
+          oids)))
+
+(defn pack-layout
+  "Where every entry of the stored `pack` lies, for copying entries without
+  decoding them: `:source`, `:object-format`, the entries' `:limit`, and
+  `pack-index/entry-layout`. Reads the whole index of the pack."
+  [store {:geschichte.git.pack/keys [index-shards object-format size] :as pack}]
+  (assoc (pack-index/entry-layout
+          (mapv #(index-shard store pack (:geschichte.git.index/prefix %) nil)
+                index-shards))
+         :source (opened-source store pack)
+         :object-format object-format
+         :limit (- (long size) (case object-format :sha1 20 :sha256 32))))
+
 (declare read-object*)
 
 (defn- read-object*

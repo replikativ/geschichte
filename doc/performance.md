@@ -87,6 +87,22 @@ to learn its store id, and about 2.0 s once the object store captured that id
 and its opened pack sources. Native `git rev-list --objects` lists the same
 objects in about 50 ms without reading blob contents.
 
+A clone only reads commits and trees to list its objects, then copies most of
+them compressed as they are stored. The same benchmark, on 2026-12-22:
+
+| | Datahike | PyMC |
+|---|---:|---:|
+| Objects | 19,080 | 72,203 |
+| List objects | 0.6 s | 3.3 s |
+| Write pack | 1.0 s | 4.3 s |
+| Pack size | 13.5 MiB | 536 MiB |
+| Entries compressed anew | 242 | 23 |
+
+Compressing every object anew took 8 s and 57.8 MiB for Datahike. Entries are
+compressed anew when their delta base is not part of the pack. Writing any
+object of a pack reads that pack's whole index, which favors large requests:
+sending one object out of about 30,000 takes 11–18 ms.
+
 ## Node CLJS checkpoint
 
 `clojure -M:cljs-bench` and `node target/node-bench.js` compile with advanced

@@ -160,7 +160,11 @@
                  (.write out base offset size)
                  (recur position))))))))))
 
-(defn- entry-prefix [pack offset limit object-format]
+(defn entry-prefix
+  "Read the header of the stored entry at `offset`: its `:storage-type`,
+  inflated `:size`, delta `:base` and the `:data-offset` of its zlib stream.
+  `limit` is the end of the pack's entries."
+  [pack offset limit object-format]
   (let [available (int (min 80 (- limit offset)))
         _ (ensure-available! limit offset 1 :object-header)
         ^bytes bytes (source/read-range pack offset available)
