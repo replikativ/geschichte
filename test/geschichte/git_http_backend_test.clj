@@ -392,6 +392,13 @@
    [["--depth" "2" "--no-single-branch"] ["--tags"]]
    [[] ["--depth" "2"] ["--unshallow"]]])
 
+(defn- git-deepens-correctly?
+  "Git's own server cut wrongly for `--deepen`, across merges until 2.54 and in
+  complete clones until 2.55."
+  []
+  (let [[_ major minor] (re-find #"(\d+)\.(\d+)" (:out (shell/sh "git" "--version")))]
+    (nat-int? (compare [(parse-long major) (parse-long minor)] [2 55]))))
+
 (deftest histories-are-cut-where-git-cuts-them
   (with-directory
     (fn [upstream]
@@ -424,7 +431,8 @@
                            (is (apply = (map history clones)))
                            (is (= "" (git (peek clones) "fsck" "--strict" "--no-dangling")))))]
              (same! "clone")
-             (doseq [options fetches]
+             (doseq [options fetches
+                     :when (or (git-deepens-correctly?) (not= "--deepen" (first options)))]
                (run! #(apply git % (concat ["fetch" "-q"] options ["origin" "+main:main"])) clones)
                (same! options)))))))))
 
