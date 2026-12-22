@@ -80,10 +80,15 @@ path ambiguity diagnostics matching Git.
   checkout. Detached worktrees are rejected before mutation.
 - Reflog, archive, bundle, and parts of the low-level object/index plumbing remain
   incomplete.
-- The HTTP server (`geschichte.git.http-backend`) is read-only and speaks only
-  protocol v2. It does not offer `filter`, so Git turns `clone --filter` into a
+- The HTTP server (`geschichte.git.http-backend`) serves clones and fetches only
+  over protocol v2. It does not offer `filter`, so Git turns `clone --filter` into a
   full clone. It sends no keep-alive packets while it lists the objects of a
   clone.
+- Pushes to it can update branches and tags, each on its own: `--atomic`,
+  signed pushes and push options are not offered. A branch whose tree contains
+  submodules or names that a checkout does not support is refused. Pushed
+  objects are checked for completeness, not with `git fsck`; Git's server does
+  not do that by default either.
 - Outbound packs copy stored entries as they are, including deltas whose base is
   also sent. No new deltas are computed, so native commits and the bounded push
   still send whole objects.

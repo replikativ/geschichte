@@ -429,7 +429,7 @@
 
 (defn- publish-pack-source!
   [store {:keys [chunks size]} indexed object-format
-   {:keys [remote refs verify-refs] :as opts}]
+   {:keys [remote refs verify-refs verify] :as opts}]
   (let [conn (:conn store)
         ;; A fetch that brings nothing new still answers with an empty pack.
         duplicate? (or (zero? (:count indexed))
@@ -458,9 +458,9 @@
                     :geschichte.git.pack/chunks chunk-tx
                     :geschichte.git.pack/object-format object-format}])
         refs? (and remote (seq refs))
-        _ (when (and refs? verify-refs)
-            (verify-refs (assoc store :manifest (atom nil) :unpublished pack-tx)
-                         (keep :oid refs)))
+        with-pack (assoc store :manifest (atom nil) :unpublished pack-tx)
+        _ (when verify (verify with-pack))
+        _ (when (and refs? verify-refs) (verify-refs with-pack (keep :oid refs)))
         refs-tx (when refs? (ref-tx-data remote refs (some? verify-refs)))
         tx-data (-> (if (and refs? verify-refs)
                       (schema/missing-ref-connection (d/schema @conn))
@@ -479,8 +479,9 @@
   Datahike's unreferenced-write guard until one transaction publishes the pack
   and optional `:remote`/`:refs` together.
 
-  `:verify-refs` receives an object store that already sees the new pack, and
-  the OIDs of the refs. When it throws, neither pack nor refs are published;
+  `:verify` receives an object store that already sees the new pack. When it
+  throws, the pack is not published. `:verify-refs` also receives the OIDs of
+  the refs. When it throws, neither pack nor refs are published;
   otherwise the refs are recorded as connected."
   ([store-or-conn producer] (import-pack-producer! store-or-conn producer nil))
   ([store-or-conn producer opts]

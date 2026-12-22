@@ -305,8 +305,10 @@
 
 (defn- transfer-data [content-source target commits tip tree]
   (let [reachable (reachable-ids commits tip)
-        target-commits (set (map :geschichte.commit/id
-                                 (query/commits target)))
+        ;; Ancestors imported from Git have no snapshot until one is selected.
+        target-commits (cond-> (set (map :geschichte.commit/id (query/commits target)))
+                         (nil? (:geschichte.commit/snapshot (query/commit target tip)))
+                         (disj tip))
         copied-commit-ids (->> reachable
                                (clojure.core/remove target-commits) set)
         copied-commits (->> copied-commit-ids (map commits)

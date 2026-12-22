@@ -2,7 +2,7 @@
   "Strict byte-preserving implementation of Git's pkt-line framing."
   (:refer-clojure :exclude [flush])
   (:require [geschichte.git.object :as object])
-  (:import [java.io EOFException InputStream]
+  (:import [java.io EOFException InputStream OutputStream]
            [java.util Arrays]))
 
 (def max-packet-length 65520)
@@ -113,3 +113,34 @@
         (nil? frame) (throw (EOFException. "EOF before pkt-line flush"))
         (= :flush frame) (conj frames frame)
         :else (recur (conj frames frame))))))
+
+(defn sideband
+  "An OutputStream that sends what is written to it as packets of `band`.
+  Flushing sends a packet that is not full yet."
+  ^OutputStream [^OutputStream out band]
+  (let [packet (byte-array max-packet-length)
+        start 5
+        length (int-array [start])
+        send! (fn []
+                (let [end (aget length 0)]
+                  (when (> end start)
+                    (System/arraycopy (.getBytes (format "%04x" end) "US-ASCII") 0 packet 0 4)
+                    (.write out packet 0 end)
+                    (aset length 0 start))))]
+    (aset packet 4 (byte band))
+    (proxy [OutputStream] []
+      (write
+        ([value]
+         (if (bytes? value)
+           (.write ^OutputStream this ^bytes value 0 (alength ^bytes value))
+           (.write ^OutputStream this (byte-array [(unchecked-byte value)]) 0 1)))
+        ([value offset count]
+         (loop [offset (int offset) remaining (int count)]
+           (when (pos? remaining)
+             (let [position (aget length 0)
+                   taken (min remaining (- (alength packet) position))]
+               (System/arraycopy value offset packet position taken)
+               (aset length 0 (+ position taken))
+               (when (= (alength packet) (aget length 0)) (send!))
+               (recur (+ offset taken) (- remaining taken)))))))
+      (flush [] (send!) (.flush out)))))

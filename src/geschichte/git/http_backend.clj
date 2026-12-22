@@ -1,13 +1,16 @@
 (ns geschichte.git.http-backend
   "Serve a repository to Git clients over smart HTTP, after Git's
-  `http-backend.c`. Read-only: `git clone` and `git fetch` work, pushes are
-  refused. Clients must speak protocol v2, Git's default since 2.26.
+  `http-backend.c`. `git clone` and `git fetch` work, and `git push` where the
+  host allows it. Clones and fetches must use protocol v2, Git's default since
+  2.26.
 
   The handler takes and returns Ring maps, without depending on Ring. Access
   control, and choosing a repository by path, are up to the host."
   (:require [clojure.string :as str]
+            [geschichte.git.object :as object]
             [geschichte.git.pkt-line :as pkt]
             [geschichte.git.protocol-v2 :as protocol]
+            [geschichte.git.receive-pack-server :as receive-pack]
             [geschichte.git.serve :as serve])
   (:import [java.io ByteArrayInputStream IOException InputStream OutputStream]
            [java.net URLDecoder]
@@ -98,26 +101,40 @@
             (when (= "service" name) (URLDecoder/decode (or value "") "UTF-8"))))
         (str/split (or query-string "") #"&")))
 
-(defn- info-refs [request]
-  (let [service (service-parameter request)]
-    (if-not (= "git-upload-pack" service)
-      (refuse 403 (if service
-                    (str "Service not enabled: '" service "'")
-                    "Only Git's smart HTTP protocol is supported"))
-      (response 200 "application/x-git-upload-pack-advertisement"
-                (ByteArrayInputStream.
-                 (if (protocol-v2? request)
-                   (serve/advertisement)
-                   (pkt/encode ["# service=git-upload-pack\n" :flush needs-v2])))))))
+(defn- info-refs [object-store {:keys [authorize-push]} request]
+  (let [service (service-parameter request)
+        advertise (fn [^bytes content]
+                    (response 200 (str "application/x-" service "-advertisement")
+                              (ByteArrayInputStream.
+                               (if (protocol-v2? request)
+                                 content
+                                 (object/concat-bytes
+                                  (pkt/encode [(str "# service=" service "\n") :flush])
+                                  content)))))]
+    (cond
+      (= "git-upload-pack" service)
+      (advertise (if (protocol-v2? request) (serve/advertisement) (pkt/encode [needs-v2])))
+
+      ;; Pushes know no protocol v2, whatever the client asks for.
+      (and authorize-push (= "git-receive-pack" service))
+      (advertise (receive-pack/advertisement object-store))
+
+      :else (refuse 403 (if service
+                          (str "Service not enabled: '" service "'")
+                          "Only Git's smart HTTP protocol is supported")))))
+
+(defn- request-input
+  "The decompressed request body."
+  ^InputStream [{:keys [headers ^InputStream body]}]
+  (let [body (or body (InputStream/nullInputStream))]
+    (if (#{"gzip" "x-gzip"} (get headers "content-encoding"))
+      (GZIPInputStream. body)
+      body)))
 
 (defn- request-bytes
-  "The decompressed request body, or nil if it is too large."
-  ^bytes [{:keys [headers ^InputStream body]}]
-  (let [body (or body (InputStream/nullInputStream))
-        input (if (#{"gzip" "x-gzip"} (get headers "content-encoding"))
-                (GZIPInputStream. body)
-                body)
-        content (.readNBytes ^InputStream input (inc max-request-bytes))]
+  "The request body, or nil if it is too large."
+  ^bytes [request]
+  (let [content (.readNBytes (request-input request) (inc max-request-bytes))]
     (when (<= (alength content) max-request-bytes) content)))
 
 (defn- parse-body
@@ -130,49 +147,74 @@
     (catch IOException error {:refused (refuse 400 (ex-message error))})
     (catch clojure.lang.ExceptionInfo error {:refused (refuse 400 (ex-message error))})))
 
-(defn- upload-pack [object-store {:keys [headers] :as request}]
-  (let [accepted "application/x-git-upload-pack-request"
-        content-type (get headers "content-type" "")
-        result #(response 200 "application/x-git-upload-pack-result" %)]
-    (cond
-      (not= accepted content-type)
+(defn- service-rpc
+  "Answer with the body that `(f)` returns, or with a response of its own."
+  [service {:keys [headers]} f]
+  (let [accepted (str "application/x-" service "-request")
+        content-type (get headers "content-type" "")]
+    (if (= accepted content-type)
+      (let [result (f)]
+        (if (map? result)
+          result
+          (response 200 (str "application/x-" service "-result") result)))
       (refuse 415 (str "Expected POST with Content-Type '" accepted
-                       "', but received '" content-type "' instead."))
+                       "', but received '" content-type "' instead.")))))
 
-      (not (protocol-v2? request))
-      (result (ByteArrayInputStream. (pkt/encode [needs-v2])))
+(defn- receive-pack [object-store {:keys [authorize-push] :as opts} request]
+  (try
+    (ByteArrayInputStream.
+     (receive-pack/receive! object-store (request-input request)
+                            #(authorize-push (assoc % :request request)) opts))
+    (catch IOException error (refuse 400 (ex-message error)))
+    (catch clojure.lang.ExceptionInfo error
+      (if (= ::receive-pack/malformed-request (:type (ex-data error)))
+        (refuse 400 (ex-message error))
+        (throw error)))))
 
-      :else
-      (let [{:keys [parsed refused]} (parse-body request)]
-        (or refused
-            (let [{:keys [frames write!]} (when parsed (serve/respond object-store parsed))
-                  head (pkt/encode frames)]
-              (result (if write!
-                        (produced-stream (fn [^OutputStream out]
-                                           (.write out head)
-                                           (write! out)))
-                        (ByteArrayInputStream. head)))))))))
+(defn- upload-pack [object-store request]
+  (if-not (protocol-v2? request)
+    (ByteArrayInputStream. (pkt/encode [needs-v2]))
+    (let [{:keys [parsed refused]} (parse-body request)]
+      (or refused
+          (let [{:keys [frames write!]} (when parsed (serve/respond object-store parsed))
+                head (pkt/encode frames)]
+            (if write!
+              (produced-stream (fn [^OutputStream out]
+                                 (.write out head)
+                                 (write! out)))
+              (ByteArrayInputStream. head)))))))
 
 (defn handler
   "A Ring handler serving the repository of `object-store`, which the caller
   opens with `geschichte.git.store/open` and closes after the last request. It
-  answers paths ending in `/info/refs` and `/git-upload-pack`.
+  answers paths ending in `/info/refs`, `/git-upload-pack` and
+  `/git-receive-pack`.
 
   Listing refs stores the Git form of new native commits, so the connection
   must be able to write. Responses with a pack stream from an InputStream that
-  the web server has to close, also when the client goes away."
-  [object-store]
-  (fn [{:keys [uri request-method] :as request}]
-    (let [method (if (= :head request-method) :get request-method)
-          [_ service] (re-find #"/(info/refs|git-(?:upload-pack|receive-pack|upload-archive))$"
-                               (or uri ""))
-          allowed (if (= "info/refs" service) :get :post)]
-      (cond
-        (nil? service) (refuse 404 "Request not supported")
-        (not= allowed method)
-        (assoc-in (refuse 405 "Method Not Allowed") [:headers "Allow"]
-                  (if (= :get allowed) "GET, HEAD" "POST"))
-        (= "info/refs" service)
-        (cond-> (info-refs request) (= :head request-method) (assoc :body nil))
-        (= "git-upload-pack" service) (upload-pack object-store request)
-        :else (refuse 403 (str "Service not enabled: '" service "'"))))))
+  the web server has to close, also when the client goes away.
+
+  Pushes are refused unless `:authorize-push` is given. It is called for every
+  ref update, before anything is stored, with a map of the Ring `:request`, the
+  `:ref`, `:kind` (`:create`, `:update` or `:delete`), `:old` and `:new` OIDs
+  and `:fast-forward?`. Only the result `true` allows the update; a string is
+  the reason given to the client. `:max-pack-bytes` limits a push."
+  ([object-store] (handler object-store nil))
+  ([object-store {:keys [authorize-push] :as opts}]
+   (fn [{:keys [uri request-method] :as request}]
+     (let [method (if (= :head request-method) :get request-method)
+           [_ service] (re-find #"/(info/refs|git-(?:upload-pack|receive-pack|upload-archive))$"
+                                (or uri ""))
+           allowed (if (= "info/refs" service) :get :post)]
+       (cond
+         (nil? service) (refuse 404 "Request not supported")
+         (not= allowed method)
+         (assoc-in (refuse 405 "Method Not Allowed") [:headers "Allow"]
+                   (if (= :get allowed) "GET, HEAD" "POST"))
+         (= "info/refs" service)
+         (cond-> (info-refs object-store opts request) (= :head request-method) (assoc :body nil))
+         (= "git-upload-pack" service)
+         (service-rpc service request #(upload-pack object-store request))
+         (and authorize-push (= "git-receive-pack" service))
+         (service-rpc service request #(receive-pack object-store opts request))
+         :else (refuse 403 (str "Service not enabled: '" service "'")))))))

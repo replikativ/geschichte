@@ -10,7 +10,7 @@ Geschichte deliberately exposes small namespaces rather than one generated API.
 | `geschichte.query` | portable read views over Datahike database values |
 | `geschichte.git.local` | native `.git` discovery and object/ref import |
 | `geschichte.git.http` | injectable smart-HTTP clone/fetch/push/pull |
-| `geschichte.git.http-backend` | Ring handler for native `git clone` and `git fetch` |
+| `geschichte.git.http-backend` | Ring handler for native `git clone`, `git fetch` and `git push` |
 | `geschichte.git.transport` | JVM HTTP/SSH transport selection |
 
 ## Import a public Git repository without a physical checkout
@@ -108,8 +108,35 @@ when the client goes away. An error while a pack is being written reaches the
 client as a failed transfer, and the host through the thread's uncaught
 exception handler. Clients need protocol v2, Git's default since 2.26. Shallow
 clones work with all of Git's options (`--depth`, `--deepen`, `--shallow-since`,
-`--shallow-exclude`, `--unshallow`). Pushes and partial clones are not supported
-yet.
+`--shallow-exclude`, `--unshallow`). Partial clones are not supported yet.
+
+### Accepting pushes
+
+Pushes are refused unless the host passes `:authorize-push`:
+
+```clojure
+(http-backend/handler
+ objects
+ {:max-pack-bytes (* 256 1024 1024)
+  :authorize-push
+  (fn [{:keys [request ref kind old new fast-forward?]}]
+    (cond
+      (not (may-write? (user-of request))) "you may not write here"
+      (and (= ref "refs/heads/main") (or (= kind :delete) (not fast-forward?)))
+      "main cannot be rewritten"
+      :else true))})
+```
+
+It is called for every ref, before anything of the push is stored. `:kind` is
+`:create`, `:update` or `:delete`. Only `true` allows the update; a string is
+the reason shown to the client. The host also has to authenticate the request:
+Git asks for credentials when it gets a 401 response with `WWW-Authenticate`.
+
+A pushed branch appears as an ordinary Geschichte branch. If it is the one
+checked out on the serving connection, its files are updated with it, or the
+push is refused when that would lose uncommitted work. The rules are those of
+[publishing](workspaces.md#publishing-into-a-checked-out-ref), including
+`core.bare`. Pushed tags are kept like fetched ones, outside `repo/refs`.
 
 ## Incoming synchronization
 

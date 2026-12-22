@@ -5,6 +5,7 @@
   remotes. Native commits get their Git form when a ref to them is first
   listed, which writes to the database."
   (:require [clojure.string :as str]
+            [datahike.api :as d]
             [geschichte.git.project :as project]
             [geschichte.git.protocol-v2 :as protocol]
             [geschichte.git.reachable :as reachable]
@@ -23,15 +24,28 @@
       (throw (ex-info "Only SHA-1 repositories can be served" {:oid oid})))
     oid))
 
+(defn- served-name? [name]
+  (or (str/starts-with? name "refs/heads/") (str/starts-with? name "refs/tags/")))
+
+(defn names
+  "The names of all served refs in `db`."
+  [db]
+  (into #{}
+        (comp (mapcat #(d/datoms db :aevt %)) (map :v) (filter served-name?))
+        [:geschichte.ref/name :geschichte.git.ref/name]))
+
 (defn- imported-tags
-  "`{name {:oid :type}}` of the tags fetched from other repositories. Like Git's
-  server, this leaves out tags whose object is not stored."
-  [{:keys [conn] :as object-store}]
-  (let [tags (into {}
-                   (keep (fn [[name {:geschichte.git.ref/keys [oid]}]]
-                           (when (and (str/starts-with? name "refs/tags/") (= 40 (count oid)))
-                             [name oid])))
-                   (store/refs conn))
+  "`{name {:oid :type}}` of the tags fetched from other repositories or pushed
+  here whose name satisfies `match?`. Like Git's server, this leaves out tags
+  whose object is not stored."
+  [{:keys [conn] :as object-store} match?]
+  (let [db @conn
+        tags (into {}
+                   (keep (fn [{:keys [e v]}]
+                           (when (and (str/starts-with? v "refs/tags/") (match? v))
+                             (let [oid (:v (first (d/datoms db :eavt e :geschichte.git.ref/oid)))]
+                               (when (= 40 (count oid)) [v oid])))))
+                   (d/datoms db :aevt :geschichte.git.ref/name))
         stored (store/locate object-store (into #{} (vals tags)))]
     (into {}
           (keep (fn [[name oid]]
@@ -47,18 +61,22 @@
           (comp (remove (fn [[name _]] (get own name)))
                 (filter (fn [[_ {:keys [type]}]] (= :tag type)))
                 (keep (fn [[_ {:keys [oid]}]] (reachable/peel-stored object-store oid))))
-          (imported-tags object-store))))
+          (imported-tags object-store (constantly true)))))
+
+(defn served-refs
+  "`{name {:oid :type}}` of the served refs whose name satisfies `match?`."
+  [{:keys [conn] :as object-store} match?]
+  (into (into (sorted-map) (imported-tags object-store match?))
+        (keep (fn [[name commit-id]]
+                (when (and commit-id (served-name? name) (match? name))
+                  [name {:oid (git-oid! object-store commit-id) :type :commit}])))
+        (repo/refs conn)))
 
 (defn expand
   "The OIDs of the served refs that the short name `name` may mean."
-  [{:keys [conn] :as object-store} name]
-  (let [native (repo/refs conn)
-        imported (imported-tags object-store)]
-    (into []
-          (keep #(or (when (re-find #"^refs/(heads|tags)/" %)
-                       (some->> (get native %) (git-oid! object-store)))
-                     (:oid (imported %))))
-          [name (str "refs/" name) (str "refs/tags/" name) (str "refs/heads/" name)])))
+  [object-store name]
+  (let [names [name (str "refs/" name) (str "refs/tags/" name) (str "refs/heads/" name)]]
+    (mapv :oid (vals (served-refs object-store (set names))))))
 
 (defn- parse-arguments [arguments]
   (let [{:keys [prefixes] :as parsed}
@@ -78,17 +96,8 @@
   "Answer an `ls-refs` request with its `arguments`."
   [{:keys [conn] :as object-store} arguments]
   (let [{:keys [peel symrefs unborn match?]} (parse-arguments arguments)
-        native (repo/refs conn)
-        own (into {}
-                  (keep (fn [[name commit-id]]
-                          (when (and commit-id (match? name)
-                                     (or (str/starts-with? name "refs/heads/")
-                                         (str/starts-with? name "refs/tags/")))
-                            [name {:oid (git-oid! object-store commit-id) :type :commit}])))
-                  native)
         target (repo/current-ref conn)
-        head-oid (some->> (get native target) (git-oid! object-store))
-        imported (into {} (filter (comp match? key)) (imported-tags object-store))
+        head-oid (some->> (get (repo/refs conn) target) (git-oid! object-store))
         line (fn [oid name symref-target peeled]
                (str oid " " name
                     (when (and symrefs symref-target) (str " symref-target:" symref-target))
@@ -98,7 +107,7 @@
      (concat
       (when (and target (match? "HEAD") (or head-oid (and unborn symrefs)))
         [(line (or head-oid "unborn") "HEAD" target nil)])
-      (for [[name {:keys [oid type]}] (into (sorted-map) (merge imported own))]
+      (for [[name {:keys [oid type]}] (served-refs object-store match?)]
         (line oid name nil
               (when (and peel (= :tag type))
                 (:oid (reachable/peel-stored object-store oid)))))
