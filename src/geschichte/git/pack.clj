@@ -10,7 +10,7 @@
            [java.util.zip Deflater DeflaterOutputStream]))
 
 (def ^:private type-code
-  {:commit 1 :tree 2 :blob 3 :tag 4})
+  {:commit 1 :tree 2 :blob 3 :tag 4 :ofs-delta 6 :ref-delta 7})
 
 (defn- int32 ^bytes [value]
   (-> (ByteBuffer/allocate 4)
@@ -18,10 +18,16 @@
       (.putInt (int value))
       (.array)))
 
-(defn- entry-header
+(defn header
+  "The leading bytes of a pack with `object-count` entries."
+  ^bytes [object-count]
+  (object/concat-bytes (object/utf8 "PACK") (int32 2) (int32 object-count)))
+
+(defn entry-header
+  "Type and inflated size, as they precede every pack entry."
   ^bytes [type size]
   (let [code (or (type-code type)
-                 (throw (ex-info "Unsupported undeltified pack object type"
+                 (throw (ex-info "Unsupported pack entry type"
                                  {:type type})))]
     (loop [remaining (unsigned-bit-shift-right (long size) 4)
            out [(bit-or (bit-shift-left code 4)
@@ -32,7 +38,7 @@
                (conj (update out (dec (count out)) #(bit-or % 0x80))
                      (bit-and remaining 0x7f)))))))
 
-(defn- deflate ^bytes [^bytes payload]
+(defn deflate ^bytes [^bytes payload]
   (let [out (ByteArrayOutputStream.)
         deflater (Deflater. Deflater/DEFAULT_COMPRESSION)]
     (with-open [stream (DeflaterOutputStream. out deflater)]
@@ -46,9 +52,7 @@
   (let [ordered (sort-by key objects)
         body
         (apply object/concat-bytes
-               (object/utf8 "PACK")
-               (int32 2)
-               (int32 (count ordered))
+               (header (count ordered))
                (mapcat (fn [[_ {:keys [type payload]}]]
                          [(entry-header type (alength ^bytes payload))
                           (deflate payload)])
@@ -78,9 +82,7 @@
                      (budget/charge! op :pack-bytes length)
                      (.write out ^bytes value (int offset) (int length)))))
         stream (DigestOutputStream. charged digest)]
-    (.write stream (object/utf8 "PACK"))
-    (.write stream (int32 2))
-    (.write stream (int32 (count objects)))
+    (.write stream (header (count objects)))
     (doseq [[oid {:keys [type payload]}] (sort-by key objects)]
       (budget/check! op)
       (when-not (and (string? oid) (re-matches #"[0-9a-f]{40}" oid) (bytes? payload))

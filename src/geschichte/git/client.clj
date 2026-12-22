@@ -4,13 +4,14 @@
   (:require [geschichte.git.budget :as budget]
             [geschichte.git.checkout :as checkout]
             [geschichte.git.object :as object]
-            [geschichte.git.pack :as pack]
+            [geschichte.git.pack-write :as pack-write]
             [geschichte.git.project :as project]
             [geschichte.git.protocol-v2 :as protocol]
             [geschichte.git.receive-pack :as receive]
             [geschichte.git.store :as store]
             [geschichte.merge :as merge]
-            [geschichte.repo :as repo]))
+            [geschichte.repo :as repo])
+  (:import [java.io ByteArrayOutputStream]))
 
 (defn ingest-fetch!
   "Extract and import the pack from a protocol-v2 fetch response."
@@ -47,10 +48,16 @@
                         ref "refs/heads/main"
                         capabilities ["report-status" "object-format=sha1"]}}]
   (if commit-id
-    (let [graph (project/project conn commit-id
-                                 (cond-> (or project-options {})
-                                   object-store (assoc :object-store object-store)))
-          packed (pack/encode (:objects graph))]
+    (let [[graph packed]
+          (store/with-store
+            (or object-store conn)
+            (fn [object-store]
+              (let [{:keys [objects] :as graph}
+                    (project/project conn commit-id
+                                     (assoc project-options :object-store object-store))
+                    out (ByteArrayOutputStream.)]
+                (pack-write/write! object-store (keys objects) out {:objects objects})
+                [graph (.toByteArray out)])))]
       {:oid (:oid graph)
        :objects (count (:objects graph))
        :pack-bytes (alength ^bytes packed)

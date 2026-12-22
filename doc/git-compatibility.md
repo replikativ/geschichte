@@ -80,8 +80,9 @@ path ambiguity diagnostics matching Git.
   checkout. Detached worktrees are rejected before mutation.
 - Reflog, archive, bundle, and parts of the low-level object/index plumbing remain
   incomplete.
-- The outbound pack writer is valid but undeltified; imported packs support Git
-  COPY/INSERT deltas.
+- Outbound packs copy stored entries as they are, including deltas whose base is
+  also sent. No new deltas are computed, so native commits and the bounded push
+  still send whole objects.
 
 Hosts that need bounded, explicitly admitted incremental export can use the
 opt-in JVM [bounded push API](bounded-push.md). It keeps publication intent and

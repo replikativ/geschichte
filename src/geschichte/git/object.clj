@@ -16,15 +16,28 @@
     (.toByteArray out)))
 
 (defn hex->bytes ^bytes [hex]
-  (when (odd? (count hex))
-    (throw (ex-info "Hex string must have an even length" {:hex hex})))
-  (byte-array
-   (map (fn [[a b]]
-          (unchecked-byte (Integer/parseInt (str a b) 16)))
-        (partition 2 hex))))
+  (let [^String hex (str hex)
+        size (quot (.length hex) 2)
+        out (byte-array size)
+        digit (fn ^long [^long index]
+                (let [value (Character/digit (.charAt hex index) 16)]
+                  (when (neg? value)
+                    (throw (ex-info "Invalid hex string" {:hex hex})))
+                  value))]
+    (when (odd? (.length hex))
+      (throw (ex-info "Hex string must have an even length" {:hex hex})))
+    (dotimes [index size]
+      (aset out index (unchecked-byte (+ (* 16 (long (digit (* 2 index))))
+                                         (long (digit (inc (* 2 index))))))))
+    out))
 
 (defn bytes->hex [^bytes bytes]
-  (apply str (map #(format "%02x" (bit-and 0xff %)) bytes)))
+  (let [out (StringBuilder. (* 2 (alength bytes)))]
+    (dotimes [index (alength bytes)]
+      (let [value (aget bytes index)]
+        (.append out (Character/forDigit (bit-and 0xf (bit-shift-right value 4)) 16))
+        (.append out (Character/forDigit (bit-and 0xf value) 16))))
+    (.toString out)))
 
 (defn frame
   "Return Git's canonical `<type> <size>\\0<payload>` byte sequence."
