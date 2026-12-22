@@ -266,6 +266,14 @@
     (d/transact conn (conj tx {:code.ref/name ref-name
                                :code.ref/commit [:geschichte.commit/git-oid tip]}))))
 
+(defn- indexed-commit
+  "The OID of the commit whose files are stored for `ref-name`."
+  [db ref-name]
+  (d/q '[:find ?oid . :in $ ?name
+         :where [?ref :code.ref/name ?name] [?ref :code.ref/commit ?commit]
+         [?commit :geschichte.commit/git-oid ?oid]]
+       db ref-name))
+
 (defn unreadable
   "`{path reason}` of the files at `ref-name` that could not be read in full."
   [db ref-name]
@@ -298,7 +306,8 @@
                                                     :history-materialization-limit
                                                     Long/MAX_VALUE}))
               (index-history! conn object-store commits)
-              (index-files! conn object-store ref tip)
+              (when-not (= tip (indexed-commit @conn ref))
+                (index-files! conn object-store ref tip))
               {:ref ref :commit tip :commits (count commits)
                :unreadable (unreadable @conn ref)})))))))
 
