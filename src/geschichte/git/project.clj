@@ -1,6 +1,7 @@
 (ns geschichte.git.project
   "Pure projection of Geschichte snapshots into canonical Git object graphs."
   (:require [clojure.string :as str]
+            [geschichte.content :as content]
             [geschichte.git.identity :as identity]
             [geschichte.git.object :as object]
             [geschichte.git.store :as store]
@@ -37,6 +38,22 @@
 
 (defn- git-person [identity date]
   (str identity " " (quot (.getTime ^java.util.Date date) 1000) " +0000"))
+
+(defn- commit-payload
+  "Git commit for a native `commit`. `oid-of` maps a parent's id to its OID."
+  [commit tree-oid oid-of identity-fn]
+  (let [{:geschichte.commit/keys [author committer time message parents first-parent]} commit
+        identity-fn (or identity-fn
+                        (if committer identity/person identity/legacy-person))
+        parents (mapv (comp oid-of :geschichte.commit/id) parents)]
+    (object/commit-payload
+     {:tree tree-oid
+      :parents (if first-parent
+                 (identity/parent-order parents (oid-of (:geschichte.commit/id first-parent)))
+                 parents)
+      :author (git-person (identity-fn author) time)
+      :committer (git-person (identity-fn (or committer author)) time)
+      :message message})))
 
 (defn- stored-object [object-store oid]
   (store/object object-store oid))
@@ -111,9 +128,8 @@
                            (include-exact-object! object-store objects exact-oid)
                            (swap! commits assoc id exact-oid)
                            exact-oid)
-                         (let [parents (mapv #(project-commit!
-                                               (:geschichte.commit/id %))
-                                             (:geschichte.commit/parents commit))
+                         (let [_ (run! #(project-commit! (:geschichte.commit/id %))
+                                       (:geschichte.commit/parents commit))
                                tree (repo/tree-at conn id)
                                trie (tree-trie
                                      (reduce-kv
@@ -123,22 +139,124 @@
                                                       (repo/read-at conn id path))))
                                       {} tree))
                                tree-oid (project-trie! objects trie)
-                               {:geschichte.commit/keys [author committer time]} commit
-                               identity-fn (or identity-fn
-                                               (if committer
-                                                 identity/person
-                                                 identity/legacy-person))
-                               parents (if-let [id (get-in commit [:geschichte.commit/first-parent
-                                                                   :geschichte.commit/id])]
-                                         (identity/parent-order parents (get @commits id))
-                                         parents)
-                               payload (object/commit-payload
-                                        {:tree tree-oid :parents parents
-                                         :author (git-person (identity-fn author) time)
-                                         :committer (git-person (identity-fn (or committer author)) time)
-                                         :message (:geschichte.commit/message commit)})
+                               payload (commit-payload commit tree-oid @commits identity-fn)
                                oid (add-object! objects :commit payload)]
                            (swap! commits assoc id oid)
                            oid)))))]
            (let [oid (project-commit! commit-id)]
              {:oid oid :objects @objects :commits @commits})))))))
+
+(def ^:private batch-bytes
+  "Object bytes gathered before they are stored as one pack."
+  (* 16 1024 1024))
+
+(defn- pending-commits
+  "Commits without a stored Git counterpart, ancestors first."
+  [conn stored-oid commit-id]
+  (loop [stack [[commit-id false]] seen #{} result []]
+    (if-let [[id expanded?] (peek stack)]
+      (cond
+        expanded? (recur (pop stack) seen (conj result id))
+        (or (contains? seen id) (stored-oid id)) (recur (pop stack) seen result)
+        :else
+        (let [{:geschichte.commit/keys [parents]}
+              (or (repo/commit-by-id conn id)
+                  (throw (ex-info "Unknown Geschichte commit" {:commit id})))]
+          (recur (into (conj (pop stack) [id true])
+                       (map (fn [parent] [(:geschichte.commit/id parent) false]))
+                       parents)
+                 (conj seen id) result)))
+      result)))
+
+(defn- git-files
+  "`[path blob-oid]` of every file in the stored Git tree `oid`."
+  [object-store oid prefix]
+  (mapcat (fn [{:keys [mode name oid]}]
+            (case mode
+              "40000" (git-files object-store oid (str prefix name "/"))
+              "160000" nil
+              [[(str prefix name) oid]]))
+          (object/parse-tree (store/read-payload object-store oid))))
+
+(defn persist-missing!
+  "Store the Git objects of `commit-id` and its ancestors that are not stored
+  yet, and record each commit's OID. Returns the `:oid` of `commit-id` and how
+  many `:commits` were projected.
+
+  A commit projected once keeps its OID and is never projected again. At most
+  about 16 MiB of new objects, or one larger file, are held at a time."
+  [conn object-store commit-id]
+  (let [oids (volatile! {})       ; commit id -> OID, projected by this call
+        batch (volatile! {:objects {} :bytes 0 :commits {}})
+        blob-oids (volatile! {})  ; content id -> blob OID
+        stored-oid (fn [id]
+                     (or (@oids id)
+                         (when-let [oid (:geschichte.commit/git-oid (repo/commit-by-id conn id))]
+                           (when (store/stored? object-store oid) oid))))
+        flush! (fn []
+                 (when (or (seq (:objects @batch)) (seq (:commits @batch)))
+                   (store/persist-graph! object-store (dissoc @batch :bytes))
+                   (vreset! batch {:objects {} :bytes 0 :commits {}})))
+        add! (fn [type ^bytes payload]
+               (let [oid (object/object-id type payload)]
+                 (when-not (or (contains? (:objects @batch) oid)
+                               (store/stored? object-store oid))
+                   (vswap! batch (fn [batch]
+                                   (-> batch
+                                       (assoc-in [:objects oid] {:type type :payload payload})
+                                       (update :bytes + (alength payload)))))
+                   (when (> (:bytes @batch) batch-bytes) (flush!)))
+                 oid))
+        blob! (fn [db id]
+                (or (@blob-oids id)
+                    (let [oid (add! :blob (content/read-by-id (atom db) id))]
+                      (vswap! blob-oids assoc id oid)
+                      oid)))
+        learn-blobs!
+        ;; A stored parent names the blobs of all files it shares with a new
+        ;; commit, which saves reading and hashing them.
+        (fn [id]
+          (let [{:keys [tree]} (repo/source-view conn id)
+                root (:tree (object/parse-commit
+                             (store/read-payload object-store (stored-oid id))))]
+            (doseq [[path oid] (git-files object-store root "")
+                    :let [content (get-in tree [path :content])]
+                    :when content]
+              (vswap! blob-oids assoc content oid))))
+        tree! (fn tree! [db node]
+                (add! :tree
+                      (object/tree-payload
+                       (mapv (fn [[name {:keys [content mode] :as child}]]
+                               (if content
+                                 {:mode (git-mode mode) :name name :oid (blob! db content)}
+                                 {:mode "40000" :name name :oid (tree! db child)}))
+                             node))))
+        pending (pending-commits conn stored-oid commit-id)]
+    (run! learn-blobs!
+          (into #{}
+                (comp (mapcat (comp :geschichte.commit/parents #(repo/commit-by-id conn %)))
+                      (map :geschichte.commit/id)
+                      (remove (set pending)))
+                pending))
+    (doseq [id pending]
+      (let [commit (repo/commit-by-id conn id)
+            recorded (:geschichte.commit/git-oid commit)
+            {:keys [db tree]} (repo/source-view conn id)
+            tree-oid (tree! db (tree-trie tree))
+            payload (commit-payload commit tree-oid stored-oid nil)
+            ;; The bounded push sorts the parents of merges that record no
+            ;; first parent, and may have published this commit that way.
+            sorted #(commit-payload (update commit :geschichte.commit/parents
+                                            (partial sort-by (comp stored-oid :geschichte.commit/id)))
+                                    tree-oid stored-oid nil)
+            published? #(or (nil? recorded) (= recorded (object/object-id :commit %)))
+            payload (or (when (published? payload) payload)
+                        (let [payload (sorted)] (when (published? payload) payload))
+                        (throw (ex-info "Commit was published in a different Git form"
+                                        {:type ::projection-mismatch
+                                         :commit id :recorded recorded})))]
+        (let [oid (add! :commit payload)]
+          (vswap! oids assoc id oid)
+          (vswap! batch assoc-in [:commits id] oid))))
+    (flush!)
+    {:oid (stored-oid commit-id) :commits (count pending)}))

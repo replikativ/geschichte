@@ -94,6 +94,15 @@ local commits. Expected refusals expose `:pull/status` in `ex-data`:
 Fetch may update remote-tracking metadata even when applying the pull is refused;
 the local worktree/index remain unchanged on these precondition refusals.
 
+`transport/push!` publishes one commit. It stores the Git objects of native
+commits and records their OIDs, so each commit is projected once and keeps its
+OID; the connection must be writable. Only objects missing from the history of
+the advertised refs are sent, and `:up-to-date?` reports that nothing was. An
+existing ref only moves forward: otherwise the push throws
+`:geschichte.git.client/not-fast-forward` with `:reason` `:diverged`, or
+`:unknown-remote-commit` when the remote's commit was never fetched. `:force?`
+overrides both and discards the remote's commits.
+
 These APIs require exclusive caller ownership of the mutable repository during
 application. Checkout/materialization can replace files in multiple transactions;
 it is **not an atomic publication API for a concurrently edited live Memory**.

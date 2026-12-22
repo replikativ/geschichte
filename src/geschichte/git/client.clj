@@ -6,7 +6,9 @@
             [geschichte.git.object :as object]
             [geschichte.git.pack-write :as pack-write]
             [geschichte.git.project :as project]
+            [geschichte.git.pkt-line :as pkt]
             [geschichte.git.protocol-v2 :as protocol]
+            [geschichte.git.reachable :as reachable]
             [geschichte.git.receive-pack :as receive]
             [geschichte.git.store :as store]
             [geschichte.merge :as merge]
@@ -39,33 +41,76 @@
     (store/record-refs! conn remote refs)
     refs))
 
+(defn- require-fast-forward!
+  "`objects` are those of a projection that is not stored."
+  [object-store ref old new objects]
+  (let [refuse! (fn [reason message]
+                  (throw (ex-info (str "Refusing to update " ref ": " message)
+                                  {:type ::not-fast-forward :reason reason
+                                   :ref ref :old old :new new})))]
+    (cond
+      (contains? objects old) nil
+      (or objects (not (store/stored? object-store old)))
+      (refuse! :unknown-remote-commit
+               "the remote has commits that are not here; fetch first, or force")
+      (not (reachable/ancestor? object-store old new))
+      (refuse! :diverged
+               "it would discard commits on the remote; merge them first, or force"))))
+
 (defn prepare-push
-  "Project a Geschichte commit and build a receive-pack request. The caller sends
-  `:request` through its chosen transport and parses the response with
-  `receive-pack/parse-report`."
-  [conn commit-id {:keys [old ref capabilities project-options object-store]
+  "Build a receive-pack request that publishes a Geschichte commit. The caller
+  sends `:request` through its chosen transport and parses the response with
+  `receive-pack/parse-report`. `:up-to-date?` means there is nothing to send.
+
+  Git objects of native commits are stored on the way, so each commit is
+  projected once. `:remote-refs` are the advertised refs; only what is missing
+  from their history is packed. `:remote-capabilities` are the advertised ones.
+
+  Moving an existing ref must be a fast-forward unless `:force?`. The check
+  needs the remote's commit, which therefore has to be fetched before.
+
+  With `:project-options` the whole history is projected as they say, without
+  storing it."
+  [conn commit-id {:keys [old ref capabilities project-options object-store force?
+                          remote-refs remote-capabilities]
                    :or {old receive/zero-oid
                         ref "refs/heads/main"
-                        capabilities ["report-status" "object-format=sha1"]}}]
+                        capabilities ["report-status" "object-format=sha1"]
+                        remote-capabilities #{"ofs-delta"}}}]
   (if commit-id
-    (let [[graph packed]
-          (store/with-store
-            (or object-store conn)
-            (fn [object-store]
-              (let [{:keys [objects] :as graph}
-                    (project/project conn commit-id
-                                     (assoc project-options :object-store object-store))
-                    out (ByteArrayOutputStream.)]
-                (pack-write/write! object-store (keys objects) out {:objects objects})
-                [graph (.toByteArray out)])))]
-      {:oid (:oid graph)
-       :objects (count (:objects graph))
-       :pack-bytes (alength ^bytes packed)
-       :request
-       (receive/request
-        {:updates [{:old old :new (:oid graph) :ref ref}]
-         :capabilities capabilities
-         :pack packed})})
+    (store/with-store
+      (or object-store conn)
+      (fn [object-store]
+        (let [{:keys [oid objects]}
+              (if project-options
+                (project/project conn commit-id
+                                 (assoc project-options :object-store object-store))
+                (project/persist-missing! conn object-store commit-id))]
+          (if (= oid old)
+            {:oid oid :objects 0 :pack-bytes 0 :up-to-date? true
+             :request (pkt/encode [:flush])}
+            (let [_ (when-not (or force? (= old receive/zero-oid))
+                      (require-fast-forward! object-store ref old oid objects))
+                  {:keys [oids known?]}
+                  (if objects
+                    {:oids (keys objects) :known? (constantly false)}
+                    (reachable/missing object-store [oid] (cons old (vals remote-refs))))
+                  out (ByteArrayOutputStream.)
+                  written (pack-write/write!
+                           object-store oids out
+                           {:objects objects
+                            :known (if (contains? remote-capabilities "no-thin")
+                                     (constantly false) known?)
+                            :ofs-delta? (contains? remote-capabilities "ofs-delta")})
+                  packed (.toByteArray out)]
+              {:oid oid
+               :objects (:objects written)
+               :pack-bytes (alength packed)
+               :request
+               (receive/request
+                {:updates [{:old old :new oid :ref ref}]
+                 :capabilities capabilities
+                 :pack packed})})))))
     {:oid receive/zero-oid
      :objects 0
      :pack-bytes 0
@@ -109,15 +154,17 @@
               (:refs fetched)))))
 
 (defn- ensure-current-oid! [conn object-store commit opts]
-  (or (:geschichte.commit/git-oid
-       (repo/commit-by-id conn (:geschichte.commit/id commit)))
-      (let [_ (when (:import-budget opts)
-                (throw (ex-info "Budgeted pull requires an existing Git object identity for the local tip"
-                                {:type ::unsupported-local-projection})))
-            graph (project/project conn (:geschichte.commit/id commit)
-                                   {:object-store object-store})]
-        (store/persist-graph! (or object-store conn) graph)
-        (:oid graph))))
+  (store/with-store
+    (or object-store conn)
+    (fn [object-store]
+      (let [id (:geschichte.commit/id commit)
+            oid (:geschichte.commit/git-oid (repo/commit-by-id conn id))]
+        (cond
+          (and oid (or (:import-budget opts) (store/stored? object-store oid))) oid
+          (:import-budget opts)
+          (throw (ex-info "Budgeted pull requires an existing Git object identity for the local tip"
+                          {:type ::unsupported-local-projection}))
+          :else (:oid (project/persist-missing! conn object-store id)))))))
 
 (defn- git-ancestor?
   [conn object-store ancestor descendant opts]

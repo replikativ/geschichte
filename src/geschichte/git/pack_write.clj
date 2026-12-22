@@ -67,11 +67,12 @@
 
   `:objects` supplies `{oid {:type :payload}}` for objects that may not be
   stored. `:known` is a predicate for OIDs the receiver already has; deltas against
-  them are kept, producing a thin pack. Returns how many entries were
+  them are kept, producing a thin pack. `:ofs-delta? false` names bases by OID
+  for receivers without the `ofs-delta` capability. Returns how many entries were
   `:copied` and `:encoded`, and the `:bytes` written."
   ([object-store oids out] (write! object-store oids out nil))
-  ([object-store oids ^OutputStream out {:keys [known objects]
-                                         :or {known (constantly false)}}]
+  ([object-store oids ^OutputStream out {:keys [known objects ofs-delta?]
+                                         :or {known (constantly false) ofs-delta? true}}]
    (let [located (locate object-store (into [] (distinct) oids) objects)
          wanted (HashMap.)
          layouts (into {}
@@ -121,12 +122,12 @@
                      (nil? base-oid)
                      (do (.write stream (pack/entry-header storage-type size)) (copy!))
 
-                     (and base-position (not (neg? (long base-position))))
+                     (and ofs-delta? base-position (not (neg? (long base-position))))
                      (do (.write stream (pack/entry-header :ofs-delta size))
                          (.write stream (ofs-distance (- start (long base-position))))
                          (copy!))
 
-                     (and (nil? base-position) (known base-oid))
+                     (if base-position (not (neg? (long base-position))) (known base-oid))
                      (do (.write stream (pack/entry-header :ref-delta size))
                          (.write stream (object/hex->bytes base-oid))
                          (copy!))
