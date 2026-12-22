@@ -143,6 +143,14 @@
 
 (defn- reader-for [{:keys [merge-budget sync?] :as opts}]
   (cond
+    ;; Konserve has usually loaded the value already; draining it through a
+    ;; growing buffer would copy it several times over.
+    #?@(:clj [(and sync? (nil? merge-budget))
+              (let [to-bytes (binary/to-bytes opts)]
+                (fn [{:keys [input-stream] :as value}]
+                  (if (instance? InputStream input-stream)
+                    (.readAllBytes ^InputStream input-stream)
+                    (to-bytes value))))])
     (nil? merge-budget) (binary/to-bytes opts)
     sync? #(bounded-binary % opts)
     :else (fn [value]

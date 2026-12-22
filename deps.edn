@@ -52,6 +52,9 @@
   :bench-objects {:extra-paths ["dev"]
                   :main-opts ["-m" "geschichte.bench-objects"]}
 
+  :bench-memory {:extra-paths ["dev"]
+                 :main-opts ["-m" "geschichte.bench-memory"]}
+
   :cli {:main-opts ["-m" "geschichte.cli"]}
 
   ;; Semantic code search (geschichte.code.embed): embeddings → Proximum KNN as
