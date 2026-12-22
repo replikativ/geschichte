@@ -75,6 +75,18 @@
   [object-store oid]
   (dissoc (peel (partial read-stored object-store) oid) :payload))
 
+(defn commit
+  "The stored commit `oid`: its `:oid`, `:tree`, `:parents` and `:time`."
+  [object-store oid]
+  (parse-commit oid (:payload (require-stored object-store oid :commit))))
+
+(defn commit-oids
+  "The commits among `oids`, following annotated tags."
+  [object-store oids]
+  (into [] (comp (map #(peel-stored object-store %)) (filter #(= :commit (:type %)))
+                 (map :oid) (distinct))
+        oids))
+
 (defn- newest-first []
   (PriorityQueue. 64 ^java.util.Comparator
                   (fn [left right] (compare [(:time right) (:oid right)]
@@ -145,10 +157,11 @@
                          (do (load! oid) (visit! oid))))))
             wants)))
 
-(defn- new-commits
+(defn new-commits
   "Commits reachable from `wants` but not from `haves`, and the known commits
-  they directly build on."
-  [object-store wants haves]
+  they directly build on. Commits in the set `shallow` count as having no
+  parents."
+  [object-store wants haves shallow]
   (let [commits (HashMap.) ; oid -> parsed commit, or nil when a have is not stored
         known (HashSet.)
         open (HashSet.)    ; queued commits not (yet) known to the receiver
@@ -162,7 +175,8 @@
                                   (if known?
                                     (read-stored object-store oid)
                                     (require-stored object-store oid :commit))]
-                         (parse-commit oid payload))))
+                         (cond-> (parse-commit oid payload)
+                           (shallow oid) (assoc :parents [])))))
                ;; Visit again when a commit turns out to be known after all, so
                ;; that its ancestors learn it too.
                (let [first? (.add queued oid)
@@ -203,14 +217,19 @@
     (while (not (.isEmpty pending))
       (each-entry! (:payload (require-stored object-store (.pop pending) :tree)) visit!))))
 
-(defn- list-missing [object-store wants haves check-blob!]
+(defn- list-missing [object-store wants haves shallow check-blob!]
   (let [wants (into [] (comp (distinct) (map #(peel (partial require-stored object-store) %))) wants)
         haves (into [] (comp (distinct) (keep #(peel (partial read-stored object-store) %))) haves)
         of-type (fn [type objects] (into [] (comp (filter #(= type (:type %))) (map :oid)) objects))
         {:keys [commits boundary]}
-        (new-commits object-store (of-type :commit wants) (of-type :commit haves))
+        (new-commits object-store (of-type :commit wants) (of-type :commit haves) shallow)
         known (HashSet.)
         found (ArrayList.)]
+    ;; A cut history may not lead back to the haves, but their files are held.
+    (doseq [{:keys [oid tree]} (when (seq shallow)
+                                 (map #(commit object-store %) (of-type :commit haves)))]
+      (.add known oid)
+      (mark-tree! object-store tree known nil nil))
     (doseq [{:keys [oid tree]} boundary]
       (.add known oid)
       (mark-tree! object-store tree known nil nil))
@@ -236,15 +255,19 @@
   Returns `:oids` to send and `:known?`, a predicate for objects the receiver
   surely has. `haves` that are not stored here are ignored. Objects the
   receiver holds only in older commits may be listed again. The history of
-  `wants` must be complete; missing blobs go unnoticed."
-  [object-store wants haves]
-  (list-missing object-store wants haves nil))
+  `wants` must be complete; missing blobs go unnoticed.
+
+  The parents of commits in the set `shallow` are neither sent nor assumed to
+  be held."
+  ([object-store wants haves] (missing object-store wants haves #{}))
+  ([object-store wants haves shallow]
+   (list-missing object-store wants haves shallow nil)))
 
 (defn require-connected!
   "Throw `::missing-object` unless everything reachable from `tips` is stored.
   This is known for `connected`, whose history is not checked again."
   [object-store tips connected]
-  (list-missing object-store tips connected
+  (list-missing object-store tips connected #{}
                 #(let [type (store/stored-type object-store %)]
                    (when-not (= :blob type) (incomplete! % :blob type))))
   nil)

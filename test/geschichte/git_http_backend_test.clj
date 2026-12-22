@@ -239,7 +239,6 @@
                        err))]
        (is (str/includes? (failure "-c" "protocol.version=0" "clone" url "old")
                           "remote error: this server requires Git protocol version 2"))
-       (is (str/includes? (failure "clone" "--depth" "1" url "shallow") "does not support shallow"))
        (git directory "clone" "-q" url "clone")
        (native-commit! (io/file directory "clone") "mine")
        (is (str/includes? (failure "-C" "clone" "push" "origin" "main")
@@ -265,7 +264,7 @@
         (is (= 413 (:status (post handler (byte-array (inc (* 10 1024 1024)))))))
         (let [response (ask :get "/repo.git/info/refs" :query-string "service=git-upload-pack" :headers v2)]
           (is (= "no-cache, max-age=0, must-revalidate" (get-in response [:headers "Cache-Control"])))
-          (is (= ["version 2\n" "agent=geschichte\n" "ls-refs=unborn\n" "fetch=wait-for-done\n"
+          (is (= ["version 2\n" "agent=geschichte\n" "ls-refs=unborn\n" "fetch=shallow wait-for-done\n"
                   "server-option\n" "object-format=sha1\n" :flush]
                  (frames response))))
         (is (nil? (:body (ask :head "/repo.git/info/refs"
@@ -285,7 +284,7 @@
         (is (= ["ERR mismatched object format: server sha1; client sha256"]
                (answer "command=ls-refs\n" "object-format=sha256\n")))
         (is (= ["ERR unexpected line: 'nonsense'"] (answer "command=ls-refs\n" :delimiter "nonsense\n")))
-        (is (= ["ERR unexpected line: 'deepen 1'"] (answer "command=fetch\n" :delimiter "deepen 1\n")))
+        (is (= ["ERR unexpected line: 'filter blob:none'"] (answer "command=fetch\n" :delimiter "filter blob:none\n")))
         (is (= [(str "ERR upload-pack: not our ref " unknown)]
                (answer "command=fetch\n" :delimiter (str "want " unknown "\n") "done\n")))
         (is (= [] (answer "command=fetch\n" :delimiter "done\n")) "nothing wanted")))))
@@ -361,3 +360,118 @@
              (is (str/includes? err "aborting due to possible repository corruption"))
              (is (= "damaged" (ex-message (deref reported 5000 nil))))))
          (finally (Thread/setDefaultUncaughtExceptionHandler handler)))))))
+
+;; Shallow clones
+
+(defn- history
+  "The commits of a bare clone, and where it is cut."
+  [clone]
+  {:commits (set (str/split-lines (git clone "rev-list" "--all")))
+   :shallow (let [file (io/file clone "shallow")]
+              (when (.exists file) (set (str/split-lines (slurp file)))))})
+
+(defn- dated-commit! [work path day]
+  (io/make-parents (io/file work path))
+  (spit (io/file work path) path)
+  (git work "add" ".")
+  (let [{:keys [exit err]}
+        (shell/sh "git" "-C" (str work) "-c" "user.name=Grace" "-c" "user.email=grace@example.org"
+                  "-c" "commit.gpgsign=false" "commit" "-q" "-m" path
+                  :env (assoc (into {} (System/getenv))
+                              "GIT_COMMITTER_DATE" (format "2026-01-%02dT12:00:00Z" day)))]
+    (when-not (zero? exit) (throw (ex-info err {})))))
+
+(def ^:private shallow-scenarios
+  "Options of a clone, then of the fetches that follow it."
+  [[["--depth" "1"] ["--deepen" "1"] ["--deepen" "3"] ["--depth" "2"] ["--unshallow"]]
+   [["--depth" "5"] ["--deepen" "2"] ["--depth" "100"]]
+   [["--depth" "3"] ["--shallow-since" "2026-01-07T00:00:00Z"] ["--unshallow"]]
+   [["--shallow-since" "2026-01-10T00:00:00Z"] ["--deepen" "1"]]
+   [["--shallow-exclude" "v1"] ["--deepen" "1"] ["--unshallow"]]
+   [["--shallow-exclude" "v1" "--shallow-since" "2026-01-08T00:00:00Z"]]
+   [["--depth" "2" "--no-single-branch"] ["--tags"]]
+   [[] ["--depth" "2"] ["--unshallow"]]])
+
+(deftest histories-are-cut-where-git-cuts-them
+  (with-directory
+    (fn [upstream]
+      (let [commits! (fn [branch days]
+                       (run! #(dated-commit! upstream (str branch "/" %) %) days))]
+        (git upstream "init" "-q" "-b" "main")
+        (commits! "main" (range 1 6))
+        (git upstream "tag" "-a" "v1" "-m" "v1")
+        (git upstream "switch" "-q" "-c" "topic" "HEAD~2")
+        (commits! "topic" (range 6 9))
+        (git upstream "switch" "-q" "main")
+        (commits! "main" (range 9 12))
+        (git upstream "merge" "-q" "--no-edit" "topic")
+        ;; Geschichte serves its own branches, here only main.
+        (git upstream "branch" "-q" "-D" "topic")
+        (commits! "main" (range 12 15)))
+      (serving
+       (fn [conn url directory]
+         (ssh/clone! conn "origin" #(ssh/local-argv {:path (str upstream) :service %}) nil)
+         (doseq [[index [clone-options & fetches]] (map-indexed vector shallow-scenarios)]
+           ;; Every step is taken by two clones, one of them served by Git.
+           (let [clones (mapv (fn [[kind source]]
+                                (let [name (str kind index)]
+                                  (apply git directory
+                                         (concat ["clone" "-q" "--bare"] clone-options [source name]))
+                                  (io/file directory name)))
+                              [["git" (str "file://" upstream)] ["ours" url]])
+                 same! (fn [step]
+                         (testing (str clone-options " " step)
+                           (is (apply = (map history clones)))
+                           (is (= "" (git (peek clones) "fsck" "--strict" "--no-dangling")))))]
+             (same! "clone")
+             (doseq [options fetches]
+               (run! #(apply git % (concat ["fetch" "-q"] options ["origin" "+main:main"])) clones)
+               (same! options)))))))))
+
+(deftest shallow-clones-follow-new-commits
+  (serving
+   (fn [conn url directory]
+     (dotimes [index 5] (commit! conn (str "dir/file" index) (str index)))
+     (git directory "clone" "-q" "--depth" "1" url "clone")
+     (let [clone (io/file directory "clone")
+           received #(parse-long (second (re-find #"in-pack: (\d+)" (git clone "count-objects" "-v"))))
+           fetch! (fn [& options]
+                    (let [before (received)]
+                      (apply git clone (concat ["-c" "fetch.unpackLimit=1" "fetch" "-q"] options))
+                      (- (received) before)))
+           commits #(git clone "rev-list" "--count" "origin/main")]
+       (is (= "1" (commits)))
+       (is (= "4" (slurp (io/file clone "dir/file4"))))
+       (commit! conn "dir/new" "new")
+       (is (= 4 (fetch!)) "a commit, two trees, and a blob")
+       (is (= "2" (commits)))
+       (testing "a history cut anew does not bring held files again"
+         (commit! conn "dir/newer" "newer")
+         (is (= 4 (fetch! "--depth" "1")))
+         (is (= "1" (commits))))
+       (testing "a deeper one brings no more than the older commits"
+         (is (>= 3 (fetch! "--deepen" "1")))
+         (is (= "2" (commits))))
+       (fetch! "--unshallow")
+       (is (= "7" (commits)))
+       (is (= "" (git clone "fsck" "--strict" "--no-dangling")))))))
+
+(deftest impossible-limits-are-refused
+  (with-handler
+    (fn [conn handler]
+      (commit! conn "a" "one")
+      (let [oid (main-oid handler)
+            tree (:tree (object/parse-commit (store/read-payload conn oid)))
+            elsewhere (str "shallow " (apply str (repeat 40 "a")))
+            answer (fn [& lines]
+                     (first (frames (post handler (protocol/fetch-request
+                                                   {:wants [oid] :options lines})))))]
+        (is (= "ERR upload-pack: invalid deepen: deepen 0" (answer "deepen 0")))
+        (is (= "ERR upload-pack: invalid deepen: deepen x" (answer "deepen x")))
+        (is (= "ERR upload-pack: deepen and deepen-since (or deepen-not) cannot be used together"
+               (answer "deepen 1" "deepen-since 5")))
+        (is (= "ERR upload-pack: deepen-not is not a ref: nonsense" (answer "deepen-not nonsense")))
+        (is (= "ERR no commits selected for shallow requests" (answer "deepen-not main")))
+        (is (= (str "ERR upload-pack: invalid shallow object " tree) (answer (str "shallow " tree))))
+        (is (= "shallow-info\n" (answer elsewhere "deepen 1")))
+        (is (= "packfile\n" (answer elsewhere)) "a commit that is not stored here is ignored")))))
