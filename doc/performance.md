@@ -124,6 +124,21 @@ and the number of objects listed, not their size. Clones that share an object
 store share its caches. A push is the exception: the client holds the finished
 pack in memory before sending it.
 
+Served over HTTP to a native `git clone --bare` on the same machine, with a heap
+of 256 MiB. The time includes the client's own indexing of the pack, which alone
+takes 0.5 s for Datahike and 7.5 s for PyMC:
+
+| Operation | Datahike | PyMC |
+|---|---:|---:|
+| Clone | 1.6 s | 12.7 s |
+| The same clone served by Git (`file://`) | 0.6 s | 9.1 s |
+| Four clones at once | 2.9 s | 28.2 s |
+| Fetch with nothing new | 0.1 s | 0.1 s |
+| Fetch after one commit made in Geschichte | 0.5 s | 0.6 s |
+
+Four PyMC clones at once spend about half their time collecting garbage in
+256 MiB.
+
 Pack chunks are read whole into the chunk cache, about 3 ms for 4 MiB through
 Konserve. A prototype that memory-mapped the chunk files instead was no faster
 end to end, because inflating and hashing dominate; it would keep that cache

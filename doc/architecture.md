@@ -208,6 +208,13 @@ importing 103 objects (36 REF_DELTA entries) and both HEAD/main refs.
 The same backend accepted a Geschichte-projected commit and pack over smart HTTP,
 returned `unpack ok`, updated main, and produced a repository passing strict fsck.
 
+The server side follows Git's own files, so that more of it can be ported piece
+by piece: `geschichte.git.serve` (capabilities and dispatch, `serve.c`),
+`ls-refs`, `upload-pack` (negotiation and packs) and `http-backend` (status
+codes, headers, request bodies). Only the last knows about HTTP. Requests are
+stateless, and each reads the pack catalog once. Unlike Git, which mostly just
+hangs up, it answers an invalid request with an `ERR` packet.
+
 SSH uses a stateful process seam: stream the service advertisement through its
 flush packet, write one protocol command on the same process, then consume the
 response. Command construction is argv-based with an escaped remote repository

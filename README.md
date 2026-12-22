@@ -130,8 +130,8 @@ src/geschichte/
   query.cljc           Datalog-shaped views (commits, refs, paths)
   schema.cljc          the Datahike schema the repository lives in
   git/                 Git interop — object, pack, pack-index, revision,
-                       protocol_v2, receive_pack, http, ssh, transport,
-                       command, compatibility
+                       protocol_v2, receive_pack, http, http_backend, ssh,
+                       transport, command, compatibility
   cli.clj              the `ges` entrypoint (native-image target)
 ```
 
