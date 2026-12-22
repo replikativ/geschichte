@@ -345,6 +345,68 @@
   (io-result #?(:clj (d/merge-db conn parents tx-data)
                 :cljs (d/merge-db! conn parents tx-data))))
 
+(defn- retract-entities [db attr]
+  (mapv (fn [[eid]] [:db/retractEntity eid])
+        (d/q '[:find ?e :in $ ?attr :where [?e ?attr]] db attr)))
+
+(defn- retract-paths [db attr paths]
+  (mapv (fn [[eid]] [:db/retractEntity eid])
+        (d/q '[:find ?e
+               :in $ ?attr [?path ...]
+               :where [?e ?attr ?path]]
+             db attr (vec paths))))
+
+(defn- materialize-tx [tree]
+  (mapcat
+   (fn [[path {:keys [content size mode]}]]
+     [{:geschichte.work/path path
+       :geschichte.work/content [:geschichte.content/id content]
+       :geschichte.work/size size
+       :geschichte.work/mode mode}
+      {:geschichte.stage/path path
+       :geschichte.stage/state :present
+       :geschichte.stage/content [:geschichte.content/id content]
+       :geschichte.stage/size size
+       :geschichte.stage/mode mode}])
+   tree))
+
+(defn- untracked-in [status tree]
+  (set/intersection (set (:untracked status)) (set (keys tree))))
+
+(defn- checkout-tx
+  "Replace the index and the tracked files of `db` with `tree`."
+  [db tree]
+  (let [tracked-paths (set/union (set (keys (query/stage db))) (set (keys tree)))]
+    (repo/validate-worktree! db (merge (apply dissoc (query/worktree db) tracked-paths) tree))
+    (concat (retract-paths db :geschichte.work/path tracked-paths)
+            (retract-entities db :geschichte.stage/path)
+            (materialize-tx tree))))
+
+(defn headless?
+  "Whether the canonical branch `db` is marked as having no checkout, with
+  Git's `core.bare`. Workspaces inherit the setting but always have one."
+  [db]
+  (and (= canonical-branch (get-in db [:config :branch] canonical-branch))
+       (= "true" (get (query/configuration db) "core.bare"))))
+
+(defn- publication-checkout
+  "What publishing `tree` to the checked-out `ref` of `db` changes in its index
+  and worktree. Refuses to lose uncommitted work."
+  [db ref tree]
+  (platform-async
+   (let [status (await (repo/status (atom db)))
+         overwritten (untracked-in status tree)
+         refuse! (fn [reason message data]
+                   (throw (ex-info (str "Cannot publish to " ref ", which is checked out: " message)
+                                   (assoc data :type ::checkout-in-the-way :reason reason :ref ref))))]
+     (when (:geschichte.repo/merge-parent (query/repository db))
+       (refuse! :pending-merge "a merge is pending" {}))
+     (when (or (seq (:staged status)) (seq (:unstaged status)))
+       (refuse! :uncommitted-changes "it has uncommitted changes" {:status status}))
+     (when (seq overwritten)
+       (refuse! :untracked-files "it would overwrite untracked files" {:paths overwritten}))
+     (vec (checkout-tx db tree)))))
+
 (defn- create-publication-ref-tx [db ref tip]
   (when (d/q '[:find ?e . :in $ ?name :where [?e :geschichte.ref/name ?name]] db ref)
     (throw (ex-info "Publication ref was created while preparing publication"
@@ -365,6 +427,14 @@
                     {:type ::stale-publication :expected-checkpoint expected
                      :checkpoint (d/commit-id db)})))
   tx-data)
+
+(defn- unchanged-head-tx [db head]
+  ;; Publishing to a ref does not touch files only as long as it stays so.
+  (when-not (= head (query/current-ref db))
+    (throw (ex-info "Canonical HEAD changed while preparing publication"
+                    {:type ::stale-publication :expected-head head
+                     :head (query/current-ref db)})))
+  [])
 
 (defn publication-profile
   "Positive compatibility marker: consumers must not send create-only options
@@ -388,6 +458,14 @@
   is checked before metadata projection and again in the serialized writer,
   allowing callers to preflight finite bounds on the exact target snapshot.
   The caller must separately own/exclude concurrent writes to the workspace.
+
+  When the canonical connection itself has the ref checked out, its index and
+  tracked files move along in the same transaction; otherwise its next commit
+  would undo the published one. Uncommitted changes, a pending merge or an
+  untracked file in the way refuse with `::checkout-in-the-way`, also with
+  `:force?`, and any concurrent transaction with `::stale-publication`. A
+  canonical branch nobody edits should set `core.bare` to \"true\"; then only the
+  ref moves. See `headless?`.
 
   Only reachable immutable commit metadata and the selected ref are copied to
   the canonical current DB. The workspace's worktree, index, config, and other
@@ -430,6 +508,10 @@
                               {:ref ref :expected canonical-ref :new tip})))
           view (await (repo/source-view (atom source-db) tip))
           tree (:tree view)
+          _ (path-tree/assert-valid! tree)
+          head (query/current-ref canonical-db)
+          checked-out? (and (= ref head) (not= canonical-ref tip) (not (headless? canonical-db)))
+          checkout (when checked-out? (await (publication-checkout canonical-db ref tree)))
           transfer (transfer-data (:db view) canonical-db commits tip tree)
           ref-entity (d/q '[:find ?ref .
                             :in $ ?name
@@ -447,11 +529,11 @@
                        :else
                        [:db.fn/call update-publication-ref-tx ref ref-entity canonical-ref tip])
           workspace-head (d/commit-id source-db)
-          tx-data (conj (:tx-data transfer) ref-update)
-          tx-data (if expected-checkpoint
-                    [[:db.fn/call guarded-publication-tx expected-checkpoint tx-data]]
-                    tx-data)]
-      (path-tree/assert-valid! tree)
+          tx-data (conj (into (:tx-data transfer) checkout) ref-update)
+          guard (or expected-checkpoint (when checked-out? (d/commit-id canonical-db)))
+          tx-data (if guard
+                    [[:db.fn/call guarded-publication-tx guard tx-data]]
+                    (into [[:db.fn/call unchanged-head-tx head]] tx-data))]
       (await (merge-data canonical #{workspace-head} tx-data))
       (cond-> {:ref ref
                :old canonical-ref
@@ -460,33 +542,9 @@
                :copied-content (count (:copied-content transfer))
                :workspace-commit workspace-head
                :forced? force?}
+        checked-out? (assoc :checkout-updated? true)
         create-only? (assoc :created? true)
         expected-checkpoint (assoc :expected-checkpoint expected-checkpoint))))))
-
-(defn- retract-entities [db attr]
-  (mapv (fn [[eid]] [:db/retractEntity eid])
-        (d/q '[:find ?e :in $ ?attr :where [?e ?attr]] db attr)))
-
-(defn- retract-paths [db attr paths]
-  (mapv (fn [[eid]] [:db/retractEntity eid])
-        (d/q '[:find ?e
-               :in $ ?attr [?path ...]
-               :where [?e ?attr ?path]]
-             db attr (vec paths))))
-
-(defn- materialize-tx [tree]
-  (mapcat
-   (fn [[path {:keys [content size mode]}]]
-     [{:geschichte.work/path path
-       :geschichte.work/content [:geschichte.content/id content]
-       :geschichte.work/size size
-       :geschichte.work/mode mode}
-      {:geschichte.stage/path path
-       :geschichte.stage/state :present
-       :geschichte.stage/content [:geschichte.content/id content]
-       :geschichte.stage/size size
-       :geschichte.stage/mode mode}])
-   tree))
 
 (defn- advance-basis [db]
   {:store (select-keys (get-in db [:config :store]) [:backend :id])
@@ -572,9 +630,7 @@
                               {:ref ref :old old :new tip})))
           view (await (repo/source-view source tip))
           tree (:tree view)
-          conflicting-untracked (set/intersection
-                                 (set (:untracked status))
-                                 (set (keys tree)))
+          conflicting-untracked (untracked-in status tree)
           _ (when (seq conflicting-untracked)
               (throw (ex-info "Workspace advance would overwrite untracked files"
                               {:ref ref :paths conflicting-untracked})))
@@ -586,16 +642,9 @@
           ref-update [:db.fn/cas ref-eid :geschichte.ref/target
                       (when old [:geschichte.commit/id old])
                       [:geschichte.commit/id tip]]
-          tracked-paths (set/union (set (keys (query/stage target-db)))
-                                   (set (keys tree)))
-          _ (repo/validate-worktree! target-db
-                                     (merge (apply dissoc (query/worktree target-db) tracked-paths) tree))
           tx-data (vec
                    (concat (:tx-data transfer)
-                           (retract-paths target-db :geschichte.work/path
-                                          tracked-paths)
-                           (retract-entities target-db :geschichte.stage/path)
-                           (materialize-tx tree)
+                           (checkout-tx target-db tree)
                            [ref-update]))
           canonical-head (d/commit-id source-db)]
       (await (merge-data workspace #{canonical-head}

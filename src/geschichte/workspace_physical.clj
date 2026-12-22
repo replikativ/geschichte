@@ -310,6 +310,9 @@
     (throw (ex-info "the canonical workspace is already published" {})))
   (let [canonical (d/connect (branch-config locator workspace/canonical-branch))]
     (try
+      ;; Every directory has a workspace of its own; nobody edits here.
+      (when-not (workspace/headless? @canonical)
+        (repo/set-config! canonical "core.bare" "true"))
       (workspace/publish! canonical workspace-conn {:create? true})
       (finally (d/release canonical)))))
 

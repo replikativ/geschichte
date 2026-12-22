@@ -19,8 +19,10 @@ Geschichte:                         commit A -> snapshot C2
 Git:                                 commit OID -> projection of A
 ```
 
-The canonical Datahike `:db` branch is deliberately headless: it is the serialized
-publication authority, not a checkout. Every physical or virtual checkout has a
+In the `ges` CLI the canonical Datahike `:db` branch is deliberately headless
+(`core.bare`): it is the serialized publication authority, not a checkout.
+Applications may instead edit files on `:db` directly; publishing then updates
+that checkout too ([Workspaces](workspaces.md)). In the CLI, every physical or virtual checkout has a
 private Datahike branch, even the initial directory. Thus several agents can check
 out `refs/heads/main` simultaneously without Git's shared-worktree restriction.
 They commit locally, explicitly publish a fast-forward into `:db`, and explicitly

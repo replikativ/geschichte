@@ -519,3 +519,100 @@
               (is (= (d/commit-id @after-edit) (:expected-checkpoint result)))))
           (finally (d/release worker))))
       (finally (cleanup f)))))
+
+(defn- publisher
+  "A workspace with one commit more than `canonical`: `added.txt`, and
+  `base.txt` changed."
+  [{:keys [cfg canonical]}]
+  (workspace/fork! canonical "publisher")
+  (let [worker (d/connect (assoc cfg :branch (workspace/branch-key "publisher")))]
+    (repo/write! worker "base.txt" (->bytes "changed\n"))
+    (repo/write! worker "added.txt" (->bytes "added\n"))
+    (repo/stage-all! worker)
+    (repo/commit! worker {:message "work"})
+    worker))
+
+(defn- with-publisher [f]
+  (let [{:keys [canonical] :as fixture} (fixture)]
+    (try
+      (let [worker (publisher fixture)]
+        (try (f canonical worker) (finally (d/release worker))))
+      (finally (cleanup fixture)))))
+
+(deftest publication-updates-a-clean-checkout
+  (with-publisher
+    (fn [canonical worker]
+      (repo/write! canonical "notes.txt" (->bytes "untracked"))
+      (let [{:keys [new checkout-updated?]} (workspace/publish! canonical worker)]
+        (is checkout-updated?)
+        (is (= {:head new :staged [] :unstaged [] :untracked ["notes.txt"]}
+               (select-keys (repo/status canonical) [:head :staged :unstaged :untracked])))
+        (is (= "changed\n" (text (repo/read canonical "base.txt")))))
+      (testing "the next commit keeps what was published"
+        (repo/stage! canonical ["notes.txt"])
+        (repo/commit! canonical {:message "notes"})
+        (is (= #{"base.txt" "added.txt" "notes.txt"}
+               (set (keys (repo/tree-at canonical (repo/head-commit canonical))))))))))
+
+(deftest publication-does-not-lose-uncommitted-work
+  (doseq [[reason edit!]
+          {:uncommitted-changes #(repo/write! % "base.txt" (->bytes "mine"))
+           :untracked-files #(repo/write! % "added.txt" (->bytes "mine"))
+           :pending-merge
+           (fn [conn]
+             (d/transact conn [{:geschichte.repo/id (:geschichte.repo/id (query/repository @conn))
+                                :geschichte.repo/merge-parent
+                                [:geschichte.commit/id (:geschichte.commit/id (repo/head-commit conn))]}]))}
+          force? [false true]]
+    (testing [reason force?]
+      (with-publisher
+        (fn [canonical worker]
+          (edit! canonical)
+          (let [before @canonical
+                error (try (workspace/publish! canonical worker {:force? force?})
+                           (catch Exception error error))]
+            (is (= {:type ::workspace/checkout-in-the-way :reason reason :ref "refs/heads/main"}
+                   (select-keys (ex-data error) [:type :reason :ref])))
+            (is (= before @canonical))
+            (testing "but another ref can be published"
+              (is (not (:checkout-updated? (workspace/publish! canonical worker
+                                                               {:ref "review" :create? true
+                                                                :commit (repo/head-commit worker)})))))))))))
+
+(deftest a-headless-canonical-branch-keeps-no-files
+  (with-publisher
+    (fn [canonical worker]
+      (repo/set-config! canonical "core.bare" "true")
+      (let [files (repo/worktree canonical)
+            {:keys [new] :as published} (workspace/publish! canonical worker)]
+        (is (not (:checkout-updated? published)))
+        (is (= files (repo/worktree canonical)))
+        (is (= new (get (repo/refs canonical) "refs/heads/main"))))
+      (testing "a workspace forked from it is not headless"
+        (workspace/fork! canonical "child")
+        (let [child (d/connect (assoc (:config @canonical) :branch (workspace/branch-key "child")))]
+          (try
+            (is (workspace/headless? @canonical))
+            (is (not (workspace/headless? @child)))
+            (finally (d/release child))))))))
+
+(deftest publication-notices-concurrent-edits
+  (doseq [[ref edit!] {"main" #(repo/write! % "base.txt" (->bytes "mine"))
+                       "topic" #(repo/checkout! % "topic")}]
+    (testing ref
+      (with-publisher
+        (fn [canonical worker]
+          (repo/branch! canonical "topic")
+          (let [merge-var (ns-resolve 'geschichte.workspace 'merge-data)
+                merge-data @merge-var
+                after (atom nil)
+                error (with-redefs-fn
+                        {merge-var (fn [conn parents tx]
+                                     (edit! canonical)
+                                     (reset! after @canonical)
+                                     (merge-data conn parents tx))}
+                        #(try (workspace/publish! canonical worker
+                                                  {:ref ref :commit (repo/head-commit worker)})
+                              (catch Exception error error)))]
+            (is (= ::workspace/stale-publication (:type (ex-data error))))
+            (is (= @after @canonical))))))))
