@@ -211,9 +211,15 @@ returned `unpack ok`, updated main, and produced a repository passing strict fsc
 The server side follows Git's own files, so that more of it can be ported piece
 by piece: `geschichte.git.serve` (capabilities and dispatch, `serve.c`),
 `ls-refs`, `upload-pack` (negotiation and packs), `shallow` (where to cut
-history) and `http-backend` (status codes, headers, request bodies). Only the last knows about HTTP. Requests are
+history), `receive-pack-server` (pushes) and `http-backend` (status codes,
+headers, request bodies). Only the last knows about HTTP. Requests are
 stateless, and each reads the pack catalog once. Unlike Git, which mostly just
 hangs up, it answers an invalid request with an `ERR` packet.
+
+The pack of a push becomes visible in one transaction, after its objects were
+found complete and the host has allowed an update that needs it. Each branch is
+then checked out in a temporary Datahike workspace, writing only the files that
+differ, and published from there like any other workspace.
 
 SSH uses a stateful process seam: stream the service advertisement through its
 flush packet, write one protocol command on the same process, then consume the

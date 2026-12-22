@@ -3,15 +3,17 @@
   (:require [clojure.java.io :as io]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [are deftest is testing]]
             [datahike.api :as d]
             [geschichte.git-http-server :as server]
             [geschichte.git.http :as http]
             [geschichte.git.http-backend :as backend]
             [geschichte.git.object :as object]
+            [geschichte.git.pack :as pack]
             [geschichte.git.pack-write :as pack-write]
             [geschichte.git.pkt-line :as pkt]
             [geschichte.git.protocol-v2 :as protocol]
+            [geschichte.git.receive-pack :as receive]
             [geschichte.git.ssh :as ssh]
             [geschichte.git.store :as store]
             [geschichte.merge :as merge]
@@ -60,13 +62,14 @@
 
 (defn- serving
   "Call `(f conn url directory)` while the repository is served."
-  [f]
-  (with-repository
-    (fn [conn]
-      (with-directory
-        (fn [directory]
-          (with-open [object-store (store/open conn)]
-            (server/with-server (backend/handler object-store) #(f conn % directory))))))))
+  ([f] (serving nil f))
+  ([opts f]
+   (with-repository
+     (fn [conn]
+       (with-directory
+         (fn [directory]
+           (with-open [object-store (store/open conn)]
+             (server/with-server (backend/handler object-store opts) #(f conn % directory)))))))))
 
 (defn- body-bytes [{:keys [body]}]
   (with-open [body ^InputStream body] (.readAllBytes body)))
@@ -483,3 +486,281 @@
         (is (= (str "ERR upload-pack: invalid shallow object " tree) (answer (str "shallow " tree))))
         (is (= "shallow-info\n" (answer elsewhere "deepen 1")))
         (is (= "packfile\n" (answer elsewhere)) "a commit that is not stored here is ignored")))))
+
+;; Pushes
+
+(def ^:private anyone {:authorize-push (constantly true)})
+
+(defn- push
+  "Push natively. Returns the status of each ref, as `git push --porcelain`
+  prints it, and what went to stderr."
+  [clone & args]
+  (let [{:keys [out err exit]} (apply run-git clone "push" "--porcelain" "origin" args)]
+    {:exit exit :err err
+     :refs (into {} (keep #(when-let [[_ flag refs summary] (re-matches #"(.)\t(\S+)\t(.*)" %)]
+                             [(second (str/split refs #":")) [flag summary]]))
+                 (str/split-lines out))}))
+
+(defn- reason [pushed ref]
+  (second (re-find #"\((.*)\)$" (second (get-in pushed [:refs ref] ["" ""])))))
+
+(defn- text-at [conn path] (String. ^bytes (repo/read conn path) "UTF-8"))
+
+(defn- cloned
+  "Serve a repository with one commit and a native clone of it."
+  ([f] (cloned anyone f))
+  ([opts f]
+   (serving opts
+            (fn [conn url directory]
+              (commit! conn "a.txt" "one")
+              (git directory "clone" "-q" url "clone")
+              (f conn url (io/file directory "clone"))))))
+
+(defn- workspaces [conn] (remove #{:db} (d/branches conn)))
+
+(deftest a-push-updates-the-repository-and-its-files
+  (cloned
+   (fn [conn url clone]
+     (native-commit! clone "dir/b.txt")
+     (native-commit! clone "c.txt")
+     (git clone "rm" "-q" "a.txt")
+     (git clone "commit" "-q" "-m" "drop a")
+     (is (zero? (:exit (push clone "main"))))
+     (is (:clean? (repo/status conn)))
+     (is (= #{"dir/b.txt" "c.txt"} (set (keys (repo/worktree conn)))))
+     (is (= "dir/b.txt" (text-at conn "dir/b.txt")))
+     (is (= ["drop a" "c.txt" "dir/b.txt" "Write a.txt"]
+            (map :geschichte.commit/message (repo/log conn))))
+     (is (empty? (workspaces conn)) "nothing is left of the preparation")
+     (testing "commits made here and there take turns"
+       (commit! conn "d.txt" "here")
+       (git clone "pull" "-q" "--ff-only")
+       (native-commit! clone "e.txt")
+       (is (zero? (:exit (push clone "main"))))
+       (is (= "here" (text-at conn "d.txt")))
+       (is (= (git clone "rev-parse" "HEAD") (subs (git clone "ls-remote" url "main") 0 40)))
+       (is (= "" (git clone "fsck" "--strict" "--no-dangling"))))
+     (testing "a native merge"
+       (git clone "switch" "-q" "-c" "side" "HEAD~1")
+       (native-commit! clone "side.txt")
+       (git clone "switch" "-q" "main")
+       (git clone "merge" "-q" "--no-edit" "side")
+       (is (zero? (:exit (push clone "main"))))
+       (is (= 2 (count (:geschichte.commit/parents (repo/commit-by-id conn (:geschichte.commit/id (repo/head-commit conn)))))))
+       (is (= "side.txt" (text-at conn "side.txt")))))))
+
+(deftest an-empty-repository-can-be-filled
+  (serving
+   anyone
+   (fn [conn url directory]
+     (git directory "init" "-q" "-b" "main" "work")
+     (let [work (io/file directory "work")]
+       (run! #(native-commit! work %) ["a" "b" "c"])
+       (git work "tag" "-a" "v1" "-m" "v1" "HEAD~1")
+       (git work "tag" "light")
+       (git work "branch" "old" "HEAD~2")
+       (git work "remote" "add" "origin" url)
+       (is (zero? (:exit (push work "--all"))))
+       (is (zero? (:exit (push work "--tags"))))
+       (is (= #{"a" "b" "c"} (set (keys (repo/worktree conn)))))
+       (git directory "clone" "-q" "--mirror" url "mirror")
+       (is (= (str/replace (refs-of work) #"(?m)^refs/remotes.*\n" "")
+              (refs-of (io/file directory "mirror"))))
+       (testing "a branch at an older commit has that commit's files"
+         (repo/checkout! conn "old")
+         (is (= #{"a"} (set (keys (repo/worktree conn))))))))))
+
+(deftest branches-and-tags-are-created-moved-and-deleted
+  (cloned
+   (fn [conn url clone]
+     (let [served #(set (map second (re-seq #"(?m)\t(refs/\S+)$" (git clone "ls-remote" url))))]
+       (git clone "tag" "-a" "v1" "-m" "v1")
+       (native-commit! clone "b")
+       (is (zero? (:exit (push clone "HEAD:refs/heads/topic" "v1" "HEAD:refs/tags/light"))))
+       (is (= #{"refs/heads/main" "refs/heads/topic" "refs/tags/v1" "refs/tags/v1^{}" "refs/tags/light"}
+              (served)))
+       (is (= #{"a.txt"} (set (keys (repo/worktree conn)))) "another branch leaves the files alone")
+       (testing "history can be replaced with force"
+         (git clone "commit" "-q" "--amend" "-m" "amended")
+         (is (= "non-fast-forward" (reason (push clone "HEAD:topic") "refs/heads/topic")))
+         (is (= "+" (first (get-in (push clone "+HEAD:refs/heads/topic") [:refs "refs/heads/topic"]))))
+         (is (zero? (:exit (push clone "+HEAD:refs/tags/v1"))))
+         (is (= (git clone "rev-parse" "HEAD") (subs (git clone "ls-remote" url "refs/tags/v1") 0 40))))
+       (testing "a tag made here can be replaced"
+         (repo/create-ref! conn "refs/tags/ours")
+         (is (zero? (:exit (push clone "+HEAD:refs/tags/ours"))))
+         (is (= (git clone "rev-parse" "HEAD") (subs (git clone "ls-remote" url "refs/tags/ours") 0 40))))
+       (is (zero? (:exit (push clone "--delete" "topic" "v1" "light" "ours"))))
+       (is (= #{"refs/heads/main"} (served)))
+       (testing "but not the current branch"
+         (is (= "deletion of the current branch prohibited"
+                (reason (push clone "--delete" "main") "refs/heads/main"))))))))
+
+(deftest uncommitted-work-is-kept
+  (cloned
+   (fn [conn _ clone]
+     (native-commit! clone "b.txt")
+     (let [head (repo/head-commit conn)]
+       (repo/write! conn "a.txt" (object/utf8 "mine"))
+       (is (= "Working directory has uncommitted changes" (reason (push clone "main") "refs/heads/main")))
+       (is (= "mine" (text-at conn "a.txt")))
+       (repo/reset! conn (:geschichte.commit/id head) {:mode :hard})
+       (repo/write! conn "b.txt" (object/utf8 "mine"))
+       (is (= "Working directory has untracked files in the way" (reason (push clone "main") "refs/heads/main")))
+       (is (= (:geschichte.commit/id head) (:geschichte.commit/id (repo/head-commit conn))))
+       (testing "a repository without a checkout does not mind"
+         (repo/set-config! conn "core.bare" "true")
+         (is (zero? (:exit (push clone "main"))))
+         (is (= "mine" (text-at conn "b.txt"))))
+       (is (empty? (workspaces conn)))))))
+
+(deftest the-host-decides-who-may-push
+  (let [asked (atom [])
+        answer (atom nil)]
+    (cloned
+     {:authorize-push (fn [update]
+                        (swap! asked conj (assoc (dissoc update :request :old :new)
+                                                 :uri (get-in update [:request :uri])))
+                        (if (= "refs/heads/open" (:ref update)) true @answer))}
+     (fn [conn _ clone]
+       (let [packs #(count (d/datoms @conn :aevt :geschichte.git.pack/id))
+             before (packs)]
+         (native-commit! clone "b.txt")
+         (doseq [[value message] {nil "hook declined" false "hook declined" :yes "hook declined"
+                                  "main is\nprotected" "main is protected"}]
+           (reset! answer value)
+           (is (= message (reason (push clone "main") "refs/heads/main"))))
+         (is (= before (packs)) "a refused push stores nothing")
+         (is (= {:ref "refs/heads/main" :kind :update :fast-forward? true :uri "/repo.git/git-receive-pack"}
+                (peek @asked)))
+         (testing "one ref can be refused and another accepted"
+           (let [pushed (push clone "main" "main:open")]
+             (is (= "main is protected" (reason pushed "refs/heads/main")))
+             (is (= "*" (first (get-in pushed [:refs "refs/heads/open"]))))))
+         (git clone "commit" "-q" "--amend" "-m" "amended")
+         (push clone "+HEAD:main" "+HEAD:open")
+         (is (= [true false] (map :fast-forward? (take-last 2 @asked)))
+             "main never got the first version, open did"))))))
+
+(deftest unusable-pushes-change-nothing
+  (with-repository
+    (fn [conn]
+      (commit! conn "a" "one")
+      (with-open [object-store (store/open conn)]
+        (let [handler (backend/handler object-store {:authorize-push (constantly true) :max-pack-bytes 5000})
+              old (main-oid handler)
+              zero (apply str (repeat 40 "0"))
+              payload (object/utf8 "blob")
+              blob (object/object-id :blob payload)
+              parent (apply str (repeat 40 "a"))
+              commit (object/commit-payload {:tree (:tree (object/parse-commit (store/read-payload conn old)))
+                                             :parents [parent] :author "A <a@example.org> 1 +0000"
+                                             :committer "A <a@example.org> 1 +0000" :message "lost"})
+              orphan (object/object-id :commit commit)
+              pack (pack/encode {blob {:type :blob :payload payload}
+                                 orphan {:type :commit :payload commit}})
+              send! (fn [body]
+                      (handler {:request-method :post :uri "/repo.git/git-receive-pack"
+                                :headers {"content-type" "application/x-git-receive-pack-request"}
+                                :body (ByteArrayInputStream. body)}))
+              push! (fn [old new ref pack]
+                      (let [{:keys [unpack refs]}
+                            (receive/parse-report
+                             (body-bytes (send! (receive/request {:updates [{:old old :new new :ref ref}]
+                                                                  :capabilities ["report-status"]
+                                                                  :pack pack}))))]
+                        [unpack (:reason (get refs ref))]))
+              empty-pack (pack/encode {})
+              before @conn]
+          (are [expected actual] (= expected actual)
+            ["ok" "missing necessary objects"] (push! zero orphan "refs/heads/x" pack)
+            ["ok" "missing necessary objects"] (push! zero parent "refs/heads/x" empty-pack)
+            ["ok" "invalid new value provided"] (push! zero blob "refs/heads/x" pack)
+            ["ok" "funny refname"] (push! zero old "refs/heads/../x" empty-pack)
+            ["ok" "funny refname"] (push! zero old "HEAD" empty-pack)
+            ["ok" "deny updating a hidden ref"] (push! zero old "refs/notes/commits" empty-pack)
+            ["ok" "refname conflict"] (push! zero old "refs/heads/main/x" empty-pack)
+            ["ok" "reference already exists"] (push! zero old "refs/heads/main" empty-pack)
+            ["ok" "reference does not exist"] (push! old old "refs/heads/x" empty-pack)
+            ["ok" "incorrect old value provided"] (push! blob old "refs/heads/main" empty-pack))
+          (is (= "unpacker error" (second (push! zero old "refs/heads/x" (byte-array 10)))))
+          (is (= "unpacker error" (second (push! zero old "refs/heads/x" (byte-array 0)))))
+          (is (= ["pack exceeds maximum allowed size" "unpacker error"]
+                 (push! zero old "refs/heads/x" (byte-array 5001))))
+          (is (= before @conn))
+          (is (= 400 (:status (send! (pkt/encode ["nonsense" :flush])))))
+          (is (= [200 0] ((juxt :status (comp count body-bytes)) (send! (pkt/encode [:flush]))))
+              "Git asks this way whether it may push")
+          (is (= 403 (:status ((backend/handler object-store)
+                               {:request-method :post :uri "/repo.git/git-receive-pack"})))))))))
+
+(deftest concurrent-pushes-do-not-lose-each-other
+  (serving
+   anyone
+   (fn [conn url directory]
+     (commit! conn "a" "one")
+     (repo/set-config! conn "core.bare" "true")
+     (let [clones (mapv (fn [index]
+                          (git directory "clone" "-q" url (str index))
+                          (let [clone (io/file directory (str index))]
+                            (native-commit! clone (str "file" index))
+                            clone))
+                        (range 5))]
+       (testing "to branches of their own"
+         (is (every? (comp zero? :exit)
+                     (mapv deref (mapv (fn [index clone]
+                                         (future (push clone (str "HEAD:refs/heads/b" index))))
+                                       (range) clones))))
+         (is (= 6 (count (repo/refs conn)))))
+       (testing "to the same branch only one wins"
+         (is (= 1 (count (filter (comp zero? :exit)
+                                 (mapv deref (mapv #(future (push % "HEAD:main")) clones)))))))
+       (is (empty? (workspaces conn)))))))
+
+(deftest geschichte-pushes-to-geschichte
+  (serving
+   anyone
+   (fn [conn url _]
+     (commit! conn "a" "one")
+     (with-repository
+       (fn [other]
+         (http/clone! other "origin" url)
+         (commit! other "b" "two")
+         (is (= :ok (get-in (http/push! other url (:geschichte.commit/id (repo/head-commit other))
+                                        {:ref "refs/heads/main"})
+                            [:report :refs "refs/heads/main" :status])))
+         (is (= "two" (text-at conn "b"))))))))
+
+(deftest pushed-files-match-the-commit-whatever-changed
+  (let [write-all! (fn [clone files]
+                     (git clone "rm" "-q" "-r" "--ignore-unmatch" ".")
+                     (doseq [[path content] files]
+                       (io/make-parents (io/file clone path))
+                       (spit (io/file clone path) content))
+                     (git clone "add" "-A" ".")
+                     (git clone "commit" "-q" "-m" "step"))
+        steps [{"a" "1" "d/x" "1" "d/e/y" "1" "keep" "k"}
+               {"a" "2" "d/x" "1" "d/e/y" "1" "keep" "k"}
+               {"a/in" "2" "d" "file now" "keep" "k"}
+               {"a" "file again" "d/e" "x" "keep" "k"}
+               {"d/e/f/g" "deep" "keep" "k"}
+               {"only" "one"}]]
+    (doseq [dirty? [false true]]
+      (cloned
+       (fn [conn _ clone]
+         (when dirty?
+           (repo/set-config! conn "core.bare" "true")
+           (repo/write! conn "a.txt" (object/utf8 "uncommitted"))
+           (repo/write! conn "untracked" (object/utf8 "untracked")))
+         (doseq [files steps]
+           (write-all! clone files)
+           (is (zero? (:exit (push clone "main"))))
+           (let [head (repo/head-commit conn)]
+             (is (= files (into {} (map (fn [path] [path (String. ^bytes (repo/read-at conn head path) "UTF-8")]))
+                                (keys (repo/tree-at conn head))))))
+           (when-not dirty? (is (:clean? (repo/status conn)))))
+         (testing "file modes"
+           (git clone "update-index" "--chmod=+x" "only")
+           (git clone "commit" "-q" "-m" "executable")
+           (is (zero? (:exit (push clone "main"))))
+           (is (= 0100755 (:mode (get (repo/tree-at conn (repo/head-commit conn)) "only"))))))))))

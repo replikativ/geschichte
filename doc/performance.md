@@ -137,6 +137,18 @@ takes 0.5 s for Datahike and 7.5 s for PyMC:
 | Fetch with nothing new | 0.1 s | 0.1 s |
 | Fetch after one commit made in Geschichte | 0.5 s | 0.6 s |
 
+Native pushes into an empty repository on the same server, also with 256 MiB:
+
+| Operation | Datahike | PyMC |
+|---|---:|---:|
+| Push the whole history | 8.4 s | 19.9 s |
+| Push all tags (523 and 138) | 8.2 s | 3.7 s |
+| Push one commit | 1.0 s | 0.9 s |
+| Push nothing new | under 0.1 s | under 0.1 s |
+
+Each ref takes a transaction of its own. A single commit costs time in
+proportion to the recorded history, not to the size of the change.
+
 Four PyMC clones at once spend about half their time collecting garbage in
 256 MiB.
 

@@ -856,6 +856,27 @@
       (await (transact-data conn tx-data))
       (:geschichte.commit/id commit)))))
 
+(defn- write-files!
+  "Write `[path entry]` pairs to the worktree in bounded batches."
+  [conn files]
+  (platform-async
+   #?(:clj
+      (doseq [batch (partition-all 256 files)]
+        (content/transact-content-batch!
+         conn
+         (mapv (fn [[path {:keys [bytes mode]}]]
+                 (let [path (normalize-path path)
+                       mode (or mode default-mode)]
+                   {:value bytes
+                    :base-id nil
+                    :tx-fn
+                    (fn [id]
+                      [[:db.fn/call write-work-tx path id (long (bytes/length bytes)) (long mode)]])}))
+               batch)))
+      :cljs
+      (doseq [[path {:keys [bytes mode]}] files]
+        (await (write! conn path bytes {:mode (or mode default-mode)}))))))
+
 (defn materialize-bytes!
   "Replace worktree and index from a sequence of `[path entry]` pairs.
 
@@ -875,24 +896,23 @@
       conn
       (into (retract-entities-tx @conn :geschichte.work/path)
             (retract-entities-tx @conn :geschichte.stage/path))))
-    #?(:clj
-       (doseq [batch (partition-all 256 file-map)]
-         (content/transact-content-batch!
-          conn
-          (mapv (fn [[path {:keys [bytes mode]}]]
-                  (let [path (normalize-path path)
-                        mode (or mode default-mode)]
-                    {:value bytes
-                     :base-id nil
-                     :tx-fn
-                     (fn [id]
-                       [[:db.fn/call write-work-tx path id (long (bytes/length bytes)) (long mode)]])}))
-                batch)))
-       :cljs
-       (doseq [[path {:keys [bytes mode]}] file-map]
-         (await (write! conn path bytes {:mode (or mode default-mode)}))))
+    (await (write-files! conn file-map))
     (await (stage-all! conn))
     (d/commit-id @conn))))
+
+(defn update-files!
+  "Remove the paths `removed`, write `files`, a sequence of `[path entry]`
+  pairs, and stage both. Returns the resulting checkpoint. Unlike
+  `materialize-bytes!`, this takes time only for what changes."
+  [conn removed files]
+  (platform-async
+   (let [paths (volatile! (vec removed))]
+     (when (seq removed)
+       (await (transact-data conn (retract-paths-tx @conn :geschichte.work/path removed))))
+     (await (write-files! conn (map (fn [entry] (vswap! paths conj (first entry)) entry) files)))
+     (doseq [batch (partition-all 256 @paths)]
+       (await (stage! conn batch)))
+     (d/commit-id @conn))))
 
 (defn prepare-merge!
   "Install a clean merge plan and remember its second logical parent."

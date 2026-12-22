@@ -41,39 +41,8 @@
                 :else (protocol/refuse! (str "unexpected line: '" line "'")))))
           {:wants [] :haves [] :shallows [] :excluded [] :flags #{}} arguments))
 
-(defn- sideband
-  "An OutputStream that sends what is written to it as packets of `band`.
-  Flushing sends a packet that is not full yet."
-  ^OutputStream [^OutputStream out band]
-  (let [packet (byte-array pkt/max-packet-length)
-        start 5
-        length (int-array [start])
-        send! (fn []
-                (let [end (aget length 0)]
-                  (when (> end start)
-                    (System/arraycopy (.getBytes (format "%04x" end) "US-ASCII") 0 packet 0 4)
-                    (.write out packet 0 end)
-                    (aset length 0 start))))]
-    (aset packet 4 (byte band))
-    (proxy [OutputStream] []
-      (write
-        ([value]
-         (if (bytes? value)
-           (.write ^OutputStream this ^bytes value 0 (alength ^bytes value))
-           (.write ^OutputStream this (byte-array [(unchecked-byte value)]) 0 1)))
-        ([value offset count]
-         (loop [offset (int offset) remaining (int count)]
-           (when (pos? remaining)
-             (let [position (aget length 0)
-                   taken (min remaining (- (alength packet) position))]
-               (System/arraycopy value offset packet position taken)
-               (aset length 0 (+ position taken))
-               (when (= (alength packet) (aget length 0)) (send!))
-               (recur (+ offset taken) (- remaining taken)))))))
-      (flush [] (send!) (.flush out)))))
-
 (defn- say! [out band ^String message]
-  (doto (sideband out band)
+  (doto (pkt/sideband out band)
     (.write (.getBytes message "UTF-8"))
     (.flush)))
 
@@ -133,7 +102,7 @@
                          (comp (filter (comp sent :oid)) (mapcat :tags))
                          (ls-refs/annotated-tags object-store)))
                  oids)
-          pack (sideband out 1)]
+          pack (pkt/sideband out 1)]
       (when-not (flags "no-progress")
         (say! out 2 (str "Enumerating objects: " (count oids) ", done.\n")))
       (pack-write/write! object-store oids pack
