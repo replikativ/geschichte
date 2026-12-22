@@ -17,12 +17,25 @@
   #{'geschichte.code.embed
     'geschichte.yggdrasil})
 
+(def ^:private preloaded-namespaces
+  "Dependencies of the CLI that `tools.namespace` has already loaded here, in
+   dependency order. `compile` writes no classes for loaded dependencies, so
+   they are compiled by name."
+  '[clojure.tools.reader.impl.utils
+    clojure.tools.reader.reader-types
+    clojure.tools.reader.impl.inspect
+    clojure.tools.reader.impl.errors
+    clojure.tools.reader.impl.commons
+    clojure.tools.reader.default-data-readers
+    clojure.tools.reader])
+
 (defn -main [& _]
   (clean-directory! "classes")
   (binding [*compile-path* "classes"]
     (doseq [namespace (->> (find-namespaces-in-dir (io/file "src"))
                            distinct
-                           (remove optional-namespaces))]
+                           (remove optional-namespaces)
+                           (concat preloaded-namespaces))]
       (println "Compiling" namespace)
       (compile namespace)))
   (shutdown-agents))
