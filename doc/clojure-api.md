@@ -60,6 +60,14 @@ anything: they transfer everything unless given `:haves`.
 Callers own the connection/object-store lifetime and coordinate garbage
 collection during these operations.
 
+Of an imported history, only the commit that was checked out has its files in
+Geschichte's own form. Those of any other commit are loaded when something reads
+them through a connection, such as `repo/tree`, a diff or a merge, and are kept
+from then on. That adds to the database, but changes neither refs nor index nor
+worktree. Call `geschichte.git.checkout/load-files!` to do it beforehand, for
+example with an `:import-budget`. Budgeted merges need that, as they read one
+fixed state of the database.
+
 Fetch imports objects and updates remote-tracking refs; it preserves the local
 worktree and index. Applying a pull requires a clean worktree/index and defaults
 to fast-forward only. Divergence is refused rather than overwriting local work;
@@ -137,6 +145,30 @@ checked out on the serving connection, its files are updated with it, or the
 push is refused when that would lose uncommitted work. The rules are those of
 [publishing](workspaces.md#publishing-into-a-checked-out-ref), including
 `core.bare`. Pushed tags are kept like fetched ones, outside `repo/refs`.
+
+### Exchanging commits without a Git transport
+
+Peers with a transport of their own can send the pack that `git push` would
+send, and receive it under the same rules:
+
+```clojure
+(require '[geschichte.git.pack-write :as pack-write]
+         '[geschichte.git.reachable :as reachable]
+         '[geschichte.git.receive-pack-server :as receive-pack])
+
+;; What a peer that has the OID `have` lacks of `tip`, as a thin pack:
+(let [{:keys [oids known?]} (reachable/missing objects [tip] [have])]
+  (pack-write/write! objects oids out {:known known?}))
+
+;; On the other side. Without `:pack`, the objects must be stored already.
+(receive-pack/update-refs! objects
+                           [{:ref "refs/heads/proposal" :old nil :new tip}]
+                           {:pack in :max-pack-bytes (* 256 1024 1024)})
+;; => {:updates [{:ref ... :old nil :new tip}]}, with an :error if refused
+```
+
+`:old` is the OID the ref must have. `:authorize` works as `:authorize-push`
+above. Without it every update is allowed, also one that is no fast-forward.
 
 ## Incoming synchronization
 

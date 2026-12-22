@@ -134,8 +134,9 @@
            (int (count! (.read input ^bytes target (int offset) (int length))))))))))
 
 (defn- unpack!
-  "Store the pushed pack unless nothing in it is wanted. Returns the checked
-  `:updates`, or the reason for an unusable pack as `:unpack-error`."
+  "Store the pack that `input` holds, if there is one, unless nothing in it is
+  wanted. Returns the checked `:updates`, or the reason for an unusable pack as
+  `:unpack-error`."
   [object-store authorize input updates {:keys [max-pack-bytes]}]
   (let [known (into [] (map :oid) (vals (ls-refs/served-refs object-store (constantly true))))
         checked (volatile! nil)
@@ -144,7 +145,7 @@
                  (when (every? :error @checked)
                    (throw (ex-info "Every update was refused" {:type ::nothing-to-store}))))]
     (try
-      (if (some :new updates)
+      (if (and input (some :new updates))
         (store/import-pack-stream! object-store (limited input max-pack-bytes) {:verify check!})
         (check! object-store))
       {:updates @checked}
@@ -223,16 +224,6 @@
                                                   :geschichte.git.ref/oid new
                                                   :geschichte.git.ref/connected new}]))]]))))
 
-(defn- with-workspace!
-  "Call `f` with a connection to a temporary workspace forked from `conn`."
-  [conn f]
-  (let [name (str "push-" (random-uuid))]
-    (workspace/fork! conn name)
-    (try
-      (let [child (d/connect (assoc (:config @conn) :branch (workspace/branch-key name)))]
-        (try (f child) (finally (d/release child))))
-      (finally (workspace/remove! conn name)))))
-
 (defn- commit-id!
   "The Geschichte commit for `oid`, with its files, in the workspace `child`."
   [{:keys [cache]} child ref oid]
@@ -251,7 +242,7 @@
    :pending-merge "Working directory has a merge in progress"})
 
 (defn- update-branch! [{:keys [conn] :as object-store} {:keys [ref new] :as update}]
-  (with-workspace!
+  (checkout/with-workspace!
     conn
     (fn [child]
       (let [commit-id (try (commit-id! object-store child ref new)
@@ -269,13 +260,13 @@
                            (throw error))))))))))
 
 (defn- execute! [object-store {:keys [ref new error] :as update}]
-  (if error
-    update
-    (assoc update :error
-           (refusal #(cond
-                       (nil? new) (delete-ref! object-store update)
-                       (str/starts-with? ref "refs/tags/") (update-tag! object-store update)
-                       :else (update-branch! object-store update))))))
+  (if-let [error (or error
+                     (refusal #(cond
+                                 (nil? new) (delete-ref! object-store update)
+                                 (str/starts-with? ref "refs/tags/") (update-tag! object-store update)
+                                 :else (update-branch! object-store update))))]
+    (assoc update :error error)
+    update))
 
 (defn- report
   "What became of the push, in the form the client asked for."
@@ -295,6 +286,31 @@
       (when report? (.write out content)))
     (.toByteArray out)))
 
+(defn update-refs!
+  "Carry out ref updates that did not come as a `git push`, for example a bundle
+  another peer sent, under the same rules. `updates` are maps of `:ref`, `:old`
+  and `:new` OIDs, where nil means no such ref. Options:
+
+  `:pack`            an `InputStream` with the objects the new refs need, which
+                     may be a thin pack; without it they must be stored already.
+  `:authorize`       called for every update, see `receive!`. All are allowed
+                     by default, also those that are no fast-forward.
+  `:max-pack-bytes`  limits the size of the pack.
+
+  Each update is made on its own. Returns `:updates` in the given order; those
+  that were refused have the reason as `:error`. If the pack was unusable, its
+  error is also returned as `:unpack-error`."
+  ([object-store updates] (update-refs! object-store updates nil))
+  ([object-store updates {:keys [pack authorize] :or {authorize (constantly true)} :as opts}]
+   (let [{:keys [unpack-error] checked :updates}
+         (unpack! object-store authorize pack updates opts)]
+     (if unpack-error
+       {:unpack-error unpack-error
+        :updates (mapv #(assoc % :error "unpacker error") updates)}
+       (let [order (sort-by (comp some? :new) checked) ; deletions first, as Git does
+             results (into {} (map (fn [update] [(:ref update) (execute! object-store update)])) order)]
+         {:updates (mapv (comp results :ref) checked)})))))
+
 (defn receive!
   "Carry out the push that `input` holds, and return the bytes to answer with.
 
@@ -307,11 +323,6 @@
   (let [{:keys [updates capabilities]} (read-commands! input)]
     (if (empty? updates)
       (byte-array 0)
-      (let [{:keys [unpack-error] checked :updates}
-            (unpack! object-store authorize input updates opts)
-            done (if unpack-error
-                   (map #(assoc % :error "unpacker error") updates)
-                   (let [order (sort-by (comp some? :new) checked) ; deletions first, as Git does
-                         results (into {} (map (fn [update] [(:ref update) (execute! object-store update)])) order)]
-                     (map (comp results :ref) checked)))]
-        (report capabilities unpack-error done)))))
+      (let [{:keys [unpack-error updates]}
+            (update-refs! object-store updates (assoc opts :pack input :authorize authorize))]
+        (report capabilities unpack-error updates)))))

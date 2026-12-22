@@ -6,7 +6,8 @@
             [geschichte.git.object :as object]
             [geschichte.git.store :as store]
             [geschichte.repo :as repo]
-            [geschichte.schema :as schema])
+            [geschichte.schema :as schema]
+            [geschichte.workspace :as workspace])
   (:import [java.util Arrays Date UUID]))
 
 (defn- stored-object [object-store oid expected-type opts]
@@ -158,10 +159,53 @@
                    frontier))))
       {:commits commits :frontier frontier})))
 
+(defn- history
+  "What to transact to record the commits below `oid`, without their files, as
+  `:tx`; and the logical `:id` of `oid`."
+  [conn object-store oid limit opts]
+  (let [{:keys [commits frontier]} (commit-graph @conn object-store oid limit opts)
+        id-by-oid (logical-ids conn (into (into (set (keys commits)) frontier)
+                                          (mapcat :parents) (vals commits)))
+        ;; What is recorded about a commit made here is more exact.
+        new-commits (cond-> commits (known-commit @conn oid) (dissoc oid))]
+    {:id (get id-by-oid oid)
+     :selected (get commits oid)
+     :commits commits
+     :frontier frontier
+     :tx
+     (into
+      (mapv (fn [commit-oid]
+              {:geschichte.commit/id (get id-by-oid commit-oid)
+               :geschichte.commit/git-oid commit-oid})
+            frontier)
+      (map
+       (fn [[commit-oid {:keys [author message parents]}]]
+         (let [{:keys [identity time]} (identity-and-time author)]
+           (cond-> {:geschichte.commit/id (get id-by-oid commit-oid)
+                    :geschichte.commit/git-oid commit-oid
+                    ;; Git conventionally stores one framing newline at the
+                    ;; end of a commit message. The exact payload remains in
+                    ;; the Git object store; logical history keeps the message
+                    ;; value used by Geschichte's own commits and formatters.
+                    :geschichte.commit/message (str/replace message #"\n$" "")
+                    :geschichte.commit/author identity
+                    :geschichte.commit/time time}
+             (seq parents)
+             (assoc :geschichte.commit/parents
+                    (mapv (fn [parent]
+                            {:geschichte.commit/id (get id-by-oid parent)})
+                          parents))
+             (next parents)
+             (assoc :geschichte.commit/first-parent
+                    {:geschichte.commit/id (get id-by-oid (first parents))})))))
+      new-commits)}))
+
+(def ^:private default-history-limit 2048)
+
 (defn materialize!
   "Materialize one imported Git commit and switch a Geschichte logical ref to it.
-  Ancestors become lightweight commit metadata and remain unmaterialized until
-  selected.
+  Ancestors become lightweight commit metadata; their files are loaded when
+  they are first read, see `load-files!`.
 
   With `:from-head? true`, for private workspaces, only the files that differ
   from the current commit are written. Uncommitted changes to tracked files are
@@ -170,66 +214,29 @@
   ([conn oid {:keys [ref force? from-head? object-format object-store
                      history-materialization-limit]
               :or {ref "refs/heads/imported" object-format :sha1
-                   history-materialization-limit 2048}
+                   history-materialization-limit default-history-limit}
               :as opts}]
    (store/with-store
      (or object-store conn)
      (fn [object-store]
-       (let [{:keys [commits frontier]}
-             (commit-graph @conn object-store oid history-materialization-limit opts)
-             id-by-oid (logical-ids conn (into (into (set (keys commits)) frontier)
-                                               (mapcat :parents) (vals commits)))
-             selected (get commits oid)
+       (let [{:keys [id selected commits frontier tx]}
+             (history conn object-store oid history-materialization-limit opts)
              file-count (volatile! 0)
              files (map (fn [entry] (vswap! file-count inc) entry)
                         (tree-files object-store (:tree selected) object-format opts))
              snapshot (or (when from-head?
                             (update-from-head! conn object-store (:tree selected) object-format opts))
                           (repo/materialize-bytes! conn files {:force? force?}))
-             recorded (known-commit @conn oid)
-             commit-tx
-             (into
-              (mapv (fn [commit-oid]
-                      {:geschichte.commit/id (get id-by-oid commit-oid)
-                       :geschichte.commit/git-oid commit-oid})
-                    frontier)
-              (map
-               (fn [[commit-oid {:keys [author message parents]}]]
-                 (let [{:keys [identity time]} (identity-and-time author)]
-                   (cond-> {:geschichte.commit/id (get id-by-oid commit-oid)
-                            :geschichte.commit/git-oid commit-oid
-                       ;; Git conventionally stores one framing newline at the
-                       ;; end of a commit message. The exact payload remains in
-                       ;; the Git object store; logical history keeps the message
-                       ;; value used by Geschichte's own commits and formatters.
-                            :geschichte.commit/message (str/replace message #"\n$" "")
-                            :geschichte.commit/author identity
-                            :geschichte.commit/time time}
-                     (seq parents)
-                     (assoc :geschichte.commit/parents
-                            (mapv (fn [parent]
-                                    {:geschichte.commit/id (get id-by-oid parent)})
-                                  parents))
-                     (next parents)
-                     (assoc :geschichte.commit/first-parent
-                            {:geschichte.commit/id (get id-by-oid (first parents))})
-                     (= commit-oid oid)
-                     (assoc :geschichte.commit/snapshot snapshot))))
-               (dissoc commits (when recorded oid))))
-             ;; What is recorded about a commit made here is more exact.
-             commit-tx (cond-> commit-tx
-                         recorded (conj {:geschichte.commit/id recorded
-                                         :geschichte.commit/snapshot snapshot}))
-             id (get id-by-oid oid)
              repo-id (d/q '[:find ?id . :where [_ :geschichte.repo/id ?id]] @conn)]
-     ;; Nested unique-identity maps upsert parent entities inside this same
-     ;; transaction. Unlike lookup refs, they do not require an intermediate DB
-     ;; state where identities exist but the graph/ref publication is incomplete.
+         ;; Nested unique-identity maps upsert parent entities inside this same
+         ;; transaction. Unlike lookup refs, they do not require an intermediate DB
+         ;; state where identities exist but the graph/ref publication is incomplete.
          (budget/check! (:import-budget opts))
          (d/transact conn
-                     (into (into (schema/missing-commit-identity (d/schema @conn))
-                                 commit-tx)
-                           [{:geschichte.ref/name ref
+                     (into (into (schema/missing-commit-identity (d/schema @conn)) tx)
+                           [{:geschichte.commit/id id
+                             :geschichte.commit/snapshot snapshot}
+                            {:geschichte.ref/name ref
                              :geschichte.ref/target {:geschichte.commit/id id}}
                             {:geschichte.repo/id repo-id
                              :geschichte.repo/head ref}]))
@@ -237,3 +244,56 @@
           :imported-commits (count commits)
           :history-truncated? (boolean (seq frontier))
           :history-frontier-count (count frontier)})))))
+
+(defn with-workspace!
+  "Call `f` with a connection to a temporary workspace forked from `conn`."
+  [conn f]
+  (let [name (str "temporary-" (random-uuid))]
+    (workspace/fork! conn name)
+    (try
+      (let [child (d/connect (assoc (:config @conn) :branch (workspace/branch-key name)))]
+        (try (f child) (finally (d/release child))))
+      (finally (workspace/remove! conn name)))))
+
+(defn record-history!
+  "Make the stored Git commit `oid` and its ancestors known as Geschichte
+  commits, without their files and without a ref. Returns the commit's id."
+  ([conn oid] (record-history! conn oid nil))
+  ([conn oid {:keys [object-store history-materialization-limit]
+              :or {history-materialization-limit default-history-limit} :as opts}]
+   (or (known-commit @conn oid)
+       (store/with-store
+         (or object-store conn)
+         (fn [object-store]
+           (let [{:keys [id tx]} (history conn object-store oid history-materialization-limit opts)]
+             (d/transact conn (into (schema/missing-commit-identity (d/schema @conn)) tx))
+             id))))))
+
+(defn load-files!
+  "Make the files of the imported commit `id` available, if they are not yet.
+  Its snapshot is prepared in a temporary workspace; refs, index and worktree
+  of `conn` stay as they are. Returns the commit.
+
+  Readers of a commit do this by themselves when they are given a connection.
+  Call it to pass options such as an `:import-budget` or an open
+  `:object-store`."
+  ([conn id] (load-files! conn id nil))
+  ([conn id opts]
+   (let [{:geschichte.commit/keys [snapshot git-oid] :as commit} (repo/commit-by-id conn id)]
+     (cond
+       snapshot commit
+       (nil? git-oid) (throw (ex-info "Unknown Geschichte commit" {:commit id}))
+       :else
+       (do
+         (with-workspace!
+           conn
+           (fn [child]
+             (materialize! child git-oid
+                           (assoc opts :ref "refs/geschichte/files"
+                                  :force? true :from-head? true))
+             ;; As in `workspace/publish!`, ancestry keeps the snapshot.
+             (d/merge-db conn #{(d/commit-id @child)}
+                         [{:geschichte.commit/id id
+                           :geschichte.commit/snapshot
+                           (:geschichte.commit/snapshot (repo/commit-by-id child id))}])))
+         (repo/commit-by-id conn id))))))
