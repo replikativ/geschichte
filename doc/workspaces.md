@@ -55,6 +55,31 @@ uncommitted files, staging state, or unrelated refs. Advance is explicit and
 requires a clean target. Discard removes the physical Datahike branch; unreachable
 payloads become eligible for garbage collection.
 
+### Publishing into a checked-out ref
+
+The receiving connection may itself have the published ref checked out, as when
+an application edits files directly on `:db`. Moving only the ref would make its
+old index look like staged changes that undo the publication. So when that
+checkout has no uncommitted changes, its index and tracked files are updated in
+the same transaction (`:checkout-updated? true`). Other workspaces are not
+touched; they use `advance!`.
+
+Publication refuses with `:geschichte.workspace/checkout-in-the-way` when the
+checkout has staged or unstaged changes, a pending merge, or an untracked file
+where a published one belongs. `:force? true` does not override this. Any
+transaction made while such a publication is prepared refuses it with
+`:geschichte.workspace/stale-publication`; nothing has changed then, and it can
+be tried again.
+
+A canonical branch that nobody edits should be marked with Git's `core.bare`:
+
+```clojure
+(repo/set-config! canonical "core.bare" "true")
+```
+
+Publications then move only the ref. The `ges` CLI sets this itself, because
+every directory it creates has a workspace of its own.
+
 Publishing with `:create? true` may create a missing logical ref. Absence is
 checked inside the same serialized transaction as its content and ref transfer;
 an unforced competing creation refuses with
