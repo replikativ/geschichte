@@ -238,10 +238,27 @@
     :db/valueType :db.type/long
     :db/cardinality :db.cardinality/one}])
 
-(def schema (into base-schema commit-identity))
+;; Added after repositories existed; writers install it like `commit-identity`.
+(def ref-connection
+  [;; The OID at which everything reachable from the Git ref was last known to be
+   ;; stored. The ref is trusted only while this equals its OID, so a ref that
+   ;; moves without a check loses trust by itself.
+   {:db/ident :geschichte.git.ref/connected
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}])
+
+(def schema (into (into base-schema commit-identity) ref-connection))
+
+(defn- absent [attributes installed]
+  (filterv #(not (contains? installed (:db/ident %))) attributes))
 
 (defn missing-commit-identity
   "Definitions of `commit-identity` attributes absent from `installed`, the
   schema map of the target database. They may lead a transaction that uses them."
   [installed]
-  (filterv #(not (contains? installed (:db/ident %))) commit-identity))
+  (absent commit-identity installed))
+
+(defn missing-ref-connection
+  "Like `missing-commit-identity`, for `ref-connection`."
+  [installed]
+  (absent ref-connection installed))

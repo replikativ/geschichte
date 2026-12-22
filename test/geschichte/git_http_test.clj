@@ -77,9 +77,8 @@
                        (transport/fetch! {:conn conn :remote "origin" :url "https://example.test/repo.git"
                                           :options {:haves [oid] :tags :none}}))]
           (is (= oid (get-in result [:refs 0 :oid])))
-          (is (= 3 (count @calls)))
-          (is (some #(= (str "have " oid "\n") (when (bytes? %) (pkt/text %)))
-                    (pkt/decode (:body (last @calls))))))
+          (is (:up-to-date? result))
+          (is (= 2 (count @calls)) "everything is held, so no pack is requested"))
         (finally
           (d/release conn)
           (d/delete-database cfg))))))

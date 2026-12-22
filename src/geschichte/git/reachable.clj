@@ -1,5 +1,5 @@
 (ns geschichte.git.reachable
-  "Which stored Git objects a receiver lacks.
+  "Which stored Git objects a receiver lacks, and whether history is complete.
 
   Only commits, tags and trees are read; tree entries already name the blobs.
   Commits are visited newest first from both sides, until every remaining
@@ -41,9 +41,17 @@
         (store/read-object object-store oid)]
     (when type {:type type :payload payload})))
 
-(defn- require-stored [object-store oid]
-  (or (read-stored object-store oid)
-      (throw (ex-info "Git history is incomplete" {:type ::missing-object :oid oid}))))
+(defn- incomplete! [oid expected found]
+  (throw (ex-info "Git history is incomplete"
+                  {:type ::missing-object :oid oid :expected expected :found found})))
+
+(defn- require-stored
+  ([object-store oid] (require-stored object-store oid nil))
+  ([object-store oid expected]
+   (let [{:keys [type] :as found} (read-stored object-store oid)]
+     (when (or (nil? type) (and expected (not= expected type)))
+       (incomplete! oid expected type))
+     found)))
 
 (defn- commit-time [committer]
   (or (some->> committer (re-find #"> (-?\d+) [+-]\d+$") second parse-long) 0))
@@ -73,7 +81,7 @@
         seen (HashSet.)
         visit! (fn [oid]
                  (when (.add seen oid)
-                   (.add queue (parse-commit oid (:payload (require-stored object-store oid))))))]
+                   (.add queue (parse-commit oid (:payload (require-stored object-store oid :commit))))))]
     (visit! descendant)
     (loop []
       (if (.contains seen ancestor)
@@ -96,7 +104,9 @@
                (when-not (.containsKey commits oid)
                  (.put commits oid
                        (when-let [{:keys [payload]}
-                                  ((if known? read-stored require-stored) object-store oid)]
+                                  (if known?
+                                    (read-stored object-store oid)
+                                    (require-stored object-store oid :commit))]
                          (parse-commit oid payload))))
                ;; Visit again when a commit turns out to be known after all, so
                ;; that its ancestors learn it too.
@@ -125,26 +135,22 @@
                        new)})))
 
 (defn- mark-tree!
-  "Add everything below the tree `root` that `seen` lacks to it, and to `found`."
-  [object-store root ^HashSet seen ^ArrayList found]
+  "Add everything below the tree `root` that `seen` lacks to it, and to `found`.
+  `check-blob!` is called with each added blob."
+  [object-store root ^HashSet seen ^ArrayList found check-blob!]
   (let [pending (ArrayDeque.)
         visit! (fn [oid tree?]
                  (when (.add seen oid)
                    (when found (.add found oid))
-                   (when tree? (.push pending oid))))]
+                   (cond tree? (.push pending oid)
+                         check-blob! (check-blob! oid))))]
     (visit! root true)
     (while (not (.isEmpty pending))
-      (each-entry! (:payload (require-stored object-store (.pop pending))) visit!))))
+      (each-entry! (:payload (require-stored object-store (.pop pending) :tree)) visit!))))
 
-(defn missing
-  "What a receiver holding the complete history of `haves` lacks of `wants`.
-
-  Returns `:oids` to send and `:known?`, a predicate for objects the receiver
-  surely has. `haves` that are not stored here are ignored. Objects the
-  receiver holds only in older commits may be listed again."
-  [object-store wants haves]
-  (let [wants (mapv #(or (peel (partial require-stored object-store) %)) (distinct wants))
-        haves (into [] (keep #(peel (partial read-stored object-store) %)) (distinct haves))
+(defn- list-missing [object-store wants haves check-blob!]
+  (let [wants (into [] (comp (distinct) (map #(peel (partial require-stored object-store) %))) wants)
+        haves (into [] (comp (distinct) (keep #(peel (partial read-stored object-store) %))) haves)
         of-type (fn [type objects] (into [] (comp (filter #(= type (:type %))) (map :oid)) objects))
         {:keys [commits boundary]}
         (new-commits object-store (of-type :commit wants) (of-type :commit haves))
@@ -152,7 +158,7 @@
         found (ArrayList.)]
     (doseq [{:keys [oid tree]} boundary]
       (.add known oid)
-      (mark-tree! object-store tree known nil))
+      (mark-tree! object-store tree known nil nil))
     (doseq [{:keys [tags oid]} haves]
       (.add known oid)
       (.addAll known tags))
@@ -161,10 +167,61 @@
       (run! send! (mapcat :tags wants))
       (doseq [{:keys [oid tree]} commits]
         (send! oid)
-        (mark-tree! object-store tree seen found))
+        (mark-tree! object-store tree seen found check-blob!))
       (doseq [{:keys [oid type]} wants]
         (case type
-          :tree (mark-tree! object-store oid seen found)
+          :tree (mark-tree! object-store oid seen found check-blob!)
           :blob (send! oid)
           nil))
       {:oids found :known? #(.contains known %)})))
+
+(defn missing
+  "What a receiver holding the complete history of `haves` lacks of `wants`.
+
+  Returns `:oids` to send and `:known?`, a predicate for objects the receiver
+  surely has. `haves` that are not stored here are ignored. Objects the
+  receiver holds only in older commits may be listed again. The history of
+  `wants` must be complete; missing blobs go unnoticed."
+  [object-store wants haves]
+  (list-missing object-store wants haves nil))
+
+(defn require-connected!
+  "Throw `::missing-object` unless everything reachable from `tips` is stored.
+  This is known for `connected`, whose history is not checked again."
+  [object-store tips connected]
+  (list-missing object-store tips connected
+                #(let [type (store/stored-type object-store %)]
+                   (when-not (= :blob type) (incomplete! % :blob type))))
+  nil)
+
+(defn connected? [object-store tips connected]
+  (try
+    (require-connected! object-store tips connected)
+    true
+    (catch clojure.lang.ExceptionInfo error
+      (if (= ::missing-object (:type (ex-data error))) false (throw error)))))
+
+(def ^:private landmark-commits 4096)
+
+(defn landmarks
+  "Commits that tell a server which history is held here: all `tips`, then
+  ever sparser ancestors, in case the server does not know the tips. Looks at
+  most at the 4,096 newest commits."
+  [object-store tips]
+  (let [queue ^PriorityQueue (newest-first)
+        seen (HashSet.)
+        visit! (fn [oid]
+                 (when (.add seen oid)
+                   (.add queue (parse-commit oid (:payload (require-stored object-store oid :commit))))))
+        tips (into [] (comp (keep #(peel (partial read-stored object-store) %))
+                            (filter #(= :commit (:type %))) (map :oid) (distinct))
+                   tips)]
+    (run! visit! tips)
+    (loop [index 1 next-index 2 result tips]
+      (let [{:keys [oid parents]} (when (<= index landmark-commits) (.poll queue))]
+        (if oid
+          (do (run! visit! parents)
+              (if (< index next-index)
+                (recur (inc index) next-index result)
+                (recur (inc index) (max (inc index) (quot (* index 5) 4)) (conj result oid))))
+          (into [] (distinct) result))))))
