@@ -32,6 +32,29 @@
            (map #(str % "\n") arguments)
            [:flush])))
 
+;; The server's side of a request.
+
+(defn refuse!
+  "Give up on a client's request with a `message` for the client."
+  [message]
+  (throw (ex-info message {:type ::refused})))
+
+(defn read-request!
+  "Read one command request: the lines before the delimiter as `:keys` and
+  those after it as `:arguments`. Returns nil when the client sent nothing."
+  [input]
+  (loop [section :keys result {:keys [] :arguments []}]
+    (let [frame (pkt/read-frame! input)]
+      (cond
+        (bytes? frame)
+        (recur section (update result section conj
+                               (str/replace (pkt/text frame) #"\n$" "")))
+        (and (= :delimiter frame) (= :keys section)) (recur :arguments result)
+        (and (= :flush frame) (= {:keys [] :arguments []} result)) nil
+        (= :flush frame) result
+        (and (nil? frame) (= {:keys [] :arguments []} result)) nil
+        :else (throw (ex-info "Git request ends without a flush packet" {:frame frame}))))))
+
 (defn ls-refs-request
   ([] (ls-refs-request nil))
   ([{:keys [prefixes peel? symrefs? unborn? capabilities]

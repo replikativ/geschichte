@@ -10,6 +10,7 @@ Geschichte deliberately exposes small namespaces rather than one generated API.
 | `geschichte.query` | portable read views over Datahike database values |
 | `geschichte.git.local` | native `.git` discovery and object/ref import |
 | `geschichte.git.http` | injectable smart-HTTP clone/fetch/push/pull |
+| `geschichte.git.http-backend` | Ring handler for native `git clone` and `git fetch` |
 | `geschichte.git.transport` | JVM HTTP/SSH transport selection |
 
 ## Import a public Git repository without a physical checkout
@@ -76,6 +77,37 @@ Keep credentials out of repository URLs/configuration. Embedded sandboxes must
 not receive the default host transport implicitly. GitHub shorthand, connection
 permissions, recurring synchronization, webhook handling and UI belong to the
 embedding application.
+
+## Serve a repository to Git clients
+
+`geschichte.git.http-backend/handler` returns a Ring handler that native
+`git clone` and `git fetch` can use:
+
+```clojure
+(require '[geschichte.git.http-backend :as http-backend]
+         '[geschichte.git.store :as git-store])
+
+(def objects (git-store/open conn))           ; shared by all requests: it holds the caches
+(def git-handler (http-backend/handler objects))
+;; Mount it below any path, e.g. /ada/project.git, in a Ring server.
+;; Close `objects` after the last request.
+```
+
+Served are the repository's own branches and tags, including fetched annotated
+tags, but no remote-tracking refs. Commits made in Geschichte are stored in
+their Git form when a client first lists a ref to them, so the connection must
+be able to write and the first clone after many new commits takes longer.
+
+The host decides who may read. That decision covers the whole database: as with
+Git's own protocol-v2 server, a client that knows an object's OID can fetch it
+even when no served ref leads to it, including objects fetched from a private
+remote.
+
+Packs are streamed from an `InputStream` body, which the web server must close
+when the client goes away. An error while a pack is being written reaches the
+client as a failed transfer, and the host through the thread's uncaught
+exception handler. Clients need protocol v2, Git's default since 2.26. Pushes,
+shallow clones and partial clones are not supported yet.
 
 ## Incoming synchronization
 

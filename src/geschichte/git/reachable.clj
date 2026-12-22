@@ -69,6 +69,12 @@
         (recur (:object (object/parse-tag payload)) (conj tags oid))
         {:tags tags :oid oid :type type :payload payload}))))
 
+(defn peel-stored
+  "The annotated `:tags` passed from `oid`, and the `:oid` and `:type` of the
+  object they name. Nil when any of these is not stored."
+  [object-store oid]
+  (dissoc (peel (partial read-stored object-store) oid) :payload))
+
 (defn- newest-first []
   (PriorityQueue. 64 ^java.util.Comparator
                   (fn [left right] (compare [(:time right) (:oid right)]
@@ -89,6 +95,55 @@
         (if-let [{:keys [parents]} (.poll queue)]
           (do (run! visit! parents) (recur))
           false)))))
+
+(defn common-haves
+  "What the `haves` of a receiver say about it, as Git's server reads them.
+  `:common` are those stored here, without the parents of earlier ones;
+  `:held` adds the parents of all; `:oldest` is the earliest commit time."
+  [object-store haves]
+  (reduce (fn [{:keys [held oldest] :as result} oid]
+            (let [{:keys [type payload]} (read-stored object-store oid)
+                  {:keys [parents time]} (when (= :commit type) (parse-commit oid payload))]
+              (cond-> result
+                (and type (not (held oid))) (update :common conj oid)
+                type (update :held conj oid)
+                parents (update :held into parents)
+                time (assoc :oldest (min (or oldest time) time)))))
+          {:common [] :held #{} :oldest nil}
+          haves))
+
+(defn all-reach?
+  "Whether each commit among `wants` is one of the commits `held`, or has one
+  among its ancestors. Ancestors before the time `oldest` are not visited."
+  [object-store wants held oldest]
+  (let [reaches (HashMap.) ; oid -> whether it leads to a held commit
+        parents-of (HashMap.)
+        load! (fn [oid]
+                (let [{:keys [type payload]} (read-stored object-store oid)
+                      {:keys [parents time]} (when (= :commit type) (parse-commit oid payload))]
+                  (.put parents-of oid parents)
+                  (and time (or (nil? oldest) (>= time oldest)))))
+        visit! (fn [oid] ; depth first; a commit is decided after its parents
+                 (loop [stack (list oid)]
+                   (when-let [oid (first stack)]
+                     (if (held oid)
+                       (do (.put reaches oid true) (recur (rest stack)))
+                       (let [parents (.get parents-of oid)]
+                         (if (some #(or (held %) (.get reaches %)) parents)
+                           (do (.put reaches oid true) (recur (rest stack)))
+                           (if-let [parent (first (remove #(.containsKey reaches %) parents))]
+                             (if (load! parent)
+                               (recur (cons parent stack))
+                               (do (.put reaches parent false) (recur stack)))
+                             (do (.put reaches oid false) (recur (rest stack)))))))))
+                 (.get reaches oid))]
+    (every? (fn [want]
+              (let [{:keys [oid type]} (peel-stored object-store want)]
+                (or (not= :commit type) ; ancestry says nothing about these
+                    (.get reaches oid)
+                    (and (not (.containsKey reaches oid))
+                         (do (load! oid) (visit! oid))))))
+            wants)))
 
 (defn- new-commits
   "Commits reachable from `wants` but not from `haves`, and the known commits

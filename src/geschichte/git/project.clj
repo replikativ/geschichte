@@ -192,7 +192,9 @@
         stored-oid (fn [id]
                      (or (@oids id)
                          (when-let [oid (:geschichte.commit/git-oid (repo/commit-by-id conn id))]
-                           (when (store/stored? object-store oid) oid))))
+                           ;; Another handle may have stored it since this one
+                           ;; last read the pack catalog.
+                           (when (store/object object-store oid) oid))))
         flush! (fn []
                  (when (or (seq (:objects @batch)) (seq (:commits @batch)))
                    (store/persist-graph! object-store (dissoc @batch :bytes))
