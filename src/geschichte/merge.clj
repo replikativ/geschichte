@@ -117,12 +117,22 @@
                                 db (keys by-eid)))]
         (into {} (map (fn [[e dist]] [(id-of e) dist])) by-eid)))))
 
+(defn- superseded?
+  "Whether a child of the common ancestor `id` is one as well."
+  [db operation id common?]
+  (boolean (some (fn [{:keys [e]}]
+                   (when operation (budget/charge! operation :graph-edges 1))
+                   (common? (:geschichte.commit/id (d/entity db e))))
+                 (d/datoms db :avet :geschichte.commit/parents
+                           (:db/id (d/entity db [:geschichte.commit/id id]))))))
+
 (defn merge-base
-  "Choose a nearest common ancestor. Criss-cross ties are broken deterministically
+  "Choose a common ancestor that is no ancestor of another one. Criss-cross ties are broken deterministically
   by commit id, so the choice is stable across peers; a later recursive merge-base
   strategy can synthesize virtual ancestors at this seam."
   [conn ours theirs]
-  (core/merge-base-from-distances (ancestor-distances conn ours)
+  (core/merge-base-from-distances (partial superseded? @conn nil)
+                                  (ancestor-distances conn ours)
                                   (ancestor-distances conn theirs)))
 
 (defn plan
@@ -142,7 +152,8 @@
    (when (some? merge-budget) (policy/require! merge-budget))
    (let [db @conn
          base (if merge-budget
-                (core/merge-base-from-distances (distances-at db ours merge-budget)
+                (core/merge-base-from-distances (partial superseded? db merge-budget)
+                                                (distances-at db ours merge-budget)
                                                 (distances-at db theirs merge-budget))
                 (merge-base conn ours theirs))]
      (budget/check! merge-budget)

@@ -27,25 +27,34 @@
                  (assoc distances id distance)))))))
 
 (defn merge-base-from-distances
-  "Choose a deterministic nearest common ancestor from two `{id distance}` maps.
-  Minimizes the combined distance `ours + theirs`; ties are broken by `(str id)`,
+  "Choose a deterministic merge base from two `{id distance}` maps. As in Git, it
+  is no ancestor of another common ancestor: a short way through a merged branch
+  may lead to an older one, and merging from there would undo what one side has
+  reverted since. `superseded?` receives a common ancestor and the predicate for
+  all of them, and tells whether one of its children is among them.
+
+  Of several bases, the choice minimizes the combined distance `ours + theirs`; ties are broken by `(str id)`,
   so the choice is stable across peers whenever ids are stable (as commit ids
   are). Returns nil when the two share no common ancestor. This is the tie-break
   *policy*; the distance maps may come from a pure `ancestor-distances` walk or
   from the database (e.g. datahike's `bfs-distances`)."
-  [ours-distance theirs-distance]
+  [superseded? ours-distance theirs-distance]
   (let [common (set/intersection (set (keys ours-distance))
                                  (set (keys theirs-distance)))]
-    (first
-     (sort-by (fn [id]
-                [(+ (ours-distance id) (theirs-distance id)) (str id)])
-              common))))
+    (->> common
+         (sort-by (fn [id] [(+ (ours-distance id) (theirs-distance id)) (str id)]))
+         (remove #(superseded? % common))
+         first)))
 
 (defn merge-base
-  "Choose a deterministic nearest common ancestor from a parent function."
+  "Choose a deterministic merge base from a parent function."
   [parents-of ours theirs]
-  (merge-base-from-distances (ancestor-distances parents-of ours)
-                             (ancestor-distances parents-of theirs)))
+  (let [ours-distance (ancestor-distances parents-of ours)
+        theirs-distance (ancestor-distances parents-of theirs)
+        parents (into #{} (comp (filter #(contains? theirs-distance %)) (mapcat parents-of))
+                      (keys ours-distance))]
+    (merge-base-from-distances (fn [id _] (contains? parents id))
+                               ours-distance theirs-distance)))
 
 (defn- resolve-path
   "Resolve one path from its three tree entries.
