@@ -1,7 +1,7 @@
 {:paths ["src" "resources"]
 
  :deps {org.clojure/clojure      {:mvn/version "1.12.5"}
-        org.replikativ/datahike  {:mvn/version "0.8.2035"}
+        org.replikativ/datahike  {:mvn/version "0.8.2042"}
         ;; Pin the streaming hash API used by large-file ingestion. The CLJS
         ;; compiler itself is supplied only by Geschichte's CLJS aliases.
         ;; Keep at or above what the Datahike pin above requires: top-level
@@ -74,7 +74,7 @@
 
   :native-runtime
   {:override-deps
-   {org.replikativ/datahike {:mvn/version "0.8.2035"
+   {org.replikativ/datahike {:mvn/version "0.8.2042"
                              :exclusions [com.github.pkpkpk/cljs-cache]}
     org.replikativ/konserve {:mvn/version "0.9.424"
                              :exclusions [org.clojure/clojurescript

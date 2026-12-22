@@ -56,12 +56,17 @@ test "$(cat agent.txt)" = "agent"
 git -C "$native_source" init -q -b main
 git -C "$native_source" config user.name Native-Smoke
 git -C "$native_source" config user.email native@example.test
+printf 'earlier\n' > "$native_source/native.txt"
+git -C "$native_source" add native.txt
+git -C "$native_source" commit -q -m earlier
 printf 'from native git\n' > "$native_source/native.txt"
 git -C "$native_source" add native.txt
 git -C "$native_source" commit -q -m native-import
 "$ges" clone -q "$native_source" "$local_clone"
 test "$(cat "$local_clone/native.txt")" = "from native git"
 test "$("$ges" -C "$local_clone" log -1 --format=%s)" = "native-import"
+# The files of commits that were not checked out are loaded when they are read.
+test "$("$ges" -C "$local_clone" show HEAD~1:native.txt)" = "earlier"
 
 before="$("$ges" rev-parse HEAD)"
 if "$ges" reset --merge HEAD >/dev/null 2>&1; then

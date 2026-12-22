@@ -2,9 +2,23 @@
   "Resolve Git-shaped revision expressions onto Geschichte logical commits."
   (:refer-clojure :exclude [require resolve])
   (:require [clojure.string :as str]
+            [geschichte.git.checkout :as checkout]
+            [geschichte.git.reachable :as reachable]
+            [geschichte.git.store :as store]
             [geschichte.merge :as merge]
             [geschichte.query :as query]
             [geschichte.repo :as repo]))
+
+(defn- remote-commit
+  "A fetched ref names a Git object. Its history becomes known here only when
+  someone asks for it."
+  [conn git-oid]
+  (store/with-store
+    conn
+    (fn [object-store]
+      (let [{:keys [oid type]} (reachable/peel-stored object-store git-oid)]
+        (when (= :commit type)
+          (repo/commit-by-id conn (checkout/record-history! conn oid {:object-store object-store})))))))
 
 (defn- ref-commit [conn name]
   (let [refs (repo/refs conn)
@@ -28,8 +42,7 @@
                        (contains? git-refs name) name)
             git-oid (get-in git-refs [ref-name :oid])]
         (when git-oid
-          (some #(when (= git-oid (:geschichte.commit/git-oid %)) %)
-                (query/commits @conn)))))))
+          (remote-commit conn git-oid))))))
 
 (defn- prefix-commit [conn prefix]
   (let [matches (filterv #(str/starts-with?

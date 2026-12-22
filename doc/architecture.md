@@ -241,8 +241,11 @@ not a requirement for preserving or pushing its Git OID.
 Fetched refs live in a separate Git ref catalog (`refs/remotes/...`) and point at
 OIDs. On checkout, Geschichte parses the selected commit/tree graph, creates
 lightweight logical metadata for its ancestors, writes only the selected tree into
-the versioned filesystem, and pins that one Datahike checkpoint. Selecting an
-ancestor later can fill its snapshot lazily without changing its Git mapping.
+the versioned filesystem, and pins that one Datahike checkpoint. The first read
+of another commit's files fills in its snapshot without changing its Git mapping:
+a temporary workspace writes what differs from the current commit, and its
+Datahike commit becomes merge ancestry. A remote-tracking ref whose commit has no
+logical metadata yet gets it when a revision expression first names it.
 The native differential path currently fetches Geschichte's own four-commit Git
 history (70 packed objects, including 18 deltas), imports it into a fresh Datahike
 database, materializes HEAD's 28 files, and reproduces the four-message log with a

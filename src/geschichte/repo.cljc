@@ -17,7 +17,8 @@
             [geschichte.schema :as schema]
             [geschichte.tree :as path-tree]
             [is.simm.partial-cps.async :refer [await]]
-            #?(:clj [clojure.java.io :as io]))
+            #?@(:clj [[clojure.java.io :as io]
+                      [datahike.connector :refer [connection?]]]))
   #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]))
   #?(:clj (:require [geschichte.macros :refer [platform-async]])))
 
@@ -197,6 +198,24 @@
      (stage-map (await (snapshot-db conn commit)))
      {})))
 
+#?(:clj
+   (defn- load-imported
+     "The files of a commit imported from Git are prepared when they are first
+     needed. This writes, so it takes a connection; nil for a mere database."
+     [conn {:geschichte.commit/keys [id snapshot]}]
+     (when (and id (nil? snapshot) (connection? conn)
+                (:geschichte.commit/git-oid (query/commit @conn id)))
+       ;; The Git side builds upon this namespace.
+       ((requiring-resolve 'geschichte.git.checkout/load-files!) conn id))))
+
+#?(:clj
+   (defn load-commit!
+     "The commit `id`. If it was imported from Git and its files have not been
+     loaded yet, they are now; see `geschichte.git.checkout/load-files!`."
+     [conn id]
+     (let [commit (query/commit @conn id)]
+       (or (load-imported conn commit) commit))))
+
 (defn- resolve-source [conn source]
   (platform-async
    (let [db @conn
@@ -205,6 +224,9 @@
                                                         (:geschichte.ref/target (await (ref-entity db ref execution/default-opts))))
                   (map? source) source
                   (uuid? source) (await (query/commit db source execution/default-opts)))
+         #?@(:clj [loaded (load-imported conn commit)
+                   commit (or loaded commit)
+                   db (if loaded @conn db)])
          snapshot (when commit (await (snapshot-db (atom db) commit)))]
      (cond
        (#{:empty :index :worktree} source) {:db db}

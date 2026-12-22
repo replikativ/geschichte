@@ -165,7 +165,12 @@
      ;; default would mean every existing caller keeps arbitrating merges that
      ;; resolve themselves. `:merge-content? false` restores the structural-only
      ;; plan for callers that want to see raw tree divergence.
-     (let [views (mapv #(commit-view db %) [base ours theirs])
+     (let [;; A budget admits one source snapshot, so its caller loads the
+           ;; files of imported commits beforehand.
+           db (if merge-budget
+                db
+                (do (run! #(repo/load-commit! conn %) (distinct [base ours theirs])) @conn))
+           views (mapv #(commit-view db %) [base ours theirs])
            trees (mapv (fn [view commit]
                          (if merge-budget (tree-at-bounded view merge-budget)
                              (repo/tree-at (reify clojure.lang.IDeref (deref [_] db)) commit))) views [base ours theirs])
