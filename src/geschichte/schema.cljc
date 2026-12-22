@@ -1,7 +1,22 @@
 (ns geschichte.schema
   "Datahike schema for Geschichte repositories.")
 
-(def schema
+(def commit-identity
+  "Commit attributes added after repositories already existed. Writers install
+  them with the first commit that needs them; readers must tolerate their
+  absence."
+  [;; Parents are a set. A merge also names the parent it was made on, which is
+   ;; Git's first parent. Other commits need no order.
+   {:db/ident :geschichte.commit/first-parent
+    :db/valueType :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   ;; Who recorded the commit; the author unless a caller says otherwise. Its
+   ;; presence also selects the corrected Git identity projection.
+   {:db/ident :geschichte.commit/committer
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}])
+
+(def ^:private base-schema
   [;; Repository singleton. The symbolic head names a logical Geschichte ref;
    ;; Datahike's own :config/:branch remains the isolated workspace branch.
    {:db/ident :geschichte.repo/id
@@ -222,3 +237,11 @@
    {:db/ident :geschichte.stage/mode
     :db/valueType :db.type/long
     :db/cardinality :db.cardinality/one}])
+
+(def schema (into base-schema commit-identity))
+
+(defn missing-commit-identity
+  "Definitions of `commit-identity` attributes absent from `installed`, the
+  schema map of the target database. They may lead a transaction that uses them."
+  [installed]
+  (filterv #(not (contains? installed (:db/ident %))) commit-identity))

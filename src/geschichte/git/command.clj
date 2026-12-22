@@ -52,10 +52,11 @@
 
    Supported: `%H` `%h` (abbreviated), `%P` `%p` (parents), `%s` (subject:
    the message's first line), `%b` (body), `%B` (raw message), `%an` `%ae`
-   (and the `%aN` `%aE` mailmap spellings), the author dates `%ad` `%ai`
-   `%aI` `%at`, the committer spellings `%cn` `%ce` `%cN` `%cE` `%cd` `%ci`
-   `%cI` `%ct` (Geschichte records one author and time per commit, so they
-   render the same values), `%n` and `%%`.
+   (and the `%aN` `%aE` mailmap spellings), the committer spellings `%cn` `%ce`
+   `%cN` `%cE` (the author for commits that record no committer), the author
+   dates `%ad` `%ai` `%aI` `%at`, the committer dates `%cd` `%ci` `%cI` `%ct`
+   (Geschichte records one time per commit, so they render the same values),
+   `%n` and `%%`.
 
    Expansion is a single pass, so text coming from the commit is never
    rescanned for placeholders."
@@ -67,8 +68,10 @@
                            [(subs message 0 i) (str/replace (subs message (inc i)) #"^\n+" "")]
                            [message ""]))
         author (str (:geschichte.commit/author commit))
-        [_ author-name author-email] (or (re-matches #"^(.*?) <(.*?)>$" author)
-                                         [nil author ""])
+        name-and-email #(or (next (re-matches #"^(.*?) <(.*?)>$" %)) [% ""])
+        [author-name author-email] (name-and-email author)
+        [committer-name committer-email]
+        (name-and-email (str (or (:geschichte.commit/committer commit) author)))
         parents (->> (:geschichte.commit/parents commit)
                      (map #(str (or (:geschichte.commit/id %) %))))]
     (str/replace fmt #"%(%|n|H|h|P|p|s|b|B|a[nNeEdiIt]|c[nNeEdiIt])"
@@ -83,8 +86,10 @@
                      "s" subject
                      "b" body
                      "B" message
-                     ("an" "aN" "cn" "cN") author-name
-                     ("ae" "aE" "ce" "cE") author-email
+                     ("an" "aN") author-name
+                     ("ae" "aE") author-email
+                     ("cn" "cN") committer-name
+                     ("ce" "cE") committer-email
                      (commit-date-string commit (subs code 1)))))))
 
 (defn- git-blob-oid
@@ -466,10 +471,11 @@
                                 {:path path}))))
                     (when (and amend? (some #{"--no-edit"} args))
                       (:geschichte.commit/message (repo/head-commit conn))))
-        author (or (option-value args nil "--author")
-                   (configured-author
-                    (merge @global-config (repo/configuration conn))))
+        committer (configured-author
+                   (merge @global-config (repo/configuration conn)))
+        author (or (option-value args nil "--author") committer)
         commit (repo/commit! conn {:message message :author author
+                                   :committer committer
                                    :amend? amend?})]
     (ok (if quiet? ""
             (str "[" (str/replace (:geschichte.ref/name commit) #"^refs/heads/" "")
@@ -2388,7 +2394,8 @@
 
 (defn- apply-commit! [conn global-config commit]
   (let [{:keys [changes] :as patch} (changed-tree conn commit)
-        head-tree (repo/tree conn :head)]
+        head-tree (repo/tree conn :head)
+        committer (configured-author (effective-config conn global-config))]
     (when-not (changes-applicable? head-tree patch conn)
       (throw (ex-info "cherry-pick conflicts with the current tree"
                       {:commit (:geschichte.commit/id commit)})))
@@ -2396,9 +2403,8 @@
       (repo/restore-paths! conn paths {:source commit
                                        :staged? true :worktree? true})
       (repo/commit! conn {:message (:geschichte.commit/message commit)
-                          :author (or (:geschichte.commit/author commit)
-                                      (configured-author
-                                       (effective-config conn global-config)))}))))
+                          :author (or (:geschichte.commit/author commit) committer)
+                          :committer committer}))))
 
 (defn- git-cherry-pick [conn global-config args]
   (validate-options! "cherry-pick" args

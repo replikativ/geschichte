@@ -9,6 +9,7 @@
             [geschichte.content :as content]
             [geschichte.git.budget :as budget]
             [geschichte.git.http :as http]
+            [geschichte.git.identity :as identity]
             [geschichte.git.object :as object]
             [geschichte.git.pack :as pack]
             [geschichte.git.pkt-line :as pkt]
@@ -52,7 +53,7 @@
   (when-not (uuid? id) (refuse! :missing-history))
   (let [attrs [:db/id :geschichte.commit/id :geschichte.commit/git-oid :geschichte.commit/snapshot
                :geschichte.commit/message :geschichte.commit/author :geschichte.commit/time]
-        row (d/pull db attrs [:geschichte.commit/id id])]
+        row (d/pull db (query/with-commit-identity db attrs) [:geschichte.commit/id id])]
     (when-not (= id (:geschichte.commit/id row)) (refuse! :missing-history))
     (let [edges (vec (take 17 (d/datoms db :eavt (:db/id row) :geschichte.commit/parents)))]
       (when (> (count edges) 16) (refuse! :parent-limit))
@@ -147,19 +148,23 @@
 
 (defn- commit-payload [row parents tree op]
   (let [author (or (:geschichte.commit/author row) "unknown") message (:geschichte.commit/message row)
-        time (:geschichte.commit/time row)]
-    (when-not (and (string? author) (<= (count author) 4096) (not (re-find #"[\p{Cntrl}<>]" author))
+        committer (:geschichte.commit/committer row) time (:geschichte.commit/time row)
+        ;; Commits without a committer keep the identity older versions gave
+        ;; them, which had no valid form for an author with an address.
+        exportable? (fn [value]
+                      (and (string? value) (<= (count value) 4096)
+                           (or (not (re-find #"[\p{Cntrl}<>]" value))
+                               (and committer (identity/well-formed? value)))))]
+    (when-not (and (exportable? author) (or (nil? committer) (exportable? committer))
                    (string? message) (<= (count message) 65536) (inst? time))
       (refuse! :invalid-commit))
-    (let [name (if (str/blank? author) "unknown" author)
-          local (-> name str/lower-case (str/replace #"[^a-z0-9]+" "."))
-          person (str name " <" local "@geschichte.invalid> " (quot (.getTime ^java.util.Date time) 1000) " +0000")]
-      ;; Parent order is deliberately canonical: the native graph is a set,
-      ;; and incidental Datahike entity ordering must not change Git identity.
+    (let [render (if committer identity/person identity/legacy-person)
+          line #(str (render %) " " (quot (.getTime ^java.util.Date time) 1000) " +0000")
+          author (line author) committer (if committer (line committer) author)]
       (budget/bound! op :object-bytes
                      (+ 46 (* 48 (count parents)) 7 1 10 1 1
-                        (* 2 (text/utf8-size op person)) (text/utf8-size op message)))
-      (object/commit-payload {:tree tree :parents (vec (sort parents)) :author person :committer person :message message}))))
+                        (text/utf8-size op author) (text/utf8-size op committer) (text/utf8-size op message)))
+      (object/commit-payload {:tree tree :parents parents :author author :committer committer :message message}))))
 
 (defn prepare
   "Bounded pure incremental pack over ONE immutable source snapshot. upstream
@@ -182,6 +187,13 @@
               exit?
               (let [parents (mapv #(get-in done [% :oid]) (:parents row))
                     _ (when-not (every? oid? parents) (refuse! :missing-history))
+                    first-id (get-in row [:geschichte.commit/first-parent :geschichte.commit/id])
+                    _ (when (and first-id (not (some #{first-id} (:parents row)))) (refuse! :missing-history))
+                    ;; The native graph is a set, and incidental Datahike entity
+                    ;; ordering must not change Git identity.
+                    parents (if first-id
+                              (identity/parent-order parents (get-in done [first-id :oid]))
+                              (vec (sort parents)))
                     payload (commit-payload row parents (project-tree! db row objects operation) operation)
                     oid (add-object! objects :commit payload operation)
                     stored (:geschichte.commit/git-oid row)]

@@ -5,7 +5,8 @@
             [geschichte.git.budget :as budget]
             [geschichte.git.object :as object]
             [geschichte.git.store :as store]
-            [geschichte.repo :as repo])
+            [geschichte.repo :as repo]
+            [geschichte.schema :as schema])
   (:import [java.util Arrays Date UUID]))
 
 (defn- stored-object [object-store oid expected-type opts]
@@ -138,6 +139,9 @@
                             (mapv (fn [parent]
                                     {:geschichte.commit/id (get id-by-oid parent)})
                                   parents))
+                     (next parents)
+                     (assoc :geschichte.commit/first-parent
+                            {:geschichte.commit/id (get id-by-oid (first parents))})
                      (= commit-oid oid)
                      (assoc :geschichte.commit/snapshot snapshot))))
                commits))
@@ -148,7 +152,8 @@
      ;; state where identities exist but the graph/ref publication is incomplete.
          (budget/check! (:import-budget opts))
          (d/transact conn
-                     (into commit-tx
+                     (into (into (schema/missing-commit-identity (d/schema @conn))
+                                 commit-tx)
                            [{:geschichte.ref/name ref
                              :geschichte.ref/target {:geschichte.commit/id id}}
                             {:geschichte.repo/id repo-id
