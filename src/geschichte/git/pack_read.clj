@@ -219,7 +219,8 @@
    (budget/bound! import-budget :object-bytes expected-size)
    (let [inflater (Inflater.)
          input-size (* 64 1024)
-         output (byte-array (* 64 1024))
+         ;; Most trees and deltas are far smaller than the largest step.
+         output (byte-array (int (max 1 (min expected-size (* 64 1024)))))
          out (when retain? (ByteArrayOutputStream. (int (min expected-size 1048576))))]
      (try
        (loop [cursor (long position) total 0]

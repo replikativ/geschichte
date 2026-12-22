@@ -103,6 +103,32 @@ compressed anew when their delta base is not part of the pack. Writing any
 object of a pack reads that pack's whole index, which favors large requests:
 sending one object out of about 30,000 takes 11–18 ms.
 
+## Memory of whole-repository operations
+
+`clojure -J-Xmx256m -M:bench-memory` runs an import, an object listing or
+concurrent clones in a JVM with a fixed heap; see the namespace for its steps.
+PyMC's history is 72,203 objects, 1.9 GiB inflated and 536 MiB packed. On
+2026-12-22, times including JVM and database start:
+
+| Operation | Heap | Time |
+|---|---:|---:|
+| Import | 256 MiB | 24.3 s |
+| One clone | 1 GiB | 9.3 s |
+| One clone | 256 MiB | 8.7 s |
+| Four clones at once | 256 MiB | 18.8 s |
+| Eight clones at once | 512 MiB | 11.7 s |
+
+With 192 MiB, loading Datahike already fails. Heap use follows the object
+store's cache limits (64 MiB of pack chunks and 96 MiB of objects by default)
+and the number of objects listed, not their size. Clones that share an object
+store share its caches. A push is the exception: the client holds the finished
+pack in memory before sending it.
+
+Pack chunks are read whole into the chunk cache, about 3 ms for 4 MiB through
+Konserve. A prototype that memory-mapped the chunk files instead was no faster
+end to end, because inflating and hashing dominate; it would keep that cache
+outside the heap.
+
 ## Node CLJS checkpoint
 
 `clojure -M:cljs-bench` and `node target/node-bench.js` compile with advanced
