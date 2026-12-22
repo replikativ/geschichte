@@ -6,6 +6,7 @@
             [clojure.string :as str]
             [datahike.api :as d]
             [datahike.query.execute]
+            [geschichte.code :as code]
             [geschichte.git.command :as git-command]
             [geschichte.git.local :as git-local]
             [geschichte.git.no-index :as git-no-index]
@@ -126,6 +127,15 @@
     :summary "Print logical Geschichte refs as EDN."}
    {:path ["repo" "log"] :category :native :synopsis "repo log"
     :summary "Print reachable commit metadata as EDN."}
+   {:path ["code"] :category :native :synopsis "code (uses|definitions|history) NAME"
+    :summary "Find Clojure code by the vars and keywords it refers to."
+    :children [["code" "uses"] ["code" "definitions"] ["code" "history"]]}
+   {:path ["code" "uses"] :category :native :synopsis "code uses NAME"
+    :summary "List the committed forms that refer to a NAMESPACE/VAR, NAMESPACE or :qualified/keyword."}
+   {:path ["code" "definitions"] :category :native :synopsis "code definitions NAME"
+    :summary "List where a NAMESPACE/VAR or NAMESPACE is defined."}
+   {:path ["code" "history"] :category :native :synopsis "code history NAMESPACE/VAR"
+    :summary "List the commits that changed a definition, oldest first."}
    {:path ["workspace"] :category :native :synopsis "workspace (list|publish|advance)"
     :summary "Inspect and coordinate isolated physical workspaces."
     :children [["workspace" "list"] ["workspace" "publish"]
@@ -510,8 +520,27 @@
            :stderr "" :exit 0})
         (finally (d/release conn))))))
 
+(defn- run-code [conn [action target & more]]
+  (when (or (nil? target) more (not (#{"uses" "definitions" "history"} action)))
+    (throw (ex-info "usage: ges code uses|definitions|history NAME"
+                    {:exit 129 :kind :usage})))
+  (code/index! conn)
+  (let [target (if (str/starts-with? target ":") (keyword (subs target 1)) target)
+        first-line #(first (str/split-lines (or % "")))
+        place (fn [{:keys [path line text]}] (str path ":" line ": " (first-line text)))
+        change (fn [{:keys [commit time path message]}]
+                 (str (subs commit 0 10) " " (subs (str (.toInstant ^java.util.Date time)) 0 10)
+                      " " path ": " (first-line message)))
+        lines (case action
+                "uses" (map place (code/uses conn target))
+                "definitions" (map place (code/definitions conn target))
+                "history" (map change (code/history @conn target)))]
+    {:stdout (apply str (map #(str % "\n") lines)) :stderr "" :exit (if (seq lines) 0 1)}))
+
 (defn- run-native [conn locator command args]
   (case command
+    "code" (run-code conn args)
+
     "db"
     (case (first args)
       "query" (let [form (some-> (second args) edn/read-string)]
@@ -613,7 +642,7 @@
               (with-connection
                 (:config locator)
                 (fn [conn]
-                  (if (contains? #{"db" "repo" "workspace" "query" "refs"}
+                  (if (contains? #{"code" "db" "repo" "workspace" "query" "refs"}
                                  command)
                     (run-native conn locator command args)
                     (execute-git conn locator cwd config-overrides

@@ -35,6 +35,9 @@ which became replikativ.
   Datahike data: ask Datalog for every path, every commit, every ref, run graph
   algorithms over the commit DAG, and join it all against another repository or
   your application's own data.
+- 🔎 **[Clojure code as data](doc/code-search.md)** — ask who uses a var or a
+  database attribute, and which commits changed a definition, with `ges code` or
+  Datalog, for any branch and without loading the code.
 - 🌿 **[Workspaces, not worktrees](doc/workspaces.md)** — many isolated
   worktrees may independently share one logical branch name, and every write is
   durably checkpointed *without* becoming a visible commit.
@@ -145,6 +148,7 @@ Deeper: [Architecture](doc/architecture.md) (the two branch systems),
 - [Clojure API](doc/clojure-api.md)
 - [Bounded native merge planning](doc/bounded-merge.md)
 - [Querying the repository](doc/querying.md)
+- [Searching Clojure code](doc/code-search.md)
 - [ClojureScript](doc/clojurescript.md)
 - [CLI](doc/cli.md)
 - [Workspaces and publication](doc/workspaces.md)

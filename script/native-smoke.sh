@@ -60,13 +60,16 @@ printf 'earlier\n' > "$native_source/native.txt"
 git -C "$native_source" add native.txt
 git -C "$native_source" commit -q -m earlier
 printf 'from native git\n' > "$native_source/native.txt"
-git -C "$native_source" add native.txt
+printf '(ns smoke)\n(defn used [] 1)\n(defn user [] (used) (map inc `[~used]))\n' > "$native_source/smoke.clj"
+git -C "$native_source" add native.txt smoke.clj
 git -C "$native_source" commit -q -m native-import
 "$ges" clone -q "$native_source" "$local_clone"
 test "$(cat "$local_clone/native.txt")" = "from native git"
 test "$("$ges" -C "$local_clone" log -1 --format=%s)" = "native-import"
 # The files of commits that were not checked out are loaded when they are read.
 test "$("$ges" -C "$local_clone" show HEAD~1:native.txt)" = "earlier"
+test "$("$ges" -C "$local_clone" code uses smoke/used | cut -d: -f1,2)" = "smoke.clj:3"
+test "$("$ges" -C "$local_clone" code uses clojure.core/map | cut -d: -f1,2)" = "smoke.clj:3"
 
 before="$("$ges" rev-parse HEAD)"
 if "$ges" reset --merge HEAD >/dev/null 2>&1; then

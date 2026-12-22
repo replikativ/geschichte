@@ -3,7 +3,7 @@
 
   Optional. Requires `org.clojure/tools.analyzer.jvm` (the `:ast` alias).
 
-  `geschichte.code`'s `:code.form/calls` already covers callsites cheaply. This
+  `geschichte.code`'s `:code.form/uses` already covers references cheaply. This
   goes further — full control-flow structure (`:loop`/`:recur`/`:if`/… op
   counts) — at the cost of analyzing each form. Analysis is heavier and can
   fail on forms that reference unresolvable host classes, so prefer running it
@@ -18,7 +18,7 @@
   resolution passes run — structural analysis needs none."
   (:require [clojure.tools.analyzer.jvm :as ana]
             [clojure.tools.analyzer.ast :as ast]
-            [geschichte.code :as code]
+            [geschichte.code.read :as read]
             [datahike.api :as d]))
 
 (def ^:private sandbox
@@ -42,7 +42,7 @@
   "Frequency map of AST `:op`s in `form`'s text (e.g. `{:invoke 4 :if 2 :loop 1}`),
   or nil if it can't be analyzed."
   [text]
-  (when-let [form (code/read-form text)]
+  (when-let [form (try (read/read-form text) (catch Exception _ nil))]
     (when-let [a (analyze form)]
       (frequencies (map :op (ast/nodes a))))))
 
