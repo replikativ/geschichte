@@ -2721,8 +2721,10 @@
         (repo/set-config! conn (str "branch." branch ".merge") destination)))
     (ok (if (or (some #{"-q" "--quiet"} args)
                 (short-option-char? args \q)) ""
-            (str "To " url "\n"
-                 (apply str (map #(str % "\n") destinations)))))))
+            (if (every? :up-to-date? results)
+              "Everything up-to-date\n"
+              (str "To " url "\n"
+                   (apply str (map #(str % "\n") destinations))))))))
 
 (defn- git-ls-remote [conn global-config remote-ops args]
   (validate-options! "ls-remote" args

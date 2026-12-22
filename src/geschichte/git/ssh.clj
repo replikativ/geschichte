@@ -61,20 +61,23 @@
             (.put (.environment builder) "GIT_PROTOCOL" "version=2"))
         process (.start builder)
         input ^InputStream (.getInputStream process)
-        stderr (future (slurp (.getErrorStream process)))
-        advertisement-frames (pkt/read-through-flush! input)
-        advertisement (pkt/encode advertisement-frames)
-        request (request-fn advertisement)]
-    (with-open [output (.getOutputStream process)]
-      (.write output ^bytes request))
-    (let [result (consume input)
-          exit (.waitFor process)]
-      (when-not (zero? exit)
-        (throw (ex-info "Git SSH/process service failed"
-                        {:service service :exit exit :stderr @stderr})))
-      {:advertisement advertisement
-       :result result
-       :stderr @stderr})))
+        stderr (future (slurp (.getErrorStream process)))]
+    (try
+      (let [advertisement-frames (pkt/read-through-flush! input)
+            advertisement (pkt/encode advertisement-frames)
+            request (request-fn advertisement)]
+        (with-open [output (.getOutputStream process)]
+          (.write output ^bytes request))
+        (let [result (consume input)
+              exit (.waitFor process)]
+          (when-not (zero? exit)
+            (throw (ex-info "Git SSH/process service failed"
+                            {:service service :exit exit :stderr @stderr})))
+          {:advertisement advertisement
+           :result result
+           :stderr @stderr}))
+      ;; A refused request must not leave the service waiting for one.
+      (finally (.destroy process)))))
 
 (defn session!
   "Run one stateful command with already-constructed request bytes."
@@ -121,7 +124,8 @@
     (protocol/parse-ls-refs (:response probe))))
 
 (defn push!
-  "Push one Geschichte commit over stateful receive-pack."
+  "Push one Geschichte commit over stateful receive-pack. See
+  `client/prepare-push` for the fast-forward rule and `:force?`."
   [conn commit-id argv-fn {:keys [ref] :as opts}]
   (refuse-budget! opts)
   (let [prepared (atom nil)
@@ -140,10 +144,14 @@
                           (assoc opts :ref ref
                                  :old (get-in advertisement [:refs ref]
                                               receive/zero-oid)
-                                 :capabilities capabilities))]
+                                 :capabilities capabilities
+                                 :remote-refs (:refs advertisement)
+                                 :remote-capabilities supported))]
              (reset! prepared request)
              (:request request))))]
-    (assoc @prepared :report (receive/parse-report (:response session)))))
+    (cond-> @prepared
+      (not (:up-to-date? @prepared))
+      (assoc :report (receive/parse-report (:response session))))))
 
 (defn clone!
   "Fetch and lazily materialize the advertised HEAD over stateful transport."

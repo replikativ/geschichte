@@ -81,7 +81,8 @@
       (try (f store) (finally (close! store))))))
 
 (def ^:private pack-selector
-  [:geschichte.git.pack/id
+  [:db/id
+   :geschichte.git.pack/id
    :geschichte.git.pack/size
    :geschichte.git.pack/checksum
    {:geschichte.git.pack/index-shards
@@ -106,7 +107,11 @@
 
 (defn- captured-packs
   "Admit pack and child metadata before pulling it. A bounded lookup scans
-  lazily against one captured catalog and never builds a full manifest."
+  lazily against one captured catalog and never builds a full manifest.
+
+  Oldest packs come first, so a read uses an object's first copy. The delta
+  bases of that copy were stored no later than itself; packs received later
+  therefore cannot make a stored object unreadable, or its deltas cyclic."
   [db operation]
   (letfn [(step [rows]
             (lazy-seq
@@ -117,7 +122,7 @@
                          _ (d/datoms db :eavt eid attribute)]
                    (budget/charge! operation :pack-metadata-parts 1))
                  (cons (d/pull db pack-selector eid) (step (rest rows)))))))]
-    (step (d/datoms db :avet :geschichte.git.pack/id))))
+    (step (d/datoms db :aevt :geschichte.git.pack/id))))
 
 (defn- refresh-packs! [{:keys [conn manifest]}]
   (let [packs (vec (captured-packs @conn nil))]
@@ -203,6 +208,12 @@
           (keep #(when-let [found (object-in-packs store packs % nil)] [% found]))
           oids)))
 
+(defn stored?
+  "Whether this handle's view of the pack catalog contains `oid`."
+  [store oid]
+  (ensure-open! store)
+  (some? (object-in-packs store (known-packs store) oid nil)))
+
 (defn pack-layout
   "Where every entry of the stored `pack` lies, for copying entries without
   decoding them: `:source`, `:object-format`, the entries' `:limit`, and
@@ -280,22 +291,25 @@
   ([store-or-conn oid] (read-payload store-or-conn oid nil))
   ([store-or-conn oid opts] (:payload (read-object store-or-conn oid opts))))
 
-(defn- existing-oids [store]
-  (into #{}
-        (mapcat (fn [pack]
-                  (mapcat (fn [{:geschichte.git.index/keys [prefix]}]
-                            (map :oid
-                                 (pack-index/entries
-                                  (index-shard store pack prefix nil))))
-                          (:geschichte.git.pack/index-shards pack))))
-        (known-packs store)))
-
 (declare persist-pack! tracking-name)
+
+(defn- commit-mapping-tx
+  "Record which Git commit each Geschichte commit became. Commits that differ
+  only below Git's one-second resolution share an OID; the first keeps it."
+  [db commits]
+  (into []
+        (keep (fn [[commit-id oid]]
+                (let [holder (:e (first (d/datoms db :avet :geschichte.commit/git-oid oid)))]
+                  (when (or (nil? holder)
+                            (= holder (:db/id (d/entity db [:geschichte.commit/id commit-id]))))
+                    {:geschichte.commit/id commit-id
+                     :geschichte.commit/git-oid oid}))))
+        commits))
 
 (defn- persist-graph*!
   [store {:keys [objects commits] :as graph}]
   (let [conn (:conn store)
-        present (existing-oids store)
+        present (locate store (keys objects))
         missing (into (sorted-map)
                       (remove (fn [[oid _]] (contains? present oid)))
                       objects)
@@ -305,11 +319,7 @@
                 indexed (pack-read/scan (pack-source/byte-array-source bytes))]
             (persist-pack! store bytes indexed :sha1))
           0)
-        mapping-tx
-        (mapv (fn [[commit-id oid]]
-                {:geschichte.commit/id commit-id
-                 :geschichte.commit/git-oid oid})
-              commits)]
+        mapping-tx (commit-mapping-tx @conn commits)]
     (when (seq mapping-tx) (d/transact conn mapping-tx))
     (assoc graph :persisted persisted)))
 

@@ -295,7 +295,8 @@
      (protocol/parse-ls-refs response))))
 
 (defn push!
-  "Project and push one Geschichte commit to a smart-HTTP receive-pack endpoint."
+  "Push one Geschichte commit to a smart-HTTP receive-pack endpoint. See
+  `client/prepare-push` for the fast-forward rule and `:force?`."
   ([conn url commit-id opts] (push! send-http conn url commit-id opts))
   ([send-fn conn url commit-id {:keys [ref] :as opts}]
    (when (:import-budget opts)
@@ -310,9 +311,14 @@
          old (get-in advertisement [:refs ref] receive/zero-oid)
          prepared (client/prepare-push conn commit-id
                                        (assoc opts :old old :ref ref
-                                              :capabilities capabilities))
-         response (rpc-bytes! send-fn url "git-receive-pack" (:request prepared) opts)]
-     (assoc prepared :report (receive/parse-report response)))))
+                                              :capabilities capabilities
+                                              :remote-refs (:refs advertisement)
+                                              :remote-capabilities supported))]
+     (if (:up-to-date? prepared)
+       prepared
+       (assoc prepared :report
+              (receive/parse-report
+               (rpc-bytes! send-fn url "git-receive-pack" (:request prepared) opts)))))))
 
 (defn clone!
   "Fetch and lazily materialize the advertised HEAD."
