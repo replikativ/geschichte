@@ -34,8 +34,7 @@ transport writes files and exact Git objects directly into Geschichte; neither a
 
 ;; Fetch changes without publishing them into the current worktree.
 (def fetched
-  (transport/fetch! {:conn conn :remote "origin" :url url
-                     :options {:haves [(:git-oid imported)]}}))
+  (transport/fetch! {:conn conn :remote "origin" :url url}))
 
 ;; Apply separately, after the host has checked its permissions and policy.
 (client/apply-pull! conn "origin" fetched
@@ -43,14 +42,20 @@ transport writes files and exact Git objects directly into Geschichte; neither a
                      :branch (subs (:ref imported) (count "refs/heads/"))})
 ```
 
-`:haves` is an explicit protocol-v2 hint supported by both HTTP and SSH fetch.
-Each supplied OID must name a commit whose **complete reachable object graph**
-is still available in the selected object store. A successful full clone's tips
-are suitable while retained. A remote-tracking ref alone, or a materialized
-logical commit, is not proof of that availability. History materialization can
-be bounded while the exact imported Git objects remain complete. Omitting
-`:haves` preserves the full-fetch behavior; providing one branch's tip may still
-transfer objects for other branches. Automatic negotiation is not implemented.
+A fetch transfers only what is missing. It names the history held here to the
+server, and asks for nothing when all advertised refs are held (`:up-to-date?`).
+
+Everything reachable from a verified ref is stored. A fetch checks this for the
+new refs before publishing the pack and refs together. If the server left
+something out, it throws `:geschichte.git.client/incomplete-fetch` and changes
+nothing. `:geschichte.git.ref/connected` records the OID at which a ref was last
+checked. Refs recorded without a check, by older versions or by a local import,
+are checked once by the next fetch; if their history is incomplete, they are
+not relied on.
+
+`:haves` overrides the commits named to the server; everything reachable from
+them must be held. Fetches with an `:import-budget` neither check nor derive
+anything: they transfer everything unless given `:haves`.
 Callers own the connection/object-store lifetime and coordinate garbage
 collection during these operations.
 
@@ -83,8 +88,7 @@ pull refuses rather than using a stale tracking ref or falling back to HEAD.
 
 ```clojure
 (transport/pull! {:conn conn :remote "origin" :url url
-                  :options {:policy :ff-only
-                            :haves [(:git-oid imported)]}})
+                  :options {:policy :ff-only}})
 ```
 
 Success includes `:pull/status` of `:initialized`, `:up-to-date`, `:fast-forward`

@@ -8,6 +8,7 @@
             [geschichte.git.pack-index :as pack-index]
             [geschichte.git.pack-read :as pack-read]
             [geschichte.git.pack-source :as pack-source]
+            [geschichte.schema :as schema]
             [geschichte.store.blob :as payload])
   (:import [java.io Closeable InputStream]
            [java.util.concurrent Callable CancellationException
@@ -124,8 +125,8 @@
                  (cons (d/pull db pack-selector eid) (step (rest rows)))))))]
     (step (d/datoms db :aevt :geschichte.git.pack/id))))
 
-(defn- refresh-packs! [{:keys [conn manifest]}]
-  (let [packs (vec (captured-packs @conn nil))]
+(defn- refresh-packs! [{:keys [conn manifest unpublished]}]
+  (let [packs (into (vec (captured-packs @conn nil)) unpublished)]
     (reset! manifest packs)
     packs))
 
@@ -208,11 +209,16 @@
           (keep #(when-let [found (object-in-packs store packs % nil)] [% found]))
           oids)))
 
+(defn stored-type
+  "Type of `oid` in this handle's view of the pack catalog, or nil."
+  [store oid]
+  (ensure-open! store)
+  (:geschichte.git.object/type (object-in-packs store (known-packs store) oid nil)))
+
 (defn stored?
   "Whether this handle's view of the pack catalog contains `oid`."
   [store oid]
-  (ensure-open! store)
-  (some? (object-in-packs store (known-packs store) oid nil)))
+  (some? (stored-type store oid)))
 
 (defn pack-layout
   "Where every entry of the stored `pack` lies, for copying entries without
@@ -353,11 +359,12 @@
       :delta-depth (:delta-depth metadata 0)
       :payload (:payload metadata)})))
 
-(defn- ref-tx-data [remote refs]
+(defn- ref-tx-data [remote refs connected?]
   (mapv (fn [{:keys [oid ref attributes]}]
           (cond-> {:geschichte.git.ref/name (tracking-name remote ref)
                    :geschichte.git.ref/source ref}
             oid (assoc :geschichte.git.ref/oid oid)
+            (and oid connected?) (assoc :geschichte.git.ref/connected oid)
             (:peeled attributes)
             (assoc :geschichte.git.ref/peeled (:peeled attributes))
             (:symref-target attributes)
@@ -421,9 +428,12 @@
       (finally (.shutdown executor)))))
 
 (defn- publish-pack-source!
-  [store {:keys [chunks size]} indexed object-format {:keys [remote refs] :as opts}]
+  [store {:keys [chunks size]} indexed object-format
+   {:keys [remote refs verify-refs] :as opts}]
   (let [conn (:conn store)
-        duplicate? (same-pack? store (:checksum indexed) object-format)
+        ;; A fetch that brings nothing new still answers with an empty pack.
+        duplicate? (or (zero? (:count indexed))
+                       (same-pack? store (:checksum indexed) object-format))
         index-tx
         (when-not duplicate?
           (publish-index-shards! conn
@@ -447,8 +457,15 @@
                     :geschichte.git.pack/index-shards index-tx
                     :geschichte.git.pack/chunks chunk-tx
                     :geschichte.git.pack/object-format object-format}])
-        refs-tx (when (and remote (seq refs)) (ref-tx-data remote refs))
-        tx-data (into (vec pack-tx) refs-tx)]
+        refs? (and remote (seq refs))
+        _ (when (and refs? verify-refs)
+            (verify-refs (assoc store :manifest (atom nil) :unpublished pack-tx)
+                         (keep :oid refs)))
+        refs-tx (when refs? (ref-tx-data remote refs (some? verify-refs)))
+        tx-data (-> (if (and refs? verify-refs)
+                      (schema/missing-ref-connection (d/schema @conn))
+                      [])
+                    (into pack-tx) (into refs-tx))]
     (budget/check! (:import-budget opts))
     (when (seq tx-data) (d/transact conn tx-data))
     (when-not duplicate? (reset! (:manifest store) nil))
@@ -460,7 +477,11 @@
   `producer` receives a `(write! bytes offset length)` callback and may return
   transport metadata. Pack chunks and the compact index remain protected by
   Datahike's unreferenced-write guard until one transaction publishes the pack
-  and optional `:remote`/`:refs` together."
+  and optional `:remote`/`:refs` together.
+
+  `:verify-refs` receives an object store that already sees the new pack, and
+  the OIDs of the refs. When it throws, neither pack nor refs are published;
+  otherwise the refs are recorded as connected."
   ([store-or-conn producer] (import-pack-producer! store-or-conn producer nil))
   ([store-or-conn producer opts]
    (with-store
@@ -556,11 +577,45 @@
     :else source))
 
 (defn record-refs!
-  "Record parsed ls-refs results as Git refs without materializing commits."
-  [conn remote refs]
-  (let [tx (ref-tx-data remote refs)]
-    (when (seq tx) (d/transact conn tx))
-    (count tx)))
+  "Record parsed ls-refs results as Git refs without materializing commits. With
+  `:connected? true` the caller has checked that everything reachable from them
+  is stored."
+  ([conn remote refs] (record-refs! conn remote refs nil))
+  ([conn remote refs {:keys [connected?]}]
+   (let [tx (ref-tx-data remote refs connected?)]
+     (when (seq tx)
+       (d/transact conn (into (if connected?
+                                (schema/missing-ref-connection (d/schema @conn))
+                                [])
+                              tx)))
+     (count tx))))
+
+(defn ref-connections
+  "OIDs of all recorded Git refs: `:connected` ones, from which everything
+  reachable is stored, and `:unchecked` ones, by ref name."
+  [conn]
+  (let [db @conn
+        values (fn [attribute]
+                 (when (contains? (d/schema db) attribute)
+                   (into {} (map (juxt :e :v)) (d/datoms db :aevt attribute))))
+        names (values :geschichte.git.ref/name)
+        connected (values :geschichte.git.ref/connected)]
+    (reduce (fn [result [entity oid]]
+              (if (= oid (get connected entity))
+                (update result :connected conj oid)
+                (assoc-in result [:unchecked (names entity)] oid)))
+            {:connected #{} :unchecked {}}
+            (values :geschichte.git.ref/oid))))
+
+(defn mark-connected!
+  "Record that everything reachable from the refs in `{name oid}` is stored."
+  [conn refs]
+  (when (seq refs)
+    (d/transact conn (into (schema/missing-ref-connection (d/schema @conn))
+                           (map (fn [[name oid]]
+                                  {:geschichte.git.ref/name name
+                                   :geschichte.git.ref/connected oid}))
+                           refs))))
 
 (defn refs
   "Return local Git ref metadata keyed by tracking-ref name."

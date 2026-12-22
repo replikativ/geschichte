@@ -242,12 +242,14 @@
 
 (defn fetch!
   "Discover refs, fetch all advertised branch tips, persist remote-tracking refs,
-  and import the returned pack. Optional :haves supplies commit OIDs whose full
-  reachable object graph the caller already holds. It is not inferred from
-  advertised refs or a partially materialized history."
+  and import the returned pack. Only what is missing here is fetched, and nothing
+  is recorded unless everything reachable from the new refs is then stored; see
+  `client/plan-fetch`. Optional :haves overrides the commits named to the
+  server; everything reachable from them must be held. Budgeted fetches are not
+  checked and fetch everything unless :haves is given."
   ([conn remote url] (fetch! send-http conn remote url nil))
   ([conn remote url opts] (fetch! send-http conn remote url opts))
-  ([send-fn conn remote url {:keys [prefixes haves]
+  ([send-fn conn remote url {:keys [prefixes]
                              :or {prefixes ["HEAD" "refs/heads/" "refs/tags/"]}
                              :as opts}]
    (let [advertisement (advertise! send-fn url "git-upload-pack" opts)
@@ -261,20 +263,11 @@
                      (protocol/ls-refs-request
                       {:capabilities request-capabilities :prefixes prefixes
                        :unborn? (some? (capabilities "ls-refs"))}) opts)
-         refs (protocol/parse-ls-refs refs-response)
-         wants (->> refs (keep :oid) distinct vec)]
-     (if (empty? wants)
-       (do (budget/check! (:import-budget opts))
-           (store/record-refs! conn remote refs)
-           {:refs refs :objects 0 :persisted 0 :unborn? true})
-       (let [imported
-             (rpc-with-input!
-              send-fn url "git-upload-pack"
-              (protocol/fetch-request
-               {:capabilities request-capabilities :wants wants :haves haves})
-              #(client/ingest-fetch-stream!
-                conn % (assoc (or opts {}) :remote remote :refs refs)) opts)]
-         (assoc imported :refs refs :unborn? false))))))
+         refs (protocol/parse-ls-refs refs-response)]
+     (client/fetch-refs!
+      conn remote refs request-capabilities opts
+      (fn [request consume!]
+        (rpc-with-input! send-fn url "git-upload-pack" request consume! opts))))))
 
 (defn ls-remote!
   "Discover refs without persisting refs or fetching objects."

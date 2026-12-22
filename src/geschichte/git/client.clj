@@ -57,6 +57,91 @@
       (refuse! :diverged
                "it would discard commits on the remote; merge them first, or force"))))
 
+(defn- connected-refs!
+  "OIDs from which everything reachable is stored: the recorded Git refs and
+  the Git form of local branches. Refs recorded by older versions, or without
+  a check, are checked here once."
+  [conn object-store]
+  (let [{:keys [connected unchecked]} (store/ref-connections conn)
+        stored (into {} (filter #(store/stored? object-store (val %))) unchecked)
+        complete (if (reachable/connected? object-store (vals stored) connected)
+                   stored
+                   (into {} (filter #(reachable/connected? object-store [(val %)] connected))
+                         stored))
+        _ (store/mark-connected! conn complete)
+        connected (into connected (vals complete))
+        local (into [] (comp (keep #(:geschichte.commit/git-oid (repo/commit-by-id conn %)))
+                             (distinct)
+                             (remove connected)
+                             (filter #(store/stored? object-store %)))
+                    (keep val (repo/refs conn)))]
+    (into connected
+          (filter #(reachable/connected? object-store [%] connected))
+          local)))
+
+(defn plan-fetch
+  "Decide what to ask a server that advertises `refs`.
+
+  `:haves` are the caller's, or else derived from the refs held here. With
+  `:up-to-date?` everything is stored already and nothing needs fetching.
+  `:import-opts` make the import check, before it publishes anything, that the
+  new refs do not lack any object.
+
+  Budgeted fetches do none of this: their work must stay within the budget, so
+  the caller supplies `:haves` and the refs are recorded unchecked."
+  [conn object-store refs {:keys [haves import-budget] :as opts}]
+  (let [wants (into [] (comp (keep :oid) (distinct)) refs)]
+    (if (or import-budget (not-every? #(= 40 (count %)) wants))
+      {:wants wants :haves haves :import-opts opts}
+      (let [connected (connected-refs! conn object-store)
+            derived? (nil? haves)]
+        {;; Naming a held tag again would make the server send it again.
+         :wants (into [] (remove connected) wants)
+         :haves (if derived? (reachable/landmarks object-store connected) haves)
+         ;; Deltas against held objects are safe only if they really are held.
+         :options (cond-> ["ofs-delta"] derived? (conj "thin-pack"))
+         :up-to-date? (and (every? #(store/stored? object-store %) wants)
+                           (reachable/connected? object-store wants connected))
+         :import-opts
+         (assoc opts :verify-refs
+                (fn [object-store oids]
+                  (try
+                    (reachable/require-connected! object-store oids connected)
+                    (catch clojure.lang.ExceptionInfo error
+                      (throw (if (= ::reachable/missing-object (:type (ex-data error)))
+                               (ex-info "The remote did not send all necessary objects"
+                                        (assoc (ex-data error) :type ::incomplete-fetch) error)
+                               error))))))}))))
+
+(defn fetch-refs!
+  "Fetch what is missing of the advertised `refs` and record them under
+  `remote`. `request-pack!` sends the request bytes and calls its second
+  argument with the response stream."
+  [conn remote refs capabilities opts request-pack!]
+  (store/with-store
+    (or (:object-store opts) conn)
+    (fn [object-store]
+      (let [{:keys [wants haves options up-to-date? import-opts]}
+            (when (some :oid refs) (plan-fetch conn object-store refs opts))]
+        (cond
+          (not-any? :oid refs)
+          (do (budget/check! (:import-budget opts))
+              (store/record-refs! conn remote refs)
+              {:refs refs :objects 0 :persisted 0 :unborn? true})
+
+          up-to-date?
+          (do (store/record-refs! conn remote refs {:connected? true})
+              {:refs refs :objects 0 :persisted 0 :unborn? false :up-to-date? true})
+
+          :else
+          (assoc (request-pack!
+                  (protocol/fetch-request {:capabilities capabilities :wants wants
+                                           :haves haves :options options})
+                  #(ingest-fetch-stream!
+                    conn % (assoc import-opts :object-store object-store
+                                  :remote remote :refs refs)))
+                 :refs refs :unborn? false))))))
+
 (defn prepare-push
   "Build a receive-pack request that publishes a Geschichte commit. The caller
   sends `:request` through its chosen transport and parses the response with

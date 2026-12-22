@@ -86,10 +86,10 @@
 
 (defn fetch!
   "Fetch all branch/tag tips over stateful upload-pack. `argv-fn` may launch SSH
-  or a local Git service and is invoked once per protocol-v2 command. Optional
-  :haves names commit OIDs with a complete locally held reachable object graph."
+  or a local Git service and is invoked once per protocol-v2 command. Fetches and
+  checks like `http/fetch!`."
   ([conn remote argv-fn] (fetch! conn remote argv-fn nil))
-  ([conn remote argv-fn {:keys [prefixes haves]
+  ([conn remote argv-fn {:keys [prefixes]
                          :or {prefixes ["HEAD" "refs/heads/" "refs/tags/"]}
                          :as opts}]
    (refuse-budget! opts)
@@ -97,22 +97,15 @@
                          (protocol/ls-refs-request {:prefixes prefixes}))
          capabilities (protocol/parse-advertisement (:advertisement probe))
          refs (protocol/parse-ls-refs (:response probe))
-         wants (->> refs (keep :oid) distinct vec)
          request-capabilities
          (cond-> []
            (contains? capabilities "object-format")
            (conj (str "object-format=" (capabilities "object-format"))))]
-     (if (empty? wants)
-       (do (store/record-refs! conn remote refs)
-           {:refs refs :objects 0 :persisted 0 :unborn? true})
-       (let [request (protocol/fetch-request
-                      {:capabilities request-capabilities :wants wants :haves haves})
-             fetch-session
-             (session-consume-with!
-              argv-fn "git-upload-pack" (constantly request)
-              #(client/ingest-fetch-stream!
-                conn % (assoc (or opts {}) :remote remote :refs refs)))]
-         (assoc (:result fetch-session) :refs refs :unborn? false))))))
+     (client/fetch-refs!
+      conn remote refs request-capabilities opts
+      (fn [request consume!]
+        (:result (session-consume-with! argv-fn "git-upload-pack"
+                                        (constantly request) consume!)))))))
 
 (defn ls-remote!
   "Discover refs over SSH/local upload-pack without persisting or fetching."
