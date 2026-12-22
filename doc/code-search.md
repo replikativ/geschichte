@@ -1,71 +1,122 @@
-# Semantic + syntactic code search
+# Searching Clojure code
 
-A geschichte repository is a Datahike database — its commit DAG, refs and file
-contents are datoms (see [Querying](querying.md)). `geschichte.code` adds a code
-model over them: each **top-level form** of every Clojure file version becomes an
-entity, and you query code the same way you query the commit graph. Three kinds
-of matching compose in one Datalog query:
+A Geschichte repository is a Datahike database: its commits, refs and files are
+data you can query (see [Querying](querying.md)). `geschichte.code` adds the
+Clojure code in it: what each top-level form defines, which vars and keywords it
+refers to, and which commits changed it.
 
-| layer | namespace | how it matches | needs |
-|---|---|---|---|
-| **structural (callsites)** | `geschichte.code` | forms that *call* X | — (core) |
-| **semantic** | `geschichte.code.embed` | forms *like* X (embedding KNN) | `:embed` alias |
-| **structural (AST)** | `geschichte.code.ast` | forms with a control-flow *shape* | `:ast` alias |
+| question | namespace | needs |
+|---|---|---|
+| who uses or defines this, and how did it change? | `geschichte.code` | |
+| what is *like* this? | `geschichte.code.embed` | `:embed` alias |
+| what has this *structure*? | `geschichte.code.ast` | `:ast` alias |
 
-…and every match joins back to the commit DAG — who wrote it, when, whether it
-still exists at HEAD.
+The answers combine with each other and with the commits in one Datalog query.
 
-## Relation to Datomic codeq
+## On the command line
 
-[codeq](https://github.com/Datomic/codeq) (Rich Hickey, 2012) turns git history
-into Datomic datoms and tracks **definitions across time** with source, location
-and callsites. `geschichte.code` is the same idea on Datahike — `:code.form/*`
-is codeq's def, `:code.form/calls` its callsites — with two things codeq never
-had: forms are **content-addressed** (a form unchanged across N commits is one
-entity, so you get de-duplication for free), and a **semantic** layer
-(embeddings → nearest-neighbour search) sits alongside the syntactic one.
-
-## Content addressing
-
-The key move: a form's identity is the SHA-1 of its source text
-(`:code.form/hash`, `:db.unique/identity`). On a full import of Clojure's history
-that collapses **396,675 form instances → 10,090 distinct forms (38.7×)** — you
-embed and analyze each distinct form once, and it carries its whole cross-commit
-lifetime through `:code.occurrence/*`.
-
-## Ingesting
-
-Walk the repository's Clojure blobs and feed their source to `transact-forms!`.
-Each source is `{:text <string> :path <string> :commit <commit-eid>}`; non-Clojure
-files are skipped (`clojure-file?`).
-
-```clojure
-(require '[geschichte.code :as code]
-         '[datahike.api :as d])
-
-(d/transact conn code/schema)
-
-;; `sources` — one entry per (commit, Clojure-blob). Producing it is a walk over
-;; the repo's content; the shape is all `transact-forms!` needs:
-(code/transact-forms! conn sources)
-;; => {:forms 10090 :occurrences 396675}
+```console
+$ ges code uses datahike.versioning/branch!
+src/datahike/api/impl.cljc:400: (defn branch! [conn from new-branch]
+test/datahike/test/gc_test.cljc:81: (deftest datahike-gc-versioning-test
+...
+$ ges code uses :geschichte.commit/git-oid     # who reads or writes an attribute
+$ ges code uses datahike.gc                    # who requires a namespace
+$ ges code definitions datahike.versioning/branch!
+$ ges code history datahike.versioning/branch!
 ```
 
-Forms are de-duplicated by content hash (re-seeing a form is a no-op upsert);
-each (form, commit, path) becomes one `:code.occurrence`.
+These commands look at the current branch as committed, not at uncommitted
+changes. They first bring the index up to date, which takes a moment for a new
+commit, and for the whole history the first time. They exit with 1 when they
+find nothing.
 
-## Layer 1 — structural (callsites), core
-
-`:code.form/calls` holds the symbols each form invokes — codeq-style, cheap, no
-analyzer. "Which forms call `swap!`?" is one clause:
+## From Clojure
 
 ```clojure
-(d/q '[:find [?name ...] :where
-       [?e :code.form/calls "swap!"] [?e :code.form/name ?name]]
+(require '[geschichte.code :as code])
+
+(code/index! conn)
+;; => {:ref "refs/heads/main" :commit "2181eb4…" :commits 2050 :unreadable {}}
+
+(code/uses conn "datahike.versioning/branch!")
+;; => [{:path "src/datahike/api/impl.cljc" :line 400 :kind :defn :name "branch!"
+;;      :ns "datahike.api.impl" :defines ["datahike.api.impl/branch!"] :text "(defn …"} …]
+(code/definitions conn "datahike.versioning/branch!")
+(code/history @conn "datahike.versioning/branch!")
+;; => [{:commit "ebbd623…" :time … :author … :message … :path … :before nil :after "(defn …"} …]
+```
+
+`index!` adds its schema by itself, works for every branch or tag (`:ref`), and
+reads only commits it has not seen. Call it after each commit or push, for
+instance from the server that receives the pushes: the files need not be checked
+out. Nothing is loaded or evaluated.
+
+It adds about 57 MB and takes a minute for the 2,050 commits of Datahike, 1 MB
+and 4 seconds for Geschichte's own.
+
+## What is stored
+
+A form (`:code.form/*`) is stored once for all files and commits it is in:
+`:text`, `:kind` (`:defn`), short `:name`, `:ns`, and with many values
+
+- `:defines`: `"namespace/name"` of the vars it defines, including those of
+  `defrecord`, `defprotocol` or a surrounding `do`. An `ns` form defines
+  `"namespace"`.
+- `:uses`: `"namespace/name"` of the vars it refers to, as calls or otherwise.
+  An `ns` form uses the namespaces it requires.
+- `:keywords`: the qualified keywords in it, with aliases resolved.
+
+A file at an indexed ref (`:code.file/*`) has its `:path`, `:ns`, `:forms` and
+`:ref`, which leads to `:code.ref/name` and `:code.ref/commit`. A change
+(`:code.change/*`) has the `:commit`, the `:path`, and the forms the commit
+`:added` and `:removed` there; a merge has only those that differ from all its
+parents.
+
+So these are plain queries:
+
+```clojure
+;; functions nobody in the repository refers to
+(d/q '[:find ?path ?var
+       :where [?file :code.file/ref ?ref] [?file :code.file/forms ?form]
+              [?form :code.form/kind :defn] [?form :code.form/defines ?var]
+              [?file :code.file/path ?path]
+              (not-join [?var ?ref]
+                [?user :code.form/uses ?var]
+                [?other :code.file/forms ?user] [?other :code.file/ref ?ref])]
+     @conn)
+
+;; attributes of the database that no code mentions
+(d/q '[:find [?attribute ...]
+       :where [?a :db/ident ?attribute] [?a :db/valueType _]
+              (not [_ :code.form/keywords ?attribute])]
+     @conn)
+
+;; who changed code that uses a var
+(d/q '[:find ?author (count-distinct ?commit)
+       :where [?form :code.form/uses "datahike.api/transact"]
+              [?change :code.change/added ?form] [?change :code.change/commit ?commit]
+              [?commit :geschichte.commit/author ?author]]
      @conn)
 ```
 
-## Layer 2 — semantic (embedding KNN), `:embed`
+## How names are resolved
+
+`geschichte.code.read` reads each form without evaluating it and resolves names
+with the aliases and refers of the file's `ns` form, leaving out local names. A
+`.cljc` file is read for Clojure and for ClojureScript, whose core functions
+both count as `clojure.core`. Compared with clj-kondo, it finds more than 99% of
+the references in Datahike and Simmis.
+
+It does not expand macros, so it misses references that a macro creates, and may
+take a name bound by an unknown macro for a var. Methods, fields and classes are
+not vars and are left out. A form that cannot be read keeps its text, and the file
+is listed under `:unreadable`.
+
+This is close to Datomic's [codeq](https://github.com/Datomic/codeq) (2012),
+which imported Git history and followed definitions through it.
+
+## Finding similar code, `:embed`
 
 Embed each distinct form and index the vectors in
 [Proximum](https://github.com/replikativ/proximum); a nearest-neighbour search is
@@ -100,7 +151,7 @@ Now KNN is a clause. Two binding shapes: `[?e]` (filter — entities only) and
 
 ### Semantic × syntactic — one query
 
-The clause composes with the callsite layer. "Reduce-like code that uses an
+The clause composes with the references. "Reduce-like code that uses an
 explicit `loop`" — semantics find the family, syntax picks the imperative ones:
 
 ```clojure
@@ -108,7 +159,7 @@ explicit `loop`" — semantics find the family, syntax picks the imperative ones
        :in $ ?qvec
        :where
        [(datahike.index.secondary.proximum/knn :code/embeddings ?qvec 50) [?e ...]]
-       [?e :code.form/calls "loop"]
+       [?e :code.form/uses "clojure.core/loop"]
        [?e :code.form/name ?name]]
      @conn reduce-vec)
 ;; => on Clojure's history: iter-reduce, iterator-reduce!, …
@@ -116,15 +167,14 @@ explicit `loop`" — semantics find the family, syntax picks the imperative ones
 
 ### Semantic × temporal — dead ends
 
-Restrict the neighbourhood to forms **absent from HEAD** — abandoned work similar
-to a query, the "what were the dead ends" question. Compute the live set from the
-commit graph, then use it as a Datalog constraint. On Clojure's history, the
-nearest abandoned neighbours of the modern `reduce` are Rich Hickey's 2008–2009
-hand-recursive implementations.
+Every version of the code is indexed. To search only abandoned code, leave out
+the forms that an indexed ref still has: `(not [_ :code.file/forms ?e])`. On
+Clojure's history, the nearest abandoned neighbours of the modern `reduce` are
+Rich Hickey's 2008–2009 hand-recursive implementations.
 
-## Layer 3 — structural (AST), `:ast`
+## Finding by structure, `:ast`
 
-`:code.form/calls` is callsites; `geschichte.code.ast` goes to full control-flow
+`:code.form/uses` is references; `geschichte.code.ast` goes to full control-flow
 structure via `tools.analyzer` — `:loop`/`:recur`/`:if` presence and counts.
 Analysis is heavier and can fail on forms referencing unresolvable host classes,
 so run it **on-demand over a small result set** (a KNN neighbourhood), not as a

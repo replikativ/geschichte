@@ -55,8 +55,7 @@
   the declared Proximum index picks up. `embed-fn` maps a batch of strings to a
   seq of `float[]` (one per string). Returns the number embedded.
 
-  Call after the forms are ingested (`geschichte.code/transact-forms!`) and the
-  index is declared. Idempotent — only forms missing `:code.form/embedding` are
+  Call after `geschichte.code/index!`, once the vector index is declared. Idempotent — only forms missing `:code.form/embedding` are
   processed, so it resumes cleanly."
   ([conn embed-fn] (index! conn embed-fn {}))
   ([conn embed-fn {:keys [batch-size] :or {batch-size 256}}]
@@ -92,7 +91,7 @@
   "Convenience: k forms nearest to `qvec` (a `float[]`), optionally within a
   Datalog constraint. Returns `[{:e :name :distance} …]` ordered by distance.
   `extra-where` is spliced after the KNN clause (all vars join on `?e`), e.g.
-  `'[[?e :code.form/calls \"loop\"]]`. For richer results, write the `d/q`
+  `'[[?e :code.form/uses \"clojure.core/loop\"]]`. For richer results, write the `d/q`
   directly with `knn-clause`."
   ([db idx-ident qvec k] (nearest db idx-ident qvec k []))
   ([db idx-ident qvec k extra-where]
