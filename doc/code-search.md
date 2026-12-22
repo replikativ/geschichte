@@ -76,13 +76,13 @@ parents.
 So these are plain queries:
 
 ```clojure
-;; functions nobody in the repository refers to
+;; functions nothing in the repository refers to but themselves
 (d/q '[:find ?path ?var
        :where [?file :code.file/ref ?ref] [?file :code.file/forms ?form]
               [?form :code.form/kind :defn] [?form :code.form/defines ?var]
               [?file :code.file/path ?path]
-              (not-join [?var ?ref]
-                [?user :code.form/uses ?var]
+              (not-join [?var ?ref ?form]
+                [?user :code.form/uses ?var] [(not= ?user ?form)]
                 [?other :code.file/forms ?user] [?other :code.file/ref ?ref])]
      @conn)
 

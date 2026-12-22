@@ -70,11 +70,9 @@
       (is (= [["src/app/a.clj" 3 "f"]] (places (code/definitions conn "app.a/f"))))
       (is (= [["src/app/b.clj" 1 "app.b"]] (places (code/uses conn "app.a"))))
       (testing "and does nothing without new commits"
-        (let [size #(count (remove (fn [datom] (= :db/txInstant (:a datom)))
-                                   (d/datoms (d/history @conn) :eavt)))
-              before (size)]
+        (let [before (d/commit-id @conn)]
           (is (zero? (:commits (code/index! conn))))
-          (is (= before (size)))
+          (is (= before (d/commit-id @conn)))
           (is (= #{"app.a" "app.a/f" "app.a/g" "app.b" "app.b/h"} (all-forms @conn main)))))
       (testing "when a definition changes, moves within its file and goes away"
         (commit! conn "three" {"src/app/a.clj" (assoc a 1 "\n\n" 2 "(defn f [x] (dec x))")})

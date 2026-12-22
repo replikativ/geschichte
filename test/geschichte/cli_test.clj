@@ -57,17 +57,18 @@
         (is (= 0 (:exit result)))
         (is (= "true\n" (:stdout result))))
       (let [conn (d/connect config)]
-        (repo/write! conn "a.clj" (.getBytes "(ns a)\n(def x\n  1)\n(def y [x ::k])" "UTF-8"))
+        (repo/write! conn "a.cljc" (.getBytes "(ns a)\n(def x\n  1)\n(def y [x ::k])\n#?(:clj\n   (def z ::l))" "UTF-8"))
         (repo/stage-all! conn)
         (repo/commit! conn {:message "Add a\n\nMore" :author "Ada <ada@example.org>"})
         (d/release conn))
       (let [code (fn [& args]
                    (cli/run (into ["--repo" (.getPath config-file) "code"] args)))]
-        (is (= {:exit 0 :stderr "" :stdout "a.clj:4: (def y [x ::k])\n"} (code "uses" "a/x")))
-        (is (= "a.clj:4: (def y [x ::k])\n" (:stdout (code "uses" ":a/k"))))
-        (is (= "a.clj:2: (def x\n" (:stdout (code "definitions" "a/x"))))
-        (is (re-matches #"[0-9a-f]{10} \d{4}-\d\d-\d\d a.clj: Add a\n"
+        (is (= {:exit 0 :stderr "" :stdout "a.cljc:4: (def y [x ::k])\n"} (code "uses" "a/x")))
+        (is (= "a.cljc:4: (def y [x ::k])\n" (:stdout (code "uses" ":a/k"))))
+        (is (= "a.cljc:2: (def x\n" (:stdout (code "definitions" "a/x"))))
+        (is (re-matches #"[0-9a-f]{10} \d{4}-\d\d-\d\d a.cljc: Add a\n"
                         (:stdout (code "history" "a/x"))))
+        (is (= "a.cljc:5: #?(:clj ; a/z\n" (:stdout (code "uses" ":a/l"))))
         (is (= {:exit 1 :stderr "" :stdout ""} (code "uses" "a/z")))
         (is (= 129 (:exit (code "uses")))))
       (finally
