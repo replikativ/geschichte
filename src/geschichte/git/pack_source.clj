@@ -103,9 +103,11 @@
           length (int (min (long max-length) (- chunk-size local-offset)))]
       {:bytes bytes :offset (int local-offset) :length length})))
 
-(defn stored-source [conn pack cache-service]
-  (let [store-id (:id (:store (:config @conn)))
-        chunks (->> (:geschichte.git.pack/chunks pack)
+(defn stored-source
+  "Open a published pack. `store-id` identifies the connection's store in the
+  shared chunk cache."
+  [conn store-id pack cache-service]
+  (let [chunks (->> (:geschichte.git.pack/chunks pack)
                     (map (fn [chunk]
                            {:index (:geschichte.chunk/index chunk)
                             :offset (:geschichte.chunk/offset chunk)

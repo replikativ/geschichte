@@ -13,11 +13,15 @@
            [java.util.concurrent Callable CancellationException
             ExecutionException Executors Future]))
 
-(defrecord ObjectStore [conn cache manifest owner? closed?]
+;; `store-id` is captured once: a connection keeps its store for life, while
+;; dereferencing it may re-read the branch head from storage. `sources` holds the
+;; positional pack sources this handle has opened, by pack id.
+(defrecord ObjectStore [conn store-id cache manifest sources owner? closed?]
   Closeable
   (close [_]
     (when (compare-and-set! closed? false true)
       (reset! manifest nil)
+      (reset! sources {})
       (when owner? (cache/close! cache)))))
 
 (defn- elapsed-ms [started]
@@ -44,8 +48,9 @@
   ([conn] (open conn nil))
   ([conn {:keys [limits] cache-service :cache}]
    (let [owner? (nil? cache-service)]
-     (->ObjectStore conn (or cache-service (cache/create limits))
-                    (atom nil) owner? (atom false)))))
+     (->ObjectStore conn (:id (:store (:config @conn)))
+                    (or cache-service (cache/create limits))
+                    (atom nil) (atom {}) owner? (atom false)))))
 
 (defn close!
   "Release references held by an object store and close its owned cache."
@@ -90,9 +95,6 @@
      :geschichte.chunk/payload]}
    :geschichte.git.pack/object-format])
 
-(defn- store-id [conn]
-  (:id (:store (:config @conn))))
-
 (defn metadata-budget-policy
   "Finite pack lookup admission limits. Merge into the caller's shared import
   policy; omitted counters in legacy partial policies remain unbounded."
@@ -125,17 +127,25 @@
 (defn- known-packs [{:keys [manifest] :as store}]
   (or @manifest (refresh-packs! store)))
 
-(defn- cached-pack [{:keys [conn cache] :as _store} pack]
-  (let [store-id (store-id conn)
-        pack-id (:geschichte.git.pack/id pack)
-        key [store-id pack-id]]
+(defn- opened-source
+  "This handle's positional source for `pack`. Pack ids are content-derived, so
+  a source opened once stays valid for the handle's lifetime."
+  [{:keys [conn store-id cache sources]} pack]
+  (let [pack-id (:geschichte.git.pack/id pack)]
+    (or (get @sources pack-id)
+        (let [source (pack-source/stored-source conn store-id pack cache)]
+          (get (swap! sources #(if (contains? % pack-id) % (assoc % pack-id source)))
+               pack-id)))))
+
+(defn- cached-pack [{:keys [store-id cache] :as store} pack]
+  (let [key [store-id (:geschichte.git.pack/id pack)]]
     (assoc (cache/pack!
             cache key
             #(hash-map :objects (pack-read/resolution-cache
                                  (cache/resolution-limit cache))))
            ;; Cached entries never retain a Datahike connection. The positional
            ;; source belongs only to this operation/handle.
-           :source (pack-source/stored-source conn pack cache))))
+           :source (opened-source store pack))))
 
 (defn- oid-prefix [oid]
   (Integer/parseInt (subs oid 0 1) 16))
@@ -143,12 +153,12 @@
 (defn- index-shard [store pack prefix operation]
   (when-let [shard (some #(when (= prefix (:geschichte.git.index/prefix %)) %)
                          (:geschichte.git.pack/index-shards pack))]
-    (let [{:keys [conn cache]} store
+    (let [{:keys [conn store-id cache]} store
           payload-id (:geschichte.git.index/payload shard)
           _ (budget/check! operation)
           loaded? (volatile! false)
           bytes (cache/chunk!
-                 cache [(store-id conn) :index payload-id]
+                 cache [store-id :index payload-id]
                  #(do (vreset! loaded? true)
                       (payload/get-bytes conn payload-id
                                          {:merge-budget operation :byte-limit-metric :index-bytes
@@ -428,7 +438,7 @@
        (let [opts (or opts {})
              conn (:conn store)
              object-format (:object-format opts :sha1)
-             sid (:id (:store (:config @conn)))
+             sid (:store-id store)
              phase-fn (:phase-fn opts)]
          (guard/with-unreferenced-writes sid
            (let [receive-start (phase-start phase-fn :receive-pack {})
@@ -470,7 +480,7 @@
 
 (defn- persist-pack! [store bytes indexed object-format]
   (let [conn (:conn store)
-        sid (:id (:store (:config @conn)))]
+        sid (:store-id store)]
     (guard/with-unreferenced-writes sid
       (let [{:keys [write! finish!]} (pack-source/streaming-sink conn nil)
             _ (write! bytes)
