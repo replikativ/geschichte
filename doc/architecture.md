@@ -210,8 +210,8 @@ returned `unpack ok`, updated main, and produced a repository passing strict fsc
 
 The server side follows Git's own files, so that more of it can be ported piece
 by piece: `geschichte.git.serve` (capabilities and dispatch, `serve.c`),
-`ls-refs`, `upload-pack` (negotiation and packs) and `http-backend` (status
-codes, headers, request bodies). Only the last knows about HTTP. Requests are
+`ls-refs`, `upload-pack` (negotiation and packs), `shallow` (where to cut
+history) and `http-backend` (status codes, headers, request bodies). Only the last knows about HTTP. Requests are
 stateless, and each reads the pack catalog once. Unlike Git, which mostly just
 hangs up, it answers an invalid request with an `ERR` packet.
 

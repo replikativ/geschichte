@@ -81,9 +81,9 @@ path ambiguity diagnostics matching Git.
 - Reflog, archive, bundle, and parts of the low-level object/index plumbing remain
   incomplete.
 - The HTTP server (`geschichte.git.http-backend`) is read-only and speaks only
-  protocol v2. It does not offer `shallow` or `filter`: Git refuses
-  `clone --depth` against it, and turns `clone --filter` into a full clone. It
-  sends no keep-alive packets while it lists the objects of a clone.
+  protocol v2. It does not offer `filter`, so Git turns `clone --filter` into a
+  full clone. It sends no keep-alive packets while it lists the objects of a
+  clone.
 - Outbound packs copy stored entries as they are, including deltas whose base is
   also sent. No new deltas are computed, so native commits and the bounded push
   still send whole objects.

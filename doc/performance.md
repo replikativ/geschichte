@@ -133,6 +133,7 @@ takes 0.5 s for Datahike and 7.5 s for PyMC:
 | Clone | 1.6 s | 12.7 s |
 | The same clone served by Git (`file://`) | 0.6 s | 9.1 s |
 | Four clones at once | 2.9 s | 28.2 s |
+| Clone with `--depth 1` | 0.3 s | 0.3 s |
 | Fetch with nothing new | 0.1 s | 0.1 s |
 | Fetch after one commit made in Geschichte | 0.5 s | 0.6 s |
 

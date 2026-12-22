@@ -106,8 +106,10 @@ remote.
 Packs are streamed from an `InputStream` body, which the web server must close
 when the client goes away. An error while a pack is being written reaches the
 client as a failed transfer, and the host through the thread's uncaught
-exception handler. Clients need protocol v2, Git's default since 2.26. Pushes,
-shallow clones and partial clones are not supported yet.
+exception handler. Clients need protocol v2, Git's default since 2.26. Shallow
+clones work with all of Git's options (`--depth`, `--deepen`, `--shallow-since`,
+`--shallow-exclude`, `--unshallow`). Pushes and partial clones are not supported
+yet.
 
 ## Incoming synchronization
 

@@ -49,6 +49,17 @@
                 (keep (fn [[_ {:keys [oid]}]] (reachable/peel-stored object-store oid))))
           (imported-tags object-store))))
 
+(defn expand
+  "The OIDs of the served refs that the short name `name` may mean."
+  [{:keys [conn] :as object-store} name]
+  (let [native (repo/refs conn)
+        imported (imported-tags object-store)]
+    (into []
+          (keep #(or (when (re-find #"^refs/(heads|tags)/" %)
+                       (some->> (get native %) (git-oid! object-store)))
+                     (:oid (imported %))))
+          [name (str "refs/" name) (str "refs/tags/" name) (str "refs/heads/" name)])))
+
 (defn- parse-arguments [arguments]
   (let [{:keys [prefixes] :as parsed}
         (reduce (fn [result line]
