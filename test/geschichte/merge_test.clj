@@ -80,6 +80,35 @@
           (is (pending? conn))))
       (finally (d/release conn) (d/delete-database cfg)))))
 
+(deftest a-merge-does-not-bring-back-what-was-reverted
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :schema-flexibility :write :keep-history? true :commit-graph? true}]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)
+          commit! (fn [path content]
+                    (repo/write! conn path (utf8 content))
+                    (repo/stage-all! conn)
+                    (:geschichte.commit/id (repo/commit! conn {:message path})))]
+      (try
+        (repo/init! conn)
+        (commit! "setting" "off")
+        (repo/branch! conn "side")
+        (let [base (commit! "setting" "on")]
+          (repo/branch! conn "feature")
+          (repo/checkout! conn "side")
+          (let [side (commit! "side" "1")]
+            (repo/checkout! conn "feature")
+            (let [before (last (mapv #(commit! "feature" (str %)) (range 5)))]
+              (merge/prepare! conn before side)
+              (let [feature (:geschichte.commit/id (repo/commit! conn {:message "merge side"}))]
+                (repo/checkout! conn "main")
+                (let [main (commit! "setting" "off")
+                      plan (merge/plan conn main feature)]
+                  (is (= base (merge/merge-base conn main feature) (:base plan)))
+                  (is (= (get (repo/tree-at conn main) "setting")
+                         (get (:tree plan) "setting"))))))))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
 (deftest merge-base-clean-merge-and-conflict-plan
   (let [cfg {:store {:backend :memory :id (random-uuid)}
              :schema-flexibility :write :keep-history? true :commit-graph? true}]

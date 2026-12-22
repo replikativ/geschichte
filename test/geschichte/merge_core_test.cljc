@@ -27,8 +27,14 @@
            (+ (ours-dist :a2) (theirs-dist :a2)))
         "both candidates are at equal combined distance")
     (is (= :a1 (merge/merge-base parents-of :ours :theirs)))
-    (is (= :a1 (merge/merge-base-from-distances ours-dist theirs-dist))
+    (is (= :a1 (merge/merge-base-from-distances (constantly false) ours-dist theirs-dist))
         "the tie-break policy is a pure function of the two distance maps")))
+
+(deftest a-shortcut-through-a-merged-branch-does-not-lead-to-an-older-base
+  ;; :theirs did more work before it merged :side, so :root is nearer than :base.
+  (let [parents {:root [] :side [:root] :base [:root] :ours [:base]
+                 :f1 [:base] :f2 [:f1] :f3 [:f2] :f4 [:f3] :theirs [:f4 :side]}]
+    (is (= :base (merge/merge-base parents :ours :theirs) (merge/merge-base parents :theirs :ours)))))
 
 (deftest portable-three-tree-plan
   (let [base {"same" :a "ours" :old "theirs" :old "conflict" :base}
@@ -70,16 +76,15 @@
         (is (valid? (keys (:tree plan))))
         (when (:clean? plan) (is (= union (:tree plan))))))))
 
-(deftest shortcut-parents-characterize-the-distance-policy
-  ;; B descends from A, so Git's best-common-ancestor antichain is {B}.
-  ;; Redundant shortcut edges make the documented distance policy select A.
-  ;; Keep this visible until a separate policy/version decision is made.
+(deftest shortcut-parents-do-not-decide-the-base
+  ;; B descends from A, so Git's best common ancestor is B, although redundant
+  ;; shortcut edges make A the nearer one.
   (let [parents {:a [] :b [:a] :o1 [:b] :t1 [:b]
                  :ours [:o1 :a] :theirs [:t1 :a]}
         ours (merge/ancestor-distances parents :ours)
         theirs (merge/ancestor-distances parents :theirs)]
     (is (= 2 (+ (ours :a) (theirs :a))))
     (is (= 4 (+ (ours :b) (theirs :b))))
-    (is (= :a (merge/merge-base parents :ours :theirs)))
-    (is (= :a (merge/merge-base #(reverse (parents %)) :ours :theirs)))
+    (is (= :b (merge/merge-base parents :ours :theirs)))
+    (is (= :b (merge/merge-base #(reverse (parents %)) :ours :theirs)))
     (is (contains? (merge/ancestor-distances parents :b) :a))))

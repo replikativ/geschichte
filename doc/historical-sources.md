@@ -51,12 +51,10 @@ history for snapshot lifetime. It does not promise selective physical retention.
 
 ## Semantic decisions left explicit
 
-The existing merge-base policy minimizes combined shortest-parent distance,
-then logical-ID order. A redundant shortcut edge can make it choose an ancestor
-of another common ancestor. The minimal DAG regression records that behavior;
-it is not Git's best-common-ancestor antichain. A future behavior change should
-select the antichain under the graph budget and choose an explicit multiple-base
-policy, for example refusal before implementing recursive virtual bases.
+A merge base is taken from Git's best common ancestors: it is no ancestor of
+another common ancestor. Of several, the policy minimizes combined
+shortest-parent distance, then logical-ID order. Git instead merges several
+bases into a virtual one first; refusing or implementing that is still open.
 
 Authored logical parents are a set. Bounded authored Git projection sorts parent
 OIDs for stable cross-peer identity, so it does not preserve semantic first-parent
