@@ -379,8 +379,8 @@
      (forms-with conn :code.form/uses (str var) opts))))
 
 (defn history
-  "The commits that changed the definition of `var` (\"namespace/name\"), oldest
-  first: maps with `:commit` (Git OID), `:time`, `:author`, `:message`, `:path`,
+  "The commits that changed the definition of `var` (\"namespace/name\"), a
+  commit after its ancestors: maps with `:commit` (Git OID), `:time`, `:author`, `:message`, `:path`,
   and the text `:before` and `:after`, where nil says that it did not exist."
   [db var]
   (let [changes (fn [attribute]
@@ -397,9 +397,11 @@
                             :geschichte.commit/author :geschichte.commit/message]}])
          (map (fn [{:keys [db/id code.change/path code.change/commit]}]
                 (let [{:geschichte.commit/keys [git-oid time author message]} commit]
-                  {:commit git-oid :time time :author author :message message :path path
+                  {:id id :commit git-oid :time time :author author :message message :path path
                    :before (before id) :after (after id)})))
          ;; Only what its names mean changed, not the definition.
          (remove (fn [{:keys [before after]}] (= before after)))
-         (sort-by (juxt :time :commit :path))
-         vec)))
+         ;; `index!` stores what a commit did after what its ancestors did.
+         ;; Times don't tell: a rebase keeps those of the authors.
+         (sort-by :id)
+         (mapv #(dissoc % :id)))))
