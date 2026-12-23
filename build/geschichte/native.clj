@@ -17,6 +17,7 @@
   #{'geschichte.code.cells
     'geschichte.code.embed
     'geschichte.code.office
+    'geschichte.code.pdf
     'geschichte.yggdrasil})
 
 (def ^:private preloaded-namespaces

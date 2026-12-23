@@ -9,6 +9,7 @@ refers to, and which commits changed it.
 |---|---|---|
 | who uses or defines this, and how did it change? | `geschichte.code` | |
 | what is *like* this? | `geschichte.code.embed` | `:embed` alias |
+| what does this PDF say? | `geschichte.code.pdf` | `:pdf` alias |
 | what has this *structure*? | `geschichte.code.ast` | `:ast` alias |
 
 The answers combine with each other and with the commits in one Datalog query.
@@ -162,6 +163,37 @@ than 500 cells are used by one name, `"budget.xlsx#Sheet1!A1:A9999"`.
 A reader is a map with a pure function, so you can write one for other files:
 see the docstring of `code/clojure`. One that is added later reads its files in
 all of history, and only those.
+
+## PDF files
+
+`geschichte.code.pdf` reads the text of PDF files. It needs PDFBox, so add
+`org.apache.pdfbox/pdfbox` or use the `:pdf` alias:
+
+```clojure
+(require '[geschichte.code.pdf :as pdf])
+
+(code/index! conn {:readers [code/clojure office/reader pdf/reader]})
+(code/history @conn "contract.pdf#4. Payment")
+(code/diff "contract.pdf" old-bytes new-bytes {:readers [pdf/reader]})
+```
+
+A PDF only says where each letter is. The reader puts lines together to
+paragraphs and leaves out page numbers and repeated headers, so text that moved
+to another line or page is no change. Its forms are sections, by the bookmarks of
+the file or else by large and bold lines; where it finds no headings, pages,
+`"scan.pdf#page-3"`. Filled-in form fields and comments are read too.
+
+What to expect:
+
+- Reports, contracts and laws usually get good sections. Forms, invoices and
+  tables get their text, but its order may not be that in which one reads.
+- When a heading gets another number, its section counts as a new one.
+- Scans have no text. Their pages are named under `:unreadable`: recognise the
+  text with a tool of your choice and commit it as a file of its own.
+- In a file without its own fonts, spaces may depend on the fonts of the machine.
+- Reading happens in your process. There are limits for hostile files, but they
+  cannot rule out every way to use up memory: read files of strangers in a
+  process of their own.
 
 ## Reviewing a change
 
