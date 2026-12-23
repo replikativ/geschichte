@@ -154,8 +154,8 @@ that were renamed are not followed. Moves are recognised as described for `diff`
 Its forms are cells, sections of a document (`"report.docx#Scope"`) and slides;
 the docstring of the namespace has the details. Templates and files with macros
 are read too; `.doc`, `.xls` and `.ppt` are not, convert them first. It reads
-formulas but does not compute them, and does not tell what looks different. Files may have 25 MB. Of a
-workbook with more than 5,000 cells the index has formulas and text only, and no
+formulas but does not compute them, and does not tell what looks different. Files
+may have 25 MB. Of a workbook with more than 5,000 cells the index has formulas and text only, and no
 more of them than that; it is then listed under `:unreadable`. Ranges of more
 than 500 cells are used by one name, `"budget.xlsx#Sheet1!A1:A9999"`.
 
@@ -188,6 +188,20 @@ A program that inserts a row without adjusting the formulas breaks them: they
 are changes then. The moves are found by what is in the cells. They are what
 explains the difference with the fewest changes, not a record of what someone
 did, and together with the changes they are always the whole difference.
+
+`:results` are the formulas that come to something else, edited or not:
+
+```clojure
+;; => {:results [{:kind :formula :name "Budget!B5" :before "142.8" :after "145.2" …}]
+;;     …}
+```
+
+They are the results that Excel or LibreOffice stored when the file was saved.
+Nothing is computed here. A file written by a library often has none, then
+`:after` is nil, or still has the old ones: if there are `:affected` formulas but
+no `:results`, open and save it in a spreadsheet program before you rely on it.
+Formulas like `NOW()` have another result with every save. The index does not
+contain results.
 
 `:affected` is what stayed the same but uses what changed, through any number of
 steps. `:parts` are the parts of the document that differ in any way: when there

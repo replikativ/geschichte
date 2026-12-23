@@ -18,7 +18,8 @@
   Formulas of LibreOffice are shown and named as Excel writes them,
   \"=SUM(Sheet1!B1:B2)\" for \"of:=SUM([$Sheet1.B1:.B2])\".
 
-  Formulas are read, not computed. Pictures, charts, formatting and macros are
+  Formulas are read, not computed. Their `:result` is the one the program that
+  saved the file has stored, if any. Pictures, charts, formatting and macros are
   only in `:parts`, by which `geschichte.code/diff` tells that they changed."
   (:refer-clojure :exclude [descendants])
   (:require [clojure.string :as str]
@@ -231,7 +232,8 @@
     (refuse! "Invalid cell address")))
 
 (defn- cell
-  "`[kind text]` of a cell, nil if empty. `shared` keeps shared formulas."
+  "`[kind text]` of a cell, nil if empty, and for a formula also its stored
+  result. `shared` keeps shared formulas."
   [strings shared element]
   (let [address (attribute element "r")
         formula (child element "f")
@@ -243,17 +245,18 @@
                      (seq own) (do (when id (vswap! shared assoc id [(position address) own])) own)
                      id (let [[[c0 r0] own] (@shared id) [c1 r1] (position address)]
                           (when own (cells/shifted own (- (long r1) (long r0)) (- (long c1) (long c0))))))))
-        kind (attribute element "t")]
+        kind (attribute element "t")
+        truth (when (= "b" kind) (if (= "1" value) "TRUE" "FALSE"))]
     (cond
-      source [:formula (str "=" source)]
+      source [:formula (str "=" source) (or truth value)]
       (= "s" kind) (when-let [s (get strings (parse-long (str value)))] (when (seq s) [:text s]))
       (= "inlineStr" kind) (let [s (text (child element "is"))] (when (seq s) [:text s]))
-      (= "b" kind) [:value (if (= "1" value) "TRUE" "FALSE")]
+      truth [:value truth]
       (seq value) [(if (= "str" kind) :text :value) value])))
 
 (defn- workbook
-  "The forms of `cells`, as `[sheet address kind text]`, and of the `names` of
-  cells, as `[name formula]`, in a file with these `sheets`."
+  "The forms of `cells`, as `[sheet address kind text result]`, and of the `names`
+  of cells, as `[name formula]`, in a file with these `sheets`."
   [complete? path sheets cells names]
   (let [defined (into {} (map (fn [[name]] [(str/lower-case name) name])) names)
         qualify (fn [uses] (into #{} (map #(str path "#" %)) uses))
@@ -265,10 +268,11 @@
      {:forms (into (vec (for [[name formula] names]
                           (form path :name name (str "=" formula) (qualify [name])
                                 (qualify (uses "" formula)))))
-                   (map (fn [[sheet address kind text]]
+                   (map (fn [[sheet address kind text result]]
                           (let [name (str sheet "!" address)]
-                            (form path (if (= :formula kind) :formula :value) name text (qualify [name])
-                                  (if (= :formula kind) (qualify (uses sheet text)) #{})))))
+                            (cond-> (form path (if (= :formula kind) :formula :value) name text (qualify [name])
+                                          (if (= :formula kind) (qualify (uses sheet text)) #{}))
+                              result (assoc :result result)))))
                    kept)}
       (not= (count kept) (count cells))
       (assoc :error (str "Only " (count kept) " of " (count cells) " cells: "
@@ -294,8 +298,8 @@
                                    (do (vreset! at [0 (or (some-> address parse-long) (inc (long r)))]) cells)
                                    (let [[c r] (vreset! at (if address (position address) [(inc (long c)) r]))
                                          address (str (cells/letters c) r)]
-                                     (if-let [[kind text] (cell strings shared (assoc-in element [:attributes "r"] address))]
-                                       (add-cell cells [name address kind text])
+                                     (if-let [[kind text result] (cell strings shared (assoc-in element [:attributes "r"] address))]
+                                       (add-cell cells [name address kind text result])
                                        cells)))))
                              cells #{"row"})))
                [] (all package part "sheet"))]
@@ -414,18 +418,23 @@
                      (if (str/starts-with? whole "\"") whole (reference whole)))))))
 
 (defn- odf-cell
-  "`[kind text]` of a cell, nil if empty."
+  "`[kind text]` of a cell, nil if empty, and for a formula also its stored
+  result."
   [cell]
   (let [formula (attribute cell "formula")
-        shown (delay (str/join "\n" (odf-paragraphs cell)))]
+        shown (delay (str/join "\n" (odf-paragraphs cell)))
+        [_ value :as found]
+        (case (attribute cell "value-type")
+          ("float" "percentage" "currency") [:value (attribute cell "value")]
+          "date" [:value (attribute cell "date-value")]
+          "time" [:value (attribute cell "time-value")]
+          "boolean" [:value (if (= "true" (attribute cell "boolean-value")) "TRUE" "FALSE")]
+          (let [text (or (attribute cell "string-value") @shown)] (when (seq text) [:text text])))]
     (if formula
-      [:formula (let [formula (excel-formula formula)] (if (str/starts-with? formula "=") formula (str "=" formula)))]
-      (case (attribute cell "value-type")
-        ("float" "percentage" "currency") [:value (attribute cell "value")]
-        "date" [:value (attribute cell "date-value")]
-        "time" [:value (attribute cell "time-value")]
-        "boolean" [:value (if (= "true" (attribute cell "boolean-value")) "TRUE" "FALSE")]
-        (let [text (or (attribute cell "string-value") @shown)] (when (seq text) [:text text]))))))
+      [:formula (let [formula (excel-formula formula)] (if (str/starts-with? formula "=") formula (str "=" formula)))
+       ;; An error is an empty string that shows as "#DIV/0!".
+       (or value (when (attribute cell "value-type") @shown))]
+      found)))
 
 (defn- repeated [element name] (max 1 (or (some-> (attribute element name) parse-long) 1)))
 
@@ -443,8 +452,8 @@
                                                    (range (min n (inc (long max-cells)))))
                                              found)))))]
                     (-> (reduce (fn [state i]
-                                  (reduce (fn [state [column kind text]]
-                                            (update state :cells add-cell [sheet (str (cells/letters column) (+ row (long i))) kind text]))
+                                  (reduce (fn [state [column kind text result]]
+                                            (update state :cells add-cell [sheet (str (cells/letters column) (+ row (long i))) kind text result]))
                                           state found))
                                 state (if (seq found) (range times) nil))
                         (assoc :row (+ row times)))))
