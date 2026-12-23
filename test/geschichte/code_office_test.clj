@@ -149,10 +149,115 @@
     (is (= [["Two" "Two" #{"t.pptx#slide-257"}] ["One" "One\nNotes:\nSay hello" #{"t.pptx#slide-256"}]]
            (map (juxt :name :text :defines) (:forms (read-file "t.pptx" bytes)))))))
 
+(deftest text-that-is-there-twice-is-read-once
+  (let [box (fn [text] (str "<w:txbxContent>" (p text) "</w:txbxContent>"))]
+    (is (= ["Before\n" "In a box"]
+           (->> (document (str (p "Before") "<w:p><AlternateContent><Choice>" (box "In a box") "</Choice><Fallback>"
+                               (box "In a box") "</Fallback></AlternateContent></w:p>"))
+                (read-file "r.docx") :forms first :text
+                (re-find #"(?s)(Before\n)(.*)") rest)))))
+
+(deftest part-names-in-other-spellings
+  (let [parts (update-keys (with-open [zip (java.util.zip.ZipInputStream. (java.io.ByteArrayInputStream. (budget 1)))]
+                             (loop [found {}]
+                               (if-let [entry (.getNextEntry zip)]
+                                 (recur (assoc found (.getName entry) (String. (.readAllBytes zip) "UTF-8")))
+                                 found)))
+                           #(str/upper-case (str/replace % "/" "\\")))]
+    (is (= (:forms (read-file "b.xlsx" (budget 1))) (:forms (read-file "b.xlsx" (package parts)))))))
+
+;; ---------------------------------------------------------------------------
+;; LibreOffice
+
+(defn- open-document [type body & [parts]]
+  (package (merge {"mimetype" (str "application/vnd.oasis.opendocument." type)
+                   "content.xml" (str "<office:document-content xmlns:office='o' xmlns:table='t' xmlns:text='x' xmlns:style='s'"
+                                      " xmlns:draw='d' xmlns:presentation='p' xmlns:xlink='l'>"
+                                      "<office:automatic-styles><style:style style:name='P1' style:parent-style-name='Title'/></office:automatic-styles>"
+                                      "<office:body>" body "</office:body></office:document-content>")}
+                  parts)))
+
+(deftest open-document-spreadsheets
+  (let [cell (fn [type value & [more]]
+               (str "<table:table-cell office:value-type='" type "' office:" (case type "date" "date-value" "boolean" "boolean-value" "value")
+                    "='" value "' " more "><text:p>shown</text:p></table:table-cell>"))
+        text (fn [s & [more]] (str "<table:table-cell office:value-type='string' " more "><text:p>" s "</text:p></table:table-cell>"))
+        formula (fn [f] (str "<table:table-cell office:value-type='float' office:value='1' table:formula=\"" f "\"/>"))
+        row (fn [cells & [more]] (str "<table:table-row " more ">" cells "</table:table-row>"))
+        bytes (open-document
+               "spreadsheet"
+               (str "<table:tracked-changes><table:table-row>" (text "gone") "</table:table-row></table:tracked-changes>"
+                    "<table:table table:name='Assumptions'>"
+                    (row (str (text "Tax<text:s text:c='2'/>rate") (cell "percentage" "0.19")))
+                    "</table:table><table:table table:name='Q1 2026'>"
+                    (row "<table:table-cell/>" "table:number-rows-repeated='3'")
+                    "<table:table-row-group>"
+                    (row (str "<table:table-cell table:number-columns-repeated='2'/>" (cell "float" "7" "table:number-columns-repeated='2'")
+                              (cell "date" "2026-12-24") (cell "boolean" "true")
+                              "<table:table-cell office:value-type='float' office:value='1'><office:annotation><text:p>Checked</text:p></office:annotation></table:table-cell>")
+                         "table:number-rows-repeated='2'")
+                    "</table:table-row-group>"
+                    (row (str (formula "of:=SUM([.C4:.D5])*(1+[$Assumptions.$B$1])") (formula "of:=IF([.A6]&gt;1;&quot;a;[.B1]&quot;;Rate)")
+                              (formula "of:=[$'Q1 2026'.A6]+['file:///x.ods'#$Sheet1.A1]+SUM({1;2|3;4})")))
+                    (row "<table:table-cell table:number-columns-repeated='16384'/>" "table:number-rows-repeated='1048570'")
+                    "</table:table><table:named-expressions>"
+                    "<table:named-range table:name='Rate' table:cell-range-address='$Assumptions.$B$1'/>"
+                    "</table:named-expressions>"))
+        found (by-name (read-file "b.ods" bytes))]
+    (is (= {"Assumptions!A1" "Tax  rate" "Assumptions!B1" "0.19"
+            "Q1 2026!C4" "7" "Q1 2026!D4" "7" "Q1 2026!E4" "2026-12-24" "Q1 2026!F4" "TRUE" "Q1 2026!G4" "1"
+            "Q1 2026!C5" "7" "Q1 2026!D5" "7" "Q1 2026!E5" "2026-12-24" "Q1 2026!F5" "TRUE" "Q1 2026!G5" "1"
+            "Q1 2026!A6" "=SUM(C4:D5)*(1+Assumptions!$B$1)"
+            "Q1 2026!B6" "=IF(A6>1,\"a;[.B1]\",Rate)"
+            "Q1 2026!C6" "='Q1 2026'!A6+['file:///x.ods'#$Sheet1.A1]+SUM({1,2;3,4})"
+            "Rate" "=Assumptions!$B$1" "comments" "Checked"}
+           (update-vals found :text)))
+    (is (= #{"b.ods#Q1 2026!C4" "b.ods#Q1 2026!D4" "b.ods#Q1 2026!C5" "b.ods#Q1 2026!D5" "b.ods#Assumptions!B1"}
+           (:uses (found "Q1 2026!A6"))))
+    (is (= #{"b.ods#Q1 2026!A6" "b.ods#Rate"} (:uses (found "Q1 2026!B6"))))
+    (is (= #{"b.ods#Q1 2026!A6"} (:uses (found "Q1 2026!C6"))))
+    (is (= #{"b.ods#Assumptions!B1"} (:uses (found "Rate"))))))
+
+(deftest a-few-bytes-do-not-become-many-cells
+  (let [sheet (fn [n] (open-document "spreadsheet"
+                                     (str "<table:table table:name='S'><table:table-row table:number-rows-repeated='" n "'>"
+                                          "<table:table-cell table:number-columns-repeated='" n "' office:value-type='float' office:value='1'/>"
+                                          "</table:table-row></table:table>")))]
+    (is (= "Too many cells" (get-in (code/diff "x.ods" nil (sheet 1000000) {:readers [office/reader]}) [:errors :after])))))
+
+(deftest open-document-texts
+  (let [bytes (open-document
+               "text"
+               (str "<text:tracked-changes><text:p>gone</text:p></text:tracked-changes>"
+                    "<text:p text:style-name='P1'>Report</text:p><text:p>By <text:span>Ada</text:span></text:p>"
+                    "<text:h>Scope</text:h><text:p>We cover<text:tab/>2027.<text:note><text:note-citation>1</text:note-citation>"
+                    "<text:note-body><text:p>Mostly.</text:p></text:note-body></text:note></text:p>"
+                    "<text:list><text:list-item><text:p>One <text:a xlink:href='https://example.org/x'>link</text:a></text:p></text:list-item></text:list>"
+                    "<table:table><table:table-row><table:table-cell><text:p>a</text:p></table:table-cell><table:table-cell><text:p>b</text:p></table:table-cell></table:table-row></table:table>")
+               {"styles.xml" "<x xmlns:style='s' xmlns:text='x'><style:footer><text:p>Page</text:p></style:footer></x>"})
+        forms (:forms (read-file "r.odt" bytes))]
+    (is (= [[:section "Report" "Report\nBy Ada"]
+            [:section "Scope" "Scope\nWe cover\t2027.\nOne link\na | b"]
+            [:part "footnotes" "Mostly."]
+            [:part "footer" "Page"]]
+           (map (juxt :kind :name :text) forms)))
+    (is (= #{"https://example.org/x"} (:uses (second forms))))))
+
+(deftest open-document-presentations
+  (is (= [["Hello" "Hello\nNotes:\nSmile" #{"t.odp#page1"}] ["end" "" #{"t.odp#end"}]]
+         (map (juxt :name :text :defines)
+              (:forms (read-file "t.odp" (open-document "presentation"
+                                                        (str "<draw:page draw:name='page1'><draw:frame><draw:text-box><text:p>Hello</text:p></draw:text-box></draw:frame>"
+                                                             "<presentation:notes><draw:frame><text:p>Smile</text:p></draw:frame></presentation:notes></draw:page>"
+                                                             "<draw:page draw:name='end'/>"))))))))
+
 (deftest hostile-files
   (let [error (fn [^bytes bytes] (get-in (code/diff "x.xlsx" nil bytes {:readers [office/reader]}) [:errors :after]))]
     (is (= "Not an Office file, or encrypted" (error (.getBytes "not a zip"))))
     (is (= "Not an Office file" (error (package {"a.txt" "a"}))))
+    (is (= "Not an Office file" (error (open-document "graphics" ""))))
+    (is (= "Not an Office file, or encrypted"
+           (error (open-document "spreadsheet" "" {"META-INF/manifest.xml" "<m><encryption-data/></m>"}))))
     (is (= "Invalid XML in xl/workbook.xml" (error (package {"xl/workbook.xml" "<workbook><sheets>"}))))
     (testing "entities are not expanded, or read from elsewhere"
       (is (= "Invalid XML in xl/sharedStrings.xml"
@@ -260,13 +365,13 @@
     (fn [conn]
       (doseq [[message files] story] (commit! conn message files))
       (code/index! conn both)
-      (let [loud (assoc office/reader :version 2
+      (let [loud (assoc office/reader :version 3
                         :read (fn [path bytes] (update ((:read office/reader) path bytes) :forms
                                                        (partial mapv #(update % :text str "!")))))]
         (is (= 4 (:commits (code/index! conn {:readers [code/clojure loud]}))))
         (is (= ["0.19!" "0.21!"] (map :after (take 2 (code/history @conn "b.xlsx#Assumptions!B1")))))
         (is (= "0.21!" (:text (first (code/definitions conn "c.xlsx#Assumptions!B1")))))
-        (is (= #{"clojure/1" "office/2"} (into #{} (map second) (:readers (index @conn)))))))))
+        (is (= #{"clojure/1" "office/3"} (into #{} (map second) (:readers (index @conn)))))))))
 
 (deftest an-index-from-before-readers
   (with-repository
@@ -313,7 +418,7 @@
             (is (= ["one" "three" "five" "six" "seven"] (map :message (code/history @in-one "a/x")))))
           (testing "and with a reader the index was not made with"
             (is (nil? (publish! in-one "eight" {"a.clj" (clj "(def x 8)")}
-                                {:readers [code/clojure (assoc office/reader :version 2)]}))))
+                                {:readers [code/clojure (assoc office/reader :version 3)]}))))
           (testing "nothing to commit"
             (is (nil? (publish! in-one "none" {} both)))))))))
 

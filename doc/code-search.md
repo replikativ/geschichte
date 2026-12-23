@@ -118,8 +118,9 @@ which imported Git history and followed definitions through it.
 
 ## Office documents
 
-`geschichte.code.office` reads `.docx`, `.xlsx` and `.pptx` files into the same
-index. It needs no other library and is only used where it is named:
+`geschichte.code.office` reads the files of Word, Excel and PowerPoint, and of
+LibreOffice (`.odt`, `.ods`, `.odp`), into the same index. It needs no other
+library and is only used where it is named:
 
 ```clojure
 (require '[geschichte.code.office :as office])
@@ -135,8 +136,9 @@ index. It needs no other library and is only used where it is named:
 ```
 
 Its forms are cells, sections of a document (`"report.docx#Scope"`) and slides;
-the docstring of the namespace has the details. It reads formulas but does not
-compute them, and does not tell what looks different. Files may have 25 MB. Of a
+the docstring of the namespace has the details. Templates and files with macros
+are read too; `.doc`, `.xls` and `.ppt` are not, convert them first. It reads
+formulas but does not compute them, and does not tell what looks different. Files may have 25 MB. Of a
 workbook with more than 5,000 cells the index has formulas and text only, and no
 more of them than that; it is then listed under `:unreadable`. Ranges of more
 than 500 cells are used by one name, `"budget.xlsx#Sheet1!A1:A9999"`.
