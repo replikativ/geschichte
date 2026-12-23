@@ -328,11 +328,44 @@ no commit/ref datoms, but still validates the same basis and can carry a receipt
 Plans are not durable queued work or history-retention pins; do not persist one
 and assume its historical content survives future garbage collection.
 
+## Merges with conflicts
+
+`geschichte.merge/prepare!` returns a conflicting plan and changes nothing. With
+`:keep-conflicts?` it does what `git merge` does: everything that merged is
+staged, text changed on both sides gets conflict markers in the worktree, and the
+paths stay open until someone decides.
+
+```clojure
+(merge/prepare! conn ours theirs {:keep-conflicts? true
+                                  :message "Merge the budget"
+                                  :labels {:theirs "budget"}})
+
+(repo/pending-merge conn)
+;; {:parent #uuid "…" :message "Merge the budget"
+;;  :unmerged {"plan.md" {:kind :both-modified
+;;                        :base {:content …} :ours {…} :theirs {…}}}}
+
+(repo/read-entry conn (get-in (repo/unmerged conn) ["plan.md" :theirs]))
+
+(repo/checkout-side! conn ["plan.md"] :theirs) ; or edit it with write!
+(repo/stage! conn ["plan.md"])                 ; decides
+(repo/commit! conn {:author "Ada"})            ; two parents, the merge's message
+```
+
+Office documents and other binary files get no markers. The worktree keeps our
+version, `:open` in the result says `:unmarked :binary`, and `read-entry` gives all
+three versions to compare or combine. `commit!` and `checkout!` refuse with
+`::repo/unmerged-files` while a path is open.
+
+`repo/abort-merge!` goes back to HEAD, keeps changes to files the merge did not
+touch, and refuses if it would lose an edit to a staged file.
+
 ## Pending merge cancellation
 
 `repo/reset!` follows Git's pending-merge policy: `:soft` refuses without
 changing the workspace; `:mixed` clears merge intent and resets the index while
 preserving the worktree; `:hard` additionally resets the tracked worktree.
+Both also forget unmerged paths.
 A successful `repo/checkout!` clears merge intent in the same transaction as
 the checkout, including forced checkout of the current branch. Existing
 dirty-checkout restrictions remain; refused operations preserve the complete

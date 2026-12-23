@@ -262,8 +262,11 @@ identity to Geschichte's physical full/delta content representation.
 Merge-base traversal operates on Geschichte's explicit parent graph. Three-tree
 planning compares path metadata containing logical content IDs, not physical
 payload IDs, and implements the standard unchanged-on-one-side resolution rules.
-Conflicts retain base/ours/theirs values. Clean plans can replace the worktree and
-index, record a pending second parent, and produce a two-parent commit. Persisted
-conflict entities, textual conflict resolution, rename detection, and recursive
+Conflicts retain base/ours/theirs values. A prepared plan replaces the worktree and
+index, records a pending second parent, and produces a two-parent commit. If asked
+to keep conflicts, it stores the three versions of each open path as
+`:geschichte.unmerged/path` entities, Git's index stages 1 to 3, and puts conflict
+markers into the worktree; the index itself keeps our version until the path is
+staged. No commit is possible before that. Rename detection and recursive
 criss-cross merge bases are the next layer; the pure planner keeps those policies
 testable and filesystem-independent.

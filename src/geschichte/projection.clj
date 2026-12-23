@@ -308,6 +308,19 @@
               (.setExecutable (.toFile target) (= mode executable-mode) false)))
           (finally (Files/deleteIfExists temporary)))))))
 
+;; With its last file a directory goes, as in Git: a file may take its place.
+(defn- delete-empty-parents!
+  [^Path root ^String path]
+  (let [here (.toPath (canonical-file (System/getProperty "user.dir")))]
+    (loop [^Path directory (.getParent (.resolve root path))]
+      (when (and directory (.startsWith directory root) (not= directory root)
+                 ;; Do not take the caller's own directory away.
+                 (not (.startsWith here directory))
+                 (Files/isDirectory directory (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+                 (try (Files/delete directory) true
+                      (catch java.nio.file.DirectoryNotEmptyException _ false)))
+        (recur (.getParent directory))))))
+
 (defn materialize-changes!
   "Apply a Geschichte worktree transition to disk without touching unrelated
   paths created after the preceding scan. Content is streamed through a temp
@@ -318,7 +331,9 @@
         after-paths (set (keys after))
         deleted (set/difference before-paths after-paths)
         changed (filter #(not= (get before %) (get after %)) after-paths)]
-    (doseq [^String path deleted] (delete-path! (.resolve root-path path)))
+    (doseq [^String path deleted]
+      (delete-path! (.resolve root-path path))
+      (delete-empty-parents! root-path path))
     (doseq [^String path changed]
       (materialize-entry! conn root-path path (get after path)))
     ;; Refresh fingerprints after our own writes so the next command is cheap.

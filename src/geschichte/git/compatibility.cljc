@@ -46,7 +46,8 @@
             "--files-with-matches" "-q" "--quiet" "-c" "--count" "-I"
             "-w" "--word-regexp" "-r"}
    "ls-files" #{"-z" "-o" "--others" "-i" "--ignored"
-                "--exclude-standard" "--error-unmatch" "-s" "--stage"}
+                "--exclude-standard" "--error-unmatch" "-s" "--stage"
+                "-u" "--unmerged"}
    "ls-tree" #{"-r" "--recursive" "--name-only" "--name-status" "-z"}
    "check-ignore" #{"-v" "--verbose" "-q" "--quiet"}
    "rev-list" #{"--count" "--left-right" "--max-count" "--max-count=<value>"
@@ -63,9 +64,11 @@
               "--list" "-m" "-M" "-q" "--quiet" "-f" "--force"}
    "tag" #{"-d" "--delete" "-l" "--list" "--sort" "--sort=<value>"
            "--contains" "--points-at"}
-   "merge" #{"--ff-only" "--no-commit" "--no-edit" "-m" "--message"}
+   "merge" #{"--ff-only" "--no-commit" "--no-edit" "-m" "--message"
+             "--abort" "--continue"}
    "merge-base" #{"--is-ancestor"}
-   "checkout" #{"-f" "--force" "-q" "--quiet" "-b" "-B" "-c" "-C"}
+   "checkout" #{"-f" "--force" "-q" "--quiet" "-b" "-B" "-c" "-C"
+                "--ours" "--theirs"}
    "switch" #{"-f" "--force" "-q" "--quiet" "-b" "-B" "-c" "-C"}
    "restore" #{"--source" "--staged" "--worktree"}
    "reset" #{"--soft" "--mixed" "--hard" "-q" "--quiet"}
