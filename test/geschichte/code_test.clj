@@ -30,13 +30,13 @@
 
 (defn- commit!
   "Commit `files`, a map of paths to the lines of text or nil to delete."
-  [conn message files]
+  [conn message files & [options]]
   (doseq [[path lines] files]
     (if lines
       (repo/write! conn path (.getBytes ^String (str/join "\n" lines) "UTF-8"))
       (repo/remove! conn path)))
   (repo/stage-all! conn)
-  (repo/commit! conn {:message message :author "Ada <ada@example.org>"}))
+  (repo/commit! conn (merge {:message message :author "Ada <ada@example.org>"} options)))
 
 (def ^:private a ["(ns app.a)" "" "(defn f [x] (inc x))" "(defn g [] (f 1))"])
 (def ^:private b ["(ns app.b (:require [app.a :as a]))" "(defn h [] (a/f 2))"])
@@ -92,6 +92,21 @@
         (code/index! conn)
         (is (= #{"app.a"} (all-forms @conn main)))
         (is (= ["two" "five"] (messages @conn "app.b/h")))))))
+
+(deftest history-follows-ancestry-not-time
+  (with-repository
+    (fn [conn]
+      ;; As after a rebase, which keeps the times of the authors.
+      (doseq [[message time] [["1" 5000] ["2" 3000] ["3" 3000] ["4" 1000] ["5" 3000]]]
+        (commit! conn message {"a.clj" ["(ns a)" (str "(def v " message ")")]}
+                 {:time (java.util.Date. (long time))}))
+      (code/index! conn)
+      (is (= ["1" "2" "3" "4" "5"] (messages @conn "a/v")))
+      (commit! conn "6" {"a.clj" ["(ns a)" "(def v 6)"]} {:time (java.util.Date. 0)})
+      (code/index! conn)
+      (let [history (code/history @conn "a/v")]
+        (is (= "6" (:message (peek history))))
+        (is (= (map :after (butlast history)) (map :before (rest history))))))))
 
 (deftest keywords-lead-to-the-code-using-an-attribute
   (with-repository

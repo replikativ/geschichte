@@ -135,7 +135,7 @@
    {:path ["code" "definitions"] :category :native :synopsis "code definitions NAME"
     :summary "List where a NAMESPACE/VAR or NAMESPACE is defined."}
    {:path ["code" "history"] :category :native :synopsis "code history NAMESPACE/VAR"
-    :summary "List the commits that changed a definition, oldest first."}
+    :summary "List the commits that changed a definition, ancestors first."}
    {:path ["workspace"] :category :native :synopsis "workspace (list|publish|advance)"
     :summary "Inspect and coordinate isolated physical workspaces."
     :children [["workspace" "list"] ["workspace" "publish"]
