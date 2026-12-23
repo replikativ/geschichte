@@ -73,8 +73,8 @@ path ambiguity diagnostics matching Git.
   existing exact-object store, so incremental fetches use the same bounded
   primitive scanner as full clones.
 - Pull accepts only explicit fast-forward-only behavior at the command layer.
-- A merge starts only in a clean worktree without untracked files, while Git
-  minds only the files it would overwrite.
+- `merge` starts next to local changes and untracked files as Git does, but
+  `checkout`, `cherry-pick`, `rebase` and `pull` still need a clean worktree.
 - Merges do not follow renames, and a file that both sides turned into
   different kinds of file (say one into a symbolic link) stays as ours instead of
   being kept twice. Text over 1 MiB counts as binary.
@@ -114,7 +114,7 @@ permissions with the host and refuses unsupported history reconstruction.
    Clone must create storage and a host projection, so it intentionally does
    not masquerade as an ordinary command against an already-open connection.
 3. Conflicts in cherry-pick and rebase, with the unmerged paths that merge has,
-   and merges next to unrelated local changes.
+   and checkout, cherry-pick, rebase and pull next to unrelated local changes.
 4. Stash and reflog/history recovery.
 5. Plumbing commands only when observed agent/IDE usage requires them.
 

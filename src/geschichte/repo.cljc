@@ -1290,6 +1290,94 @@
           (keep (fn [path] (when-let [entry (get after path)] (entry-tx path entry))))
           paths)))
 
+;; ---------------------------------------------------------------------------
+;; Local changes next to a merge
+
+(defn- refuse-overwrite!
+  "Throw what Git says if a merge would overwrite these paths."
+  [{:keys [local untracked directories] :as paths}]
+  (when (some seq (vals paths))
+    (let [listed (fn [before paths after]
+                   (when (seq paths)
+                     (str before (apply str (map #(str "\n\t" %) paths)) after)))]
+      (throw (ex-info
+              (str/join
+               "\n"
+               (keep identity
+                     [(listed "Your local changes to the following files would be overwritten by merge:"
+                              local "\nPlease commit your changes or stash them before you merge.")
+                      (listed "The following untracked working tree files would be overwritten by merge:"
+                              untracked "\nPlease move or remove them before you merge.")
+                      (listed "Updating the following directories would lose untracked files in them:"
+                              directories nil)]))
+              (into {:type ::local-changes}
+                    (map (fn [[kind paths]] [kind (vec paths)])) paths))))))
+
+(defn- carry-local-changes
+  "The `:index` and `:work` files after going from the tree `head` to `target`.
+   As in Git, only the paths that differ between the two are written, and local
+   changes to all others stay. A path that is written must have no local
+   changes, except that the index may have the target's version already and
+   that the file may be missing from the worktree."
+  [head target index work]
+  (let [touched (changed-paths head target)
+        written (clojure.core/remove #(and (contains? target %) (= (get index %) (get target %))) touched)
+        local? (fn [path]
+                 (let [staged (get index path)
+                       file (get work path)]
+                   (or (and (not= staged (get head path))
+                            (or staged (contains? target path)))
+                       (and staged file (not= staged file)))))
+        {local true unchanged false} (group-by (comp boolean local?) written)
+        untracked (filter #(and (contains? work %) (not (contains? index %))) unchanged)
+        replace-paths (fn [files paths]
+                        (merge (apply dissoc files paths) (select-keys target paths)))
+        index-after (replace-paths index touched)
+        work-after (replace-paths work written)
+        written? (set written)
+        ;; What the target has is consistent, so one of the two is a local file.
+        in-the-way (distinct (mapcat (comp path-tree/prefix-conflicts keys)
+                                     [index-after work-after]))
+        {directories true files false} (group-by (comp boolean written? first) in-the-way)
+        files (group-by #(contains? index %) (map first files))]
+    (refuse-overwrite! {:local (sort (distinct (concat local (get files true))))
+                        :untracked (sort (distinct (concat untracked (get files false))))
+                        :directories (sort (distinct (map first directories)))})
+    {:index index-after :work work-after}))
+
+(defn fast-forward!
+  "Move the current ref to `commit`, a descendant of HEAD, and update the index
+   and the worktree as `git merge --ff-only` does: local changes, staged or not,
+   and untracked files stay. If the update would overwrite one of them, this
+   throws `::local-changes` with the paths in `:local`, `:untracked` and
+   `:directories` and changes nothing.
+
+   The caller has to know that `commit` descends from HEAD, for example because
+   the `:kind` of a merge plan is `:fast-forward`."
+  [conn commit]
+  (platform-async
+   (let [commit (if (map? commit) commit (commit-by-id conn commit))
+         _ (when-not (:geschichte.commit/id commit)
+             (throw (ex-info "Unknown commit" {:commit commit})))
+         _ (when (merge-parent conn)
+             (throw (ex-info "Another merge is pending" {:type ::pending-merge})))
+         view (await (source-view conn commit))
+         head (await (head-map conn))
+         db @conn
+         index (stage-map db)
+         work (query/worktree db)
+         after (carry-local-changes head (:tree view) index work)]
+     (validate-worktree! db (:work after))
+     (await (ensure-tree-content! conn (:tree view) (fn [_ _] (:db view))))
+     (await
+      (transact-data
+       conn
+       (-> [{:geschichte.ref/name (current-ref conn)
+             :geschichte.ref/target [:geschichte.commit/id (:geschichte.commit/id commit)]}]
+           (into (replace-tree-tx db :geschichte.stage/path stage-entry-tx index (:index after)))
+           (into (replace-tree-tx db :geschichte.work/path work-entry-tx work (:work after))))))
+     (:geschichte.commit/id commit))))
+
 (defn- unmerged-tx [path sides]
   (into {:geschichte.unmerged/path path}
         (map (fn [[side {:keys [content size mode]}]]
@@ -1302,6 +1390,11 @@
 (defn prepare-merge!
   "Install a merge plan in the worktree and index and remember its second
    logical parent. `commit!` concludes the merge, `abort-merge!` undoes it.
+
+   As in Git, nothing may be staged, and files the merge writes must have no
+   local changes and not be untracked. Otherwise this throws `::local-changes`
+   with the paths in `:local`, `:untracked` and `:directories` and prepares
+   nothing. Unstaged changes to other files and other untracked files stay.
 
    Options:
    - `:message` is the commit message `commit!` will use by default.
@@ -1335,10 +1428,7 @@
                                      :geschichte.commit/id)})))
     (when (merge-parent conn)
       (throw (ex-info "Another merge is pending" {:type ::pending-merge})))
-    (let [current-status (await (status conn))]
-      (when-not (:clean? current-status)
-        (throw (ex-info "Merge requires a clean worktree and index"
-                        {:status current-status}))))
+    (refuse-overwrite! {:local (changed-paths (await (head-map conn)) (stage-map @conn))})
     (let [labels (merge {:ours "HEAD" :theirs (str theirs)} labels)
           files (volatile! (into {} (map (fn [[path entry]] [path {:entry entry}])) tree))]
       (when-not clean?
@@ -1365,7 +1455,11 @@
           (vswap! files move-aside (update-vals views :tree) labels)))
       (let [db @conn
             files @files
-            work (into {} (map (fn [[path file]] [path (:entry file)])) files)
+            staged (stage-map db)
+            {:keys [work]} (carry-local-changes
+                            staged
+                            (into {} (map (fn [[path file]] [path (:entry file)])) files)
+                            staged (query/worktree db))
             open (into (sorted-map) (filter #(:sides (val %))) files)
             ;; Until it is settled, the index has our version of an open path.
             index (into {} (keep (fn [[path {:keys [entry sides moved]}]]
@@ -1377,7 +1471,7 @@
             tx-data
             (-> (schema/missing-pending-merge (d/schema db))
                 (into (replace-tree-tx db :geschichte.work/path work-entry-tx (query/worktree db) work))
-                (into (replace-tree-tx db :geschichte.stage/path stage-entry-tx (stage-map db) index))
+                (into (replace-tree-tx db :geschichte.stage/path stage-entry-tx staged index))
                 (into (map (fn [[path {:keys [sides]}]] (unmerged-tx path sides))) open)
                 (conj (cond-> {:geschichte.repo/id (:geschichte.repo/id (query/repository db))
                                :geschichte.repo/merge-parent [:geschichte.commit/id theirs]}
