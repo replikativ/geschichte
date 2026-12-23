@@ -87,7 +87,8 @@
 (defn fetch!
   "Fetch all branch/tag tips over stateful upload-pack. `argv-fn` may launch SSH
   or a local Git service and is invoked once per protocol-v2 command. Fetches and
-  checks like `http/fetch!`."
+  checks like `http/fetch!`.
+  Use :exact-ref (e.g. \"refs/heads/main\") to request and track only that tip."
   ([conn remote argv-fn] (fetch! conn remote argv-fn nil))
   ([conn remote argv-fn {:keys [prefixes]
                          :or {prefixes ["HEAD" "refs/heads/" "refs/tags/"]}

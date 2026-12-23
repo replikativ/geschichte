@@ -195,3 +195,24 @@
               (store/record-refs! conn "origin" refs)
               (is (= {"refs/remotes/origin/main" head} (:unchecked (store/ref-connections conn))))
               (is (:up-to-date? (fetch! conn work))))))))))
+
+(deftest exact-ref-selects-before-fetch-and-tracking
+  (with-work
+    (fn [work]
+      (git work "switch" "-qc" "main-draft")
+      (let [draft (commit! work "draft")
+            main (git work "rev-parse" "main")
+            opts {:prefixes ["refs/heads/main"] :exact-ref "refs/heads/main"}]
+        (with-repository
+          (fn [conn]
+            (let [result (fetch! conn work opts)]
+              (is (= [main] (mapv :oid (:refs result))))
+              (is (= [main] (mapv :geschichte.git.ref/oid (vals (store/refs conn)))))
+              (with-open [objects (store/open conn)]
+                (is (not (store/stored? objects draft))))
+              (is (:up-to-date? (fetch! conn work opts))))
+            (let [before @conn]
+              (doseq [name [nil "refs/heads/mai" "refs/heads/missing"]]
+                (is (thrown-with-msg? clojure.lang.ExceptionInfo #"exactly one"
+                                      (fetch! conn work (assoc opts :exact-ref name)))))
+              (is (= before @conn)))))))))
