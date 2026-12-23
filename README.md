@@ -37,7 +37,8 @@ which became replikativ.
   your application's own data.
 - 🔎 **[Clojure code as data](doc/code-search.md)** — ask who uses a var or a
   database attribute, and which commits changed a definition, with `ges code` or
-  Datalog, for any branch and without loading the code.
+  Datalog, for any branch and without loading the code. Optionally also who
+  changed a cell of a workbook or a section of a document.
 - 🌿 **[Workspaces, not worktrees](doc/workspaces.md)** — many isolated
   worktrees may independently share one logical branch name, and every write is
   durably checkpointed *without* becoming a visible commit.

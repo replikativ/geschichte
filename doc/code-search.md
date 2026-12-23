@@ -67,8 +67,8 @@ A form (`:code.form/*`) is stored once for all files and commits it is in:
   An `ns` form uses the namespaces it requires.
 - `:keywords`: the qualified keywords in it, with aliases resolved.
 
-A file at an indexed ref (`:code.file/*`) has its `:path`, `:ns`, `:forms` and
-`:ref`, which leads to `:code.ref/name` and `:code.ref/commit`. A change
+A file at an indexed ref (`:code.file/*`) has its `:path`, `:ns`, `:forms`,
+the `:reader` that read it and its `:ref`, which leads to `:code.ref/name` and `:code.ref/commit`. A change
 (`:code.change/*`) has the `:commit`, the `:path`, and the forms the commit
 `:added` and `:removed` there; a merge has only those that differ from all its
 parents.
@@ -115,6 +115,76 @@ is listed under `:unreadable`.
 
 This is close to Datomic's [codeq](https://github.com/Datomic/codeq) (2012),
 which imported Git history and followed definitions through it.
+
+## Office documents
+
+`geschichte.code.office` reads the files of Word, Excel and PowerPoint, and of
+LibreOffice (`.odt`, `.ods`, `.odp`), into the same index. It needs no other
+library and is only used where it is named:
+
+```clojure
+(require '[geschichte.code.office :as office])
+(def readers [code/clojure office/reader])
+
+(code/index! conn {:readers readers})
+
+(code/history @conn "budget.xlsx#Assumptions!B1")
+;; => [{:message "Budget" :before nil :after "0.19" …}
+;;     {:message "Raise the tax rate" :author … :before "0.19" :after "0.21" …}]
+(code/uses conn "budget.xlsx#Assumptions!B1" {:readers readers})
+;; => [{:path "budget.xlsx" :kind :formula :name "Budget!B5" :text "=B4*(1+Assumptions!B1)" …}]
+```
+
+Its forms are cells, sections of a document (`"report.docx#Scope"`) and slides;
+the docstring of the namespace has the details. Templates and files with macros
+are read too; `.doc`, `.xls` and `.ppt` are not, convert them first. It reads
+formulas but does not compute them, and does not tell what looks different. Files may have 25 MB. Of a
+workbook with more than 5,000 cells the index has formulas and text only, and no
+more of them than that; it is then listed under `:unreadable`. Ranges of more
+than 500 cells are used by one name, `"budget.xlsx#Sheet1!A1:A9999"`.
+
+A reader is a map with a pure function, so you can write one for other files:
+see the docstring of `code/clojure`. One that is added later reads its files in
+all of history, and only those.
+
+## Reviewing a change
+
+`diff` compares two versions of a file. It needs neither index nor repository:
+
+```clojure
+(code/diff "budget.xlsx" old-bytes new-bytes {:readers [office/complete-reader]})
+;; => {:changes  [{:kind :value :name "Assumptions!B1" :before "0.19" :after "0.21" …}]
+;;     :affected [{:kind :formula :name "Budget!B5" :text "=B4*(1+Assumptions!B1)" …}]
+;;     :parts    ["xl/worksheets/sheet1.xml"]}
+```
+
+`:affected` is what stayed the same but uses what changed, through any number of
+steps. `:parts` are the parts of the document that differ in any way: when there
+are other ones than the changes explain, something changed that is not read, such
+as a style, a picture or a macro. If there are `:errors`, a version could not be
+read in full. `complete-reader` reads every cell, up to half a million; 100,000
+take one to two seconds.
+
+## Publishing a commit with its index
+
+`index!` transacts after a commit was made. An application that prepares its
+commits can have both in one transaction, so that no reader sees one without the
+other:
+
+```clojure
+(code/install! conn)                               ; once
+(let [files {"budget.xlsx" new-bytes "old.docx" nil} ; what the commit changes
+      _     (…)                                    ; write and stage them
+      plan  (repo/prepare-commit conn {:message "Raise the tax rate" :author "Ada"})
+      index (code/commit-tx @conn plan files {:readers readers})]
+  (d/transact conn [[:db.fn/call (fn [db] (into (repo/prepared-commit-tx db plan) index))]]))
+```
+
+`commit-tx` reads the changed files and writes nothing. It returns nil when the
+index is not at the parent of the commit or was made with other readers; the
+commit is then published without, and `index!` catches up. Editing a cell adds
+about 30 ms to the transaction; a new workbook of 5,000 cells two to three
+seconds, after which further edits are as quick.
 
 ## Finding similar code, `:embed`
 
