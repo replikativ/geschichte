@@ -357,6 +357,11 @@ version, `:open` in the result says `:unmarked :binary`, and `read-entry` gives 
 three versions to compare or combine. `commit!` and `checkout!` refuse with
 `::repo/unmerged-files` while a path is open.
 
+A merge can start next to unstaged changes and untracked files. It refuses with
+`::repo/local-changes` if it would overwrite one, or if anything is staged; the
+paths are in `:local`, `:untracked` and `:directories`. `repo/fast-forward!` moves
+to a descendant of HEAD in the same way and also keeps staged changes.
+
 `repo/abort-merge!` goes back to HEAD, keeps changes to files the merge did not
 touch, and refuses if it would lose an edit to a staged file.
 

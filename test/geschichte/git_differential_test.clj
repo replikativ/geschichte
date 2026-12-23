@@ -574,6 +574,44 @@
         (is (= "Take other\n" (:output (both "log" "--format=%s" "-1"))))
         (both "status" "--porcelain")))))
 
+(deftest merge-next-to-local-changes-oracle
+  (doseq [fast-forward? [false true]]
+    (with-both
+      (fn [{:keys [both quietly same-files roots] :as run}]
+        (let [reset! (fn []
+                       (quietly "reset" "-q" "--hard")
+                       (quietly "clean" "-f" "-d"))
+              state (fn []
+                      (both "status" "--porcelain" "-uall")
+                      (both "ls-files" "-s")
+                      (same-files))
+              refused (fn [changes]
+                        (write-files! roots changes)
+                        (is (= (if fast-forward? 1 2) (quietly "merge" "feature")) (pr-str changes))
+                        (state)
+                        (reset!))]
+          (diverge! run
+                    {"f" "f\n" "gone" "g\n" "keep" "k\n"}
+                    {"ours" "o\n"}
+                    {"f" "F\n" "gone" nil "new" "n\n"})
+          (when fast-forward? (quietly "reset" "-q" "--hard" "HEAD~1"))
+          (testing "what the merge writes is refused, even with the same content"
+            (run! refused [{"f" "mine\n"} {"f" "F\n"} {"gone" "mine\n"} {"new" "mine\n"}
+                           {"new" "n\n"} {"new/below" "mine\n"}
+                           {"keep" "mine\n" "f" "mine\n" "new" "mine\n"}]))
+          (testing "a fast-forward keeps staged changes, a merge refuses them"
+            (write-files! roots {"keep" "staged\n" "added" "a\n"})
+            (quietly "add" "-A")
+            (is (= (if fast-forward? 0 2) (quietly "merge" "feature")))
+            (state)
+            (reset!)
+            (when fast-forward? (quietly "reset" "-q" "--hard" "HEAD~1")))
+          (testing "other changes and missing files are not in the way"
+            (write-files! roots {"keep" "mine\n" "other" "u\n" "f" nil})
+            (is (= 0 (quietly "merge" "feature")))
+            (state)
+            (is (= " M keep\n?? other\n" (:output (both "status" "--porcelain"))))))))))
+
 (deftest unsupported-merge-control-changes-nothing
   (with-both
     (fn [{:keys [both same-files] :as run}]

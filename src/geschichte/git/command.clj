@@ -2281,6 +2281,15 @@
          (when-not (contains? #{"main" "master"} into-branch)
            (str " into " into-branch)))))
 
+(defn- with-exit
+  "Call `f`; if local changes are in its way, fail with the exit code `exit`."
+  [exit f]
+  (try (f)
+       (catch clojure.lang.ExceptionInfo error
+         (throw (if (= ::repo/local-changes (:type (ex-data error)))
+                  (ex-info (ex-message error) (assoc (ex-data error) :exit exit) error)
+                  error)))))
+
 (defn- merge-revision! [conn global-config args]
   (let [message-option (option-value args "-m" "--message")
         operands (loop [remaining args, out []]
@@ -2306,9 +2315,7 @@
 
       :fast-forward
       (do
-        (when-not (:clean? (repo/status conn))
-          (throw (ex-info "merge would overwrite local changes" {})))
-        (repo/reset! conn theirs {:mode :hard})
+        (with-exit 1 #(repo/fast-forward! conn theirs))
         (ok (str "Updating "
                  (subs (str (:geschichte.commit/id ours)) 0 8) ".."
                  (subs (str (:geschichte.commit/id theirs)) 0 8) "\n"
@@ -2320,8 +2327,8 @@
         (throw (ex-info "Not possible to fast-forward, aborting." {}))
 
         :else
-        (let [prepared (repo/prepare-merge! conn plan {:message message :labels labels
-                                                       :keep-conflicts? true})]
+        (let [prepared (with-exit 2 #(repo/prepare-merge! conn plan {:message message :labels labels
+                                                                     :keep-conflicts? true}))]
           (cond
             (:open prepared)
             {:stdout (str (conflict-report prepared labels)
