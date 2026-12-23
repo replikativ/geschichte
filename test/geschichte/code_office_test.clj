@@ -112,6 +112,11 @@
     (is (= "=B3*$D$1+'A1 x'!B3&\"A1\"" (:text (found "S!C3"))))
     (is (= #{"x#S!B3" "x#S!D1" "x#A1 x!B3"} (:uses (found "S!C3"))))))
 
+(deftest cells-without-an-address-are-the-next-ones
+  (let [sheet "<worksheet><sheetData><row><c><v>1</v></c><c r='D1'><v>2</v></c><c><v>3</v></c></row><row/><row><c/><c><v>4</v></c></row></sheetData></worksheet>"]
+    (is (= {"S!A1" "1" "S!D1" "2" "S!E1" "3" "S!B3" "4"}
+           (update-vals (by-name (read-file "x" (workbook {"S" {}} {:parts {"xl/worksheets/s0.xml" sheet}}))) :text)))))
+
 (deftest large-workbooks-are-read-in-part
   (let [cells (into {"B1" "Total" "C1" (formula "SUM(A1:A6000)")} (map (fn [i] [(str "A" (inc i)) i])) (range 6000))
         bytes (workbook {"S" cells})]
@@ -334,6 +339,76 @@
    ["three" {"a.clj" (clj "(def x 2)") "README" (.getBytes "text")}]
    ["four" {"b.xlsx" nil "c.xlsx" (budget 0.21)}]])
 
+(deftest rows-and-columns-that-moved
+  (let [book (fn [rows & [options]]
+               (workbook {"Items" (into {} (for [[y row] (map-indexed vector rows) [x value] (map-indexed vector row) :when value]
+                                             [(str (char (+ 65 (long x))) (inc (long y))) value]))
+                          "Summary" {"A1" (formula (:total options "Items!B5*1.19"))}}
+                         {:names {"Total" (:name options "Items!$B$5")}}))
+        diff (fn [before after] (code/diff "i.xlsx" before after {:readers [office/reader]}))
+        change (fn [name before after & [was]]
+                 (cond-> {:kind (if (str/starts-with? (str (or after before)) "=") :formula :value)
+                          :name name :defines [(str "i.xlsx#" name)] :before before :after after}
+                   was (assoc :was was)))
+        names #(mapv :name %)
+        rows [["Item" "Price"] ["Paper" 10] ["Ink" 20] ["Pens" 30] ["Total" (formula "SUM(B2:B4)")]]
+        old (book rows)
+        moved {:total "Items!B6*1.19" :name "Items!$B$6"}
+        with-glue (fn [total & [options]]
+                    (book (-> (subvec rows 0 2) (conj ["Glue" 5]) (into (subvec rows 2 4)) (conj ["Total" (formula total)]))
+                          (or options moved)))]
+    (testing "an inserted row is what is in it, and what uses it"
+      (let [{:keys [changes moves affected]} (diff old (with-glue "SUM(B2:B5)"))]
+        (is (= [{:sheet "Items" :inserted "3:3"}] moves))
+        (is (= [(change "Items!A3" nil "Glue") (change "Items!B3" nil "5")] changes))
+        (is (= #{"Total" "Items!B6" "Summary!A1"} (set (names affected))))))
+    (testing "formulas that were not adjusted are changes"
+      (let [{:keys [changes]} (diff old (with-glue "SUM(B2:B4)" {}))]
+        (is (= #{(change "Items!A3" nil "Glue") (change "Items!B3" nil "5")
+                 (change "Items!B6" "=SUM(B2:B5)" "=SUM(B2:B4)" "Items!B5")
+                 (change "Summary!A1" "=Items!B6*1.19" "=Items!B5*1.19")
+                 (assoc (change "Total" "=Items!$B$6" "=Items!$B$5") :kind :name)}
+               (set changes)))))
+    (testing "a deleted row"
+      (let [{:keys [changes moves affected]}
+            (diff (with-glue "SUM(B2:B5)") old)]
+        (is (= [{:sheet "Items" :deleted "3:3"}] moves))
+        (is (= [(change "Items!A3" "Glue" nil "Items!A3") (change "Items!B3" "5" nil "Items!B3")] changes))
+        (is (= #{"Total" "Items!B5" "Summary!A1"} (set (names affected))))))
+    (testing "a formula that used a deleted cell, whether it says so or not"
+      (doseq [now ["Items!#REF!*1.19" "Items!B2*1.19"]
+              :let [{:keys [changes moves]} (diff (book rows {:total "Items!B2*1.19"})
+                                                  (book (-> [(first rows)] (into (subvec rows 2 4)) (conj ["Total" (formula "SUM(B2:B3)")]))
+                                                        {:total now :name "Items!$B$4"}))]]
+        (is (= [{:sheet "Items" :deleted "2:2"}] moves))
+        (is (= (change "Summary!A1" "=Items!B2*1.19" (str "=" now)) (first changes)))
+        (is (= 3 (count changes)))))
+    (testing "a column and an edit at once"
+      (let [{:keys [changes moves]}
+            (diff old (book [["Item" "Unit" "Price"] ["Paper" "box" 10] ["Ink" nil 25] ["Pens" "box" 30]
+                             ["Total" nil (formula "SUM(C2:C4)")]]
+                            {:total "Items!C5*1.19" :name "Items!$C$5"}))]
+        (is (= [{:sheet "Items" :inserted "B:B"}] moves))
+        (is (= #{(change "Items!B1" nil "Unit") (change "Items!B2" nil "box") (change "Items!B4" nil "box")
+                 (change "Items!C3" "20" "25" "Items!B3")}
+               (set changes)))))
+    (testing "without one, edits are edits"
+      (let [{:keys [changes] :as found} (diff old (book (assoc rows 2 ["Toner" 80])))]
+        (is (= [(change "Items!A3" "Ink" "Toner") (change "Items!B3" "20" "80")] changes))
+        (is (not (contains? found :moves))))
+      (is (= [(change "Items!B5" "=SUM(B2:B4)" "60")] (:changes (diff old (book (assoc rows 4 ["Total" 60])))))
+          "a number in the place of a formula is one change"))))
+
+(deftest large-sheets-that-moved
+  (let [cells (fn [rows] (into {} (for [[y row] (map-indexed vector rows) [x value] (map-indexed vector row)]
+                                    [(str (char (+ 65 (long x))) (inc (long y))) value])))
+        rows (vec (for [y (range 2000)] [(str "Item " y) (mod (* 7919 (long y)) 1000) "9"]))
+        after (-> (subvec rows 0 1000) (conj ["New" 1 "9"] ["Newer" 2 "9"]) (into (subvec rows 1000)) (assoc 1500 ["Edited" 3 "9"]))
+        {:keys [moves changes]} (code/diff "l.xlsx" (workbook {"S" (cells rows)}) (workbook {"S" (cells after)})
+                                           {:readers [office/complete-reader]})]
+    (is (= [{:sheet "S" :inserted "1001:1002"}] moves))
+    (is (= 8 (count changes)))))
+
 (deftest a-reader-added-later-reads-its-files-in-all-of-history
   (with-repository
     (fn [at-once]
@@ -365,13 +440,13 @@
     (fn [conn]
       (doseq [[message files] story] (commit! conn message files))
       (code/index! conn both)
-      (let [loud (assoc office/reader :version 3
+      (let [loud (assoc office/reader :version 4
                         :read (fn [path bytes] (update ((:read office/reader) path bytes) :forms
                                                        (partial mapv #(update % :text str "!")))))]
         (is (= 4 (:commits (code/index! conn {:readers [code/clojure loud]}))))
         (is (= ["0.19!" "0.21!"] (map :after (take 2 (code/history @conn "b.xlsx#Assumptions!B1")))))
         (is (= "0.21!" (:text (first (code/definitions conn "c.xlsx#Assumptions!B1")))))
-        (is (= #{"clojure/1" "office/3"} (into #{} (map second) (:readers (index @conn)))))))))
+        (is (= #{"clojure/1" "office/4"} (into #{} (map second) (:readers (index @conn)))))))))
 
 (deftest an-index-from-before-readers
   (with-repository
@@ -418,7 +493,7 @@
             (is (= ["one" "three" "five" "six" "seven"] (map :message (code/history @in-one "a/x")))))
           (testing "and with a reader the index was not made with"
             (is (nil? (publish! in-one "eight" {"a.clj" (clj "(def x 8)")}
-                                {:readers [code/clojure (assoc office/reader :version 3)]}))))
+                                {:readers [code/clojure (assoc office/reader :version 4)]}))))
           (testing "nothing to commit"
             (is (nil? (publish! in-one "none" {} both)))))))))
 
