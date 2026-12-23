@@ -29,7 +29,8 @@
             [geschichte.git.store :as store]
             [geschichte.query :as query]
             [geschichte.repo :as repo])
-  (:import [java.util HashMap HashSet]))
+  (:import [java.math MathContext]
+           [java.util HashMap HashSet]))
 
 (defn- attribute [ident type & more]
   (into {:db/ident ident :db/valueType type :db/cardinality :db.cardinality/one} more))
@@ -102,7 +103,8 @@
   sets of strings: the names it `:defines` and `:uses`. A name should be unique
   in a repository, like \"namespace/name\" or \"path#section\".
 
-  For `diff`, a reader may return `:parts`, a map from what else is in the file
+  For `diff`, a form may have a `:result`, what the file says that it evaluates
+  to; it is no part of the form in the index. A reader may return `:parts`, a map from what else is in the file
   to a digest, and have a function `:touches?` of a used name and a set of
   defined ones, for names that stand for several, like a range of cells. When
   names are positions, like \"Sheet1!B5\", it may also have
@@ -583,6 +585,29 @@
           (filterv found forms)
           (recur fresh (into seen fresh) (remove (set users) left) (into found users)))))))
 
+(defn- same-result?
+  "Whether two results are the same up to the last digits of a number, in which
+  programs differ."
+  [a b]
+  (or (= a b)
+      (let [number (fn [text]
+                     (when (and text (re-matches #"-?[0-9.]{1,40}([eE][+-]?[0-9]{1,3})?" text))
+                       (try (.round (BigDecimal. ^String text) (MathContext. 14))
+                            (catch NumberFormatException _ nil))))
+            [a b] (map number [a b])]
+        (boolean (and a b (zero? (.compareTo ^BigDecimal a ^BigDecimal b)))))))
+
+(defn- changed-results
+  "The forms of the new version whose result differs, with both results."
+  [old-forms new-forms shown]
+  (let [before (into {} (comp (remove :gone) (filter :result) (map (juxt :defines identity))) old-forms)]
+    (vec (for [{:keys [defines result] :as form} new-forms
+               :let [old (before defines)]
+               :when (and (or result (and old (= (:kind old) (:kind form))))
+                          (not (same-result? (:result old) result)))]
+           (cond-> (assoc (shown form) :before (:result old) :after result)
+             (:was old) (assoc :was (:was old)))))))
+
 (defn diff
   "What differs between the bytes `before` and `after` of the file `path`,
   either of them nil when there is no file. Needs no repository. A map with
@@ -600,6 +625,10 @@
     :affected  forms of the new version that are the same but use what changed,
                such as formulas over an edited cell, as `:kind`, `:name`,
                `:defines` and `:text`
+    :results   formulas of the new version with another result than before, with
+               the one `:before` and `:after`, nil for none. These are results
+               that the program that saved a file has stored in it: nothing is
+               computed here, and some programs store none or leave old ones
     :parts     names of other things in the file that differ, if its reader
                tells, such as the styles of a document
     :errors    why a version could not be read (in full): the rest is then not
@@ -633,6 +662,7 @@
            shown (fn [form] (update (select-keys form [:kind :name :defines]) :defines (comp vec sort)))
            parts (for [part (distinct (mapcat (comp keys :parts) [old new]))
                        :when (not= (get-in old [:parts part]) (get-in new [:parts part]))] part)
+           results (changed-results old-forms (:forms new) shown)
            errors (cond-> {}
                     (:error old) (assoc :before (:error old))
                     (:error new) (assoc :after (:error new)))]
@@ -659,6 +689,7 @@
                                 found (into (set direct) (affected unchanged changed touches?))]
                             (into [] (comp (filter found) (map #(assoc (shown %) :text (:text %)))) unchanged))}
          moves (assoc :moves moves)
+         (seq results) (assoc :results results)
          (seq parts) (assoc :parts (vec (sort parts)))
          (seq errors) (assoc :errors errors))))))
 

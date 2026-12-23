@@ -231,7 +231,9 @@
            (:uses (found "Q1 2026!A6"))))
     (is (= #{"b.ods#Q1 2026!A6" "b.ods#Rate"} (:uses (found "Q1 2026!B6"))))
     (is (= #{"b.ods#Q1 2026!A6"} (:uses (found "Q1 2026!C6"))))
-    (is (= #{"b.ods#Assumptions!B1"} (:uses (found "Rate"))))))
+    (is (= #{"b.ods#Assumptions!B1"} (:uses (found "Rate"))))
+    (is (= "1" (:result (found "Q1 2026!A6"))))
+    (is (= [nil nil] (map :result [(found "Rate") (found "Assumptions!B1")])))))
 
 (deftest a-few-bytes-do-not-become-many-cells
   (let [sheet (fn [n] (open-document "spreadsheet"
@@ -284,6 +286,31 @@
                                [:errors :after])))
     (testing "nor is deep nesting a problem"
       (is (some? (error (budget 1 {:parts {"xl/sharedStrings.xml" (str "<sst><si>" (str/join (repeat 200000 "<r>")))}})))))))
+
+(deftest changed-results
+  (let [sheet (fn [cells] (workbook {"S" cells}))
+        result (fn [text value & [type]] [(str "<f>" text "</f>" (when value (str "<v>" value "</v>"))) type])
+        results (fn [before after]
+                  (mapv (juxt :name :was :before :after)
+                        (:results (code/diff "b.xlsx" before after {:readers [office/reader]}))))]
+    (testing "of an edited formula, and of one that only uses what changed"
+      (is (= [["S!A2" nil "2" "4"] ["S!A3" nil "3" "5"]]
+             (results (sheet {"A1" 1 "A2" (result "A1*2" 2) "A3" (result "A2+1" 3) "A4" (result "7" 7)})
+                      (sheet {"A1" 2 "A2" (result "A1+2" 4) "A3" (result "A2+1" 5) "A4" (result "7" 7)})))))
+    (testing "the last digits differ between programs"
+      (is (= [["S!A2" nil "0.3" "0.3001"]]
+             (results (sheet {"A1" (result "0.1+0.2" "0.30000000000000004") "A2" (result "B1" "0.3") "A3" (result "B2" "1E3")})
+                      (sheet {"A1" (result "0.1+0.2" "0.3") "A2" (result "B1" "0.3001") "A3" (result "B2" "1000")})))))
+    (testing "a program that does not compute stores none"
+      (is (= [["S!A1" nil "2" nil]]
+             (results (sheet {"A1" (result "1+1" 2)}) (sheet {"A1" (result "1+1" nil)})))))
+    (testing "a formula that moved is the same one, and a new one had no result"
+      (is (= [["S!A3" "S!A2" "2" "3"] ["S!B1" nil nil "9"]]
+             (sort (results (sheet {"A1" 1 "A2" (result "A1*2" 2) "A9" 5 "A8" 8})
+                            (sheet {"A1" 1 "A2" 4 "A3" (result "A1*2" 3) "A10" 5 "A9" 8 "B1" (result "9" 9)}))))))
+    (testing "the index does not depend on them"
+      (is (= (mapv #(dissoc % :result) (:forms (read-file "b.xlsx" (sheet {"A1" (result "1+1" 2)}))))
+             (:forms (read-file "b.xlsx" (sheet {"A1" (result "1+1" nil)}))))))))
 
 (deftest reviewing-a-change
   (testing "an edited cell with the formulas over it"
