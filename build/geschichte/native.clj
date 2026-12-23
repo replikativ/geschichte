@@ -19,6 +19,8 @@
     'geschichte.code.markdown
     'geschichte.code.office
     'geschichte.code.pdf
+    'geschichte.code.python
+    'geschichte.code.tree-sitter
     'geschichte.markdown
     'geschichte.markdown.math
     'geschichte.yggdrasil})
