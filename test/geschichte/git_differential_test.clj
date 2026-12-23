@@ -612,6 +612,47 @@
             (state)
             (is (= " M keep\n?? other\n" (:output (both "status" "--porcelain"))))))))))
 
+(deftest checkout-next-to-local-changes-oracle
+  (with-both
+    (fn [{:keys [both quietly same-files roots] :as run}]
+      (diverge! run
+                {"f" "f\n" "gone" "g\n" "keep" "k\n"}
+                {"ours" "o\n"}
+                {"f" "F\n" "gone" nil "new" "n\n"})
+      (let [state (fn []
+                    (both "status" "--porcelain" "-uall")
+                    (both "ls-files" "-s")
+                    (both "symbolic-ref" "HEAD")
+                    (both "for-each-ref" "--format=%(refname)")
+                    (same-files))]
+        (testing "what the checkout writes is refused"
+          (doseq [changes [{"f" "mine\n"} {"gone" "mine\n"} {"new" "n\n"} {"ours" "mine\n"}]
+                  args [["checkout" "feature"] ["switch" "feature"]
+                        ["checkout" "-b" "another" "feature"]]]
+            (write-files! roots changes)
+            (is (= 1 (apply quietly args)) (pr-str changes args))
+            (state)
+            (quietly "reset" "-q" "--hard")
+            (quietly "clean" "-f" "-d")))
+        (testing "other changes are taken along and back"
+          (write-files! roots {"keep" "mine\n" "added" "a\n" "f" nil})
+          (quietly "add" "added")
+          (write-files! roots {"other" "u\n"})
+          (doseq [branch ["feature" "feature" "main"]]
+            (is (= 0 (quietly "checkout" branch)))
+            (state)))
+        (testing "a new branch at HEAD keeps everything"
+          (write-files! roots {"f" "mine\n"})
+          (is (= 0 (quietly "checkout" "-b" "topic")))
+          (state))
+        (testing "a pending merge is not dropped"
+          (quietly "reset" "-q" "--hard")
+          (quietly "merge" "--no-commit" "feature")
+          (is (= 128 (quietly "switch" "main")))
+          (state)
+          (both "merge" "--abort")
+          (state))))))
+
 (deftest unsupported-merge-control-changes-nothing
   (with-both
     (fn [{:keys [both same-files] :as run}]

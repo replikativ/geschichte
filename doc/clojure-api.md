@@ -360,7 +360,8 @@ three versions to compare or combine. `commit!` and `checkout!` refuse with
 A merge can start next to unstaged changes and untracked files. It refuses with
 `::repo/local-changes` if it would overwrite one, or if anything is staged; the
 paths are in `:local`, `:untracked` and `:directories`. `repo/fast-forward!` moves
-to a descendant of HEAD in the same way and also keeps staged changes.
+to a descendant of HEAD in the same way and also keeps staged changes, and so does
+`repo/checkout!` when it switches branches.
 
 `repo/abort-merge!` goes back to HEAD, keeps changes to files the merge did not
 touch, and refuses if it would lose an edit to a staged file.
@@ -371,13 +372,13 @@ touch, and refuses if it would lose an edit to a staged file.
 changing the workspace; `:mixed` clears merge intent and resets the index while
 preserving the worktree; `:hard` additionally resets the tracked worktree.
 Both also forget unmerged paths.
-A successful `repo/checkout!` clears merge intent in the same transaction as
-the checkout, including forced checkout of the current branch. Existing
-dirty-checkout restrictions remain; refused operations preserve the complete
+`repo/checkout!` refuses while a merge is pending, as `git switch` does. With
+`:force?` it clears merge intent in the same transaction as the checkout,
+including that of the current branch. Refused operations preserve the complete
 workspace and pending merge. Subsequent ordinary commits therefore use only
 their current HEAD as parent, rather than inheriting a cancelled merge parent.
 
-## Bounded JVM merge planning
+## Bounded merge planning
 
 `geschichte.merge/plan` accepts `:merge-budget`, a shared operation created by
 `geschichte.budget/create`. Start with `merge/recommended-budget-policy` and
@@ -391,5 +392,5 @@ partial preparation, cancellation and the initial Node stream limitation.
 ## Async portability
 
 JVM calls return direct values. Effectful CLJS calls return partial-CPS awaitable
-values where Datahike/Konserve are asynchronous; pure query, diff, portable tree-merge planning,
-Git object, and protocol operations remain synchronous.
+values where Datahike/Konserve are asynchronous; pure query, diff, tree-merge planning over
+given trees (`geschichte.merge.core`), Git object, and protocol operations remain synchronous.

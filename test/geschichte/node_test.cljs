@@ -15,6 +15,7 @@
             [geschichte.git-pkt-line-test]
             [geschichte.git-wire-test]
             [geschichte.merge-core-test]
+            [geschichte.merge-node-test]
             [geschichte.merge.whitespace-test]
             [geschichte.merge.overlap-test]
             [geschichte.strict-utf8-test]
@@ -47,6 +48,7 @@
                   'geschichte.git-pkt-line-test
                   'geschichte.git-wire-test
                   'geschichte.merge-core-test
+                  'geschichte.merge-node-test
                   'geschichte.merge.whitespace-test
                   'geschichte.merge.overlap-test
                   'geschichte.strict-utf8-test

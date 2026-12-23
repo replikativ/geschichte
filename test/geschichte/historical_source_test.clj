@@ -40,7 +40,7 @@
     (fn [{:keys [conn]}]
       (repo/write! conn "tip.txt" (bytes/utf8 "dirty\n"))
       (let [before (fixture/state conn)]
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"overwrite" (repo/checkout! conn "archive")))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"overwritten" (repo/checkout! conn "archive")))
         (is (= before (fixture/state conn)))))))
 
 (deftest selected-historical-publication-and-advance-use-snapshot-closure

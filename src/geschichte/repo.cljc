@@ -822,22 +822,6 @@
                :where [?e ?attr ?path]]
              db attr (vec paths))))
 
-(defn- materialize-tx [tree]
-  (path-tree/assert-valid! tree)
-  (vec
-   (mapcat
-    (fn [[path {:keys [content size mode]}]]
-      [{:geschichte.work/path path
-        :geschichte.work/content [:geschichte.content/id content]
-        :geschichte.work/size size
-        :geschichte.work/mode mode}
-       {:geschichte.stage/path path
-        :geschichte.stage/state :present
-        :geschichte.stage/content [:geschichte.content/id content]
-        :geschichte.stage/size size
-        :geschichte.stage/mode mode}])
-    tree)))
-
 (defn- work-entry-tx [path {:keys [content size mode]}]
   {:geschichte.work/path path
    :geschichte.work/content [:geschichte.content/id content]
@@ -950,6 +934,73 @@
       (await (transact-data conn tx-data))
       (:geschichte.commit/id commit)))))
 
+(defn- replace-tree-tx
+  "Turn the entries `before` into `after`, touching only what differs."
+  [db attribute entry-tx before after]
+  (let [paths (filter #(not= (get before %) (get after %))
+                      (set/union (set (keys before)) (set (keys after))))]
+    (into (retract-paths-tx db attribute paths)
+          (keep (fn [path] (when-let [entry (get after path)] (entry-tx path entry))))
+          paths)))
+
+;; ---------------------------------------------------------------------------
+;; Local changes next to a merge or checkout
+
+(defn- refuse-overwrite!
+  "Throw what Git says if `action`, \"merge\" or \"checkout\", would overwrite
+   these paths."
+  [action {:keys [local untracked directories] :as paths}]
+  (when (some seq (vals paths))
+    (let [before-you (if (= "checkout" action) "switch branches." "merge.")
+          listed (fn [before paths after]
+                   (when (seq paths)
+                     (str before (apply str (map #(str "\n\t" %) paths)) after)))]
+      (throw (ex-info
+              (str/join
+               "\n"
+               (keep identity
+                     [(listed (str "Your local changes to the following files would be overwritten by " action ":")
+                              local (str "\nPlease commit your changes or stash them before you " before-you))
+                      (listed (str "The following untracked working tree files would be overwritten by " action ":")
+                              untracked (str "\nPlease move or remove them before you " before-you))
+                      (listed "Updating the following directories would lose untracked files in them:"
+                              directories nil)]))
+              (into {:type ::local-changes}
+                    (map (fn [[kind paths]] [kind (vec paths)])) paths))))))
+
+(defn- carry-local-changes
+  "The `:index` and `:work` files after going from the tree `head` to `target`.
+   As in Git, only the paths that differ between the two are written, and local
+   changes to all others stay. A path that is written must have no local
+   changes, except that the index may have the target's version already and
+   that the file may be missing from the worktree."
+  [action head target index work]
+  (let [touched (changed-paths head target)
+        written (clojure.core/remove #(and (contains? target %) (= (get index %) (get target %))) touched)
+        local? (fn [path]
+                 (let [staged (get index path)
+                       file (get work path)]
+                   (or (and (not= staged (get head path))
+                            (or staged (contains? target path)))
+                       (and staged file (not= staged file)))))
+        {local true unchanged false} (group-by (comp boolean local?) written)
+        untracked (filter #(and (contains? work %) (not (contains? index %))) unchanged)
+        replace-paths (fn [files paths]
+                        (merge (apply dissoc files paths) (select-keys target paths)))
+        index-after (replace-paths index touched)
+        work-after (replace-paths work written)
+        written? (set written)
+        ;; What the target has is consistent, so one of the two is a local file.
+        in-the-way (distinct (mapcat (comp path-tree/prefix-conflicts keys)
+                                     [index-after work-after]))
+        {directories true files false} (group-by (comp boolean written? first) in-the-way)
+        files (group-by #(contains? index %) (map first files))]
+    (refuse-overwrite! action
+                       {:local (sort (distinct (concat local (get files true))))
+                        :untracked (sort (distinct (concat untracked (get files false))))
+                        :directories (sort (distinct (map first directories)))})
+    {:index index-after :work work-after}))
+
 (defn- write-files!
   "Write `[path entry]` pairs to the worktree in bounded batches."
   [conn files]
@@ -1009,9 +1060,13 @@
      (d/commit-id @conn))))
 
 (defn checkout!
-  "Switch logical branches and materialize the selected committed tree.
-   A successful checkout cancels any pending merge in the same transaction;
-   refused checkouts preserve it. Existing dirty-state checks still apply."
+  "Switch to the branch `name` and update the index and the worktree as Git
+   does: local changes, staged or not, and untracked files stay. If the switch
+   would overwrite one of them, this throws `::local-changes` with the paths in
+   `:local`, `:untracked` and `:directories` and changes nothing.
+
+   While a merge is pending it is refused, as `git switch` does. `:force?`
+   discards the merge and all changes to tracked files."
   ([conn name] (checkout! conn name {}))
   ([conn name {:keys [force?]}]
    (platform-async
@@ -1020,40 +1075,33 @@
                  (str "refs/heads/" name))
           ref (or (ref-entity @conn name)
                   (throw (ex-info "Unknown ref" {:ref name})))
-          current-status (await (status conn))
-          _ (when (and (not force?) (seq (:unmerged current-status)))
+          open (keys (query/unmerged @conn))
+          _ (when (and (not force?) (seq open))
               (throw (ex-info "you need to resolve your current index first"
-                              {:type ::unmerged-files :paths (:unmerged current-status)})))
-          commit (:geschichte.ref/target ref)
-          view (await (source-view conn (or commit :empty)))
+                              {:type ::unmerged-files :paths (vec (sort open))})))
+          _ (when (and (not force?) (merge-parent conn))
+              (throw (ex-info "cannot switch branch while merging" {:type ::pending-merge})))
+          view (await (source-view conn (or (:geschichte.ref/target ref) :empty)))
           tree (:tree view)
-          conflicting-untracked
-          (set/intersection (set (:untracked current-status))
-                            (set (keys tree)))]
-      (when (and (not force?)
-                 (or (seq (:staged current-status))
-                     (seq (:unstaged current-status))
-                     (seq conflicting-untracked)))
-        (throw (ex-info "Checkout would overwrite local changes"
-                        {:status current-status
-                         :conflicting-untracked conflicting-untracked})))
-      (let [tracked-paths (set/union (set (keys (query/stage @conn)))
-                                     (set (keys tree)))
-            _ (validate-worktree! @conn
-                                  (merge (apply dissoc (query/worktree @conn) tracked-paths) tree))
-            tx-data
-            (into (into (retract-paths-tx @conn :geschichte.work/path
-                                          tracked-paths)
-                        (retract-entities-tx @conn :geschichte.stage/path))
-                  (concat
-                   (materialize-tx tree)
-                   [{:geschichte.repo/id
-                     (:geschichte.repo/id (query/repository @conn))
-                     :geschichte.repo/head name}]
-                   (end-merge-tx @conn)))]
-        (await (ensure-tree-content! conn tree (fn [_ _] (:db view))))
-        (await (transact-data conn tx-data))
-        name)))))
+          head (when-not force? (await (head-map conn)))
+          db @conn
+          index (stage-map db)
+          work (query/worktree db)
+          after (if force?
+                  {:index tree
+                   :work (merge (apply dissoc work (concat (keys (query/stage db)) (keys tree))) tree)}
+                  (carry-local-changes "checkout" head tree index work))]
+      (validate-worktree! db (:work after))
+      (await (ensure-tree-content! conn tree (fn [_ _] (:db view))))
+      (await
+       (transact-data
+        conn
+        (-> [{:geschichte.repo/id (:geschichte.repo/id (query/repository db))
+              :geschichte.repo/head name}]
+            (into (replace-tree-tx db :geschichte.stage/path stage-entry-tx index (:index after)))
+            (into (replace-tree-tx db :geschichte.work/path work-entry-tx work (:work after)))
+            (into (end-merge-tx db)))))
+      name))))
 
 (defn delete-branch!
   "Delete a logical branch. Without `:force?`, its target must be the current
@@ -1134,6 +1182,14 @@
       (or (= ours theirs) (= theirs base)) ours
       (= ours base) theirs)))
 
+(defn- utf8-text
+  "The text in `value`, or nil if it is not UTF-8 or contains a NUL."
+  [value]
+  (let [text (try (bytes/decode-utf8-strict value)
+                  (catch #?(:clj Exception :cljs :default) _ nil))]
+    (when-not (or (nil? text) (str/includes? text "\u0000"))
+      text)))
+
 (defn content-merger
   "A `:resolve-content` fn for `merge.core/plan-trees`, bound to `conn`.
 
@@ -1154,59 +1210,50 @@
   Optional :read-dbs supplies [base ours theirs] immutable content views; :read-db
   supplies one shared view. Readers use these views even without a budget.
 
-  JVM-shaped: it reads and writes synchronously, which is why it lives here
-  rather than in the portable planner."
+  In ClojureScript the fn returns a partial-cps computation, which `plan-trees`
+  cannot wait for; see there."
   ([conn] (content-merger conn nil))
   ([conn {:keys [max-bytes merge-budget read-db read-dbs] :or {max-bytes max-merge-bytes}}]
    (when (and (some? read-dbs) (not (and (vector? read-dbs) (= 3 (count read-dbs)) (every? some? read-dbs))))
      (throw (ex-info "Content merge requires three immutable source views" {})))
    (fn [_path base ours theirs]
-     (let [entries [base ours theirs]
-           mode (apply merged-mode (map :mode entries))]
-       (cond
-         (nil? mode) nil
-         (= (:content base) (:content ours)) (assoc theirs :mode mode)
-         (contains? #{(:content base) (:content ours)} (:content theirs)) (assoc ours :mode mode)
+     (platform-async
+      (let [entries [base ours theirs]
+            mode (apply merged-mode (map :mode entries))]
+        (cond
+          (nil? mode) nil
+          (= (:content base) (:content ours)) (assoc theirs :mode mode)
+          (contains? #{(:content base) (:content ours)} (:content theirs)) (assoc ours :mode mode)
 
-         (every? #(and (= regular-file (file-type (:mode %)))
-                       (<= (or (:size %) 0) max-bytes)) entries)
-         (let [texts (mapv (fn [{:keys [content]} source]
-                             (try
-                               (let [reader (if source (atom source) conn)
-                                     bs (content/read-by-id reader content (when merge-budget {:merge-budget merge-budget :read-db source}))
-                                     s (when bs (bytes/decode-utf8-strict bs))]
-                                 (when (and s (not (str/includes? s "\u0000")))
-                                   s))
-                               (catch #?(:clj Exception :cljs :default) error
-                                 (if (budget/failure? error) (throw error) nil))))
-                           entries (or read-dbs (repeat read-db)))]
-           (when (every? some? texts)
-             (let [[b o t] texts
-                   {:keys [clean? text]} (text/merge-text b o t {:merge-budget merge-budget})]
-               (when clean?
-                 (let [value (bytes/utf8 text)
-                       ;; store the merged bytes and take their id; no metadata
-                       ;; to transact, the tree entry below IS the reference
-                       _ (budget/check! merge-budget)
-                       id (content/transact-content! conn value nil (constantly []))
-                       _ (budget/check! merge-budget)]
-                   {:content id
-                    ;; LONG, explicitly. `:geschichte.work/size` is
-                    ;; `:db.type/long` and datahike checks the class, so an
-                    ;; Integer here transacts fine into a plan and then throws
-                    ;; the moment that plan is APPLIED — which is why the
-                    ;; planning tests did not catch it and the adapter's
-                    ;; merge test did.
-                    :size (long (bytes/length value))
-                    :mode mode}))))))))))
-
-(defn- utf8-text
-  "The text in `value`, or nil if it is not UTF-8 or contains a NUL."
-  [value]
-  (let [text (try (bytes/decode-utf8-strict value)
-                  (catch #?(:clj Exception :cljs :default) _ nil))]
-    (when-not (or (nil? text) (str/includes? text "\u0000"))
-      text)))
+          (every? #(and (= regular-file (file-type (:mode %)))
+                        (<= (or (:size %) 0) max-bytes)) entries)
+          (let [texts (volatile! [])]
+            (doseq [[{:keys [content]} source] (map vector entries (or read-dbs (repeat read-db)))]
+              (let [value (try
+                            (await (content/read-by-id (if source (atom source) conn) content
+                                                       (when merge-budget {:merge-budget merge-budget :read-db source})))
+                            (catch #?(:clj Exception :cljs :default) error
+                              (if (budget/failure? error) (throw error) nil)))]
+                (vswap! texts conj (when value (utf8-text value)))))
+            (when (every? some? @texts)
+              (let [[b o t] @texts
+                    {:keys [clean? text]} (text/merge-text b o t {:merge-budget merge-budget})]
+                (when clean?
+                  (let [value (bytes/utf8 text)
+                        ;; store the merged bytes and take their id; no metadata
+                        ;; to transact, the tree entry below IS the reference
+                        _ (budget/check! merge-budget)
+                        id (await (content/transact-content! conn value nil (constantly [])))
+                        _ (budget/check! merge-budget)]
+                    {:content id
+                     ;; LONG, explicitly. `:geschichte.work/size` is
+                     ;; `:db.type/long` and datahike checks the class, so an
+                     ;; Integer here transacts fine into a plan and then throws
+                     ;; the moment that plan is APPLIED — which is why the
+                     ;; planning tests did not catch it and the adapter's
+                     ;; merge test did.
+                     :size (long (bytes/length value))
+                     :mode mode})))))))))))
 
 (defn- merge-text
   "The content of `entry` as text, or nil if it is binary or too large."
@@ -1281,70 +1328,6 @@
             files
             (distinct (map first (path-tree/prefix-conflicts (keys files)))))))
 
-(defn- replace-tree-tx
-  "Turn the entries `before` into `after`, touching only what differs."
-  [db attribute entry-tx before after]
-  (let [paths (filter #(not= (get before %) (get after %))
-                      (set/union (set (keys before)) (set (keys after))))]
-    (into (retract-paths-tx db attribute paths)
-          (keep (fn [path] (when-let [entry (get after path)] (entry-tx path entry))))
-          paths)))
-
-;; ---------------------------------------------------------------------------
-;; Local changes next to a merge
-
-(defn- refuse-overwrite!
-  "Throw what Git says if a merge would overwrite these paths."
-  [{:keys [local untracked directories] :as paths}]
-  (when (some seq (vals paths))
-    (let [listed (fn [before paths after]
-                   (when (seq paths)
-                     (str before (apply str (map #(str "\n\t" %) paths)) after)))]
-      (throw (ex-info
-              (str/join
-               "\n"
-               (keep identity
-                     [(listed "Your local changes to the following files would be overwritten by merge:"
-                              local "\nPlease commit your changes or stash them before you merge.")
-                      (listed "The following untracked working tree files would be overwritten by merge:"
-                              untracked "\nPlease move or remove them before you merge.")
-                      (listed "Updating the following directories would lose untracked files in them:"
-                              directories nil)]))
-              (into {:type ::local-changes}
-                    (map (fn [[kind paths]] [kind (vec paths)])) paths))))))
-
-(defn- carry-local-changes
-  "The `:index` and `:work` files after going from the tree `head` to `target`.
-   As in Git, only the paths that differ between the two are written, and local
-   changes to all others stay. A path that is written must have no local
-   changes, except that the index may have the target's version already and
-   that the file may be missing from the worktree."
-  [head target index work]
-  (let [touched (changed-paths head target)
-        written (clojure.core/remove #(and (contains? target %) (= (get index %) (get target %))) touched)
-        local? (fn [path]
-                 (let [staged (get index path)
-                       file (get work path)]
-                   (or (and (not= staged (get head path))
-                            (or staged (contains? target path)))
-                       (and staged file (not= staged file)))))
-        {local true unchanged false} (group-by (comp boolean local?) written)
-        untracked (filter #(and (contains? work %) (not (contains? index %))) unchanged)
-        replace-paths (fn [files paths]
-                        (merge (apply dissoc files paths) (select-keys target paths)))
-        index-after (replace-paths index touched)
-        work-after (replace-paths work written)
-        written? (set written)
-        ;; What the target has is consistent, so one of the two is a local file.
-        in-the-way (distinct (mapcat (comp path-tree/prefix-conflicts keys)
-                                     [index-after work-after]))
-        {directories true files false} (group-by (comp boolean written? first) in-the-way)
-        files (group-by #(contains? index %) (map first files))]
-    (refuse-overwrite! {:local (sort (distinct (concat local (get files true))))
-                        :untracked (sort (distinct (concat untracked (get files false))))
-                        :directories (sort (distinct (map first directories)))})
-    {:index index-after :work work-after}))
-
 (defn fast-forward!
   "Move the current ref to `commit`, a descendant of HEAD, and update the index
    and the worktree as `git merge --ff-only` does: local changes, staged or not,
@@ -1366,7 +1349,7 @@
          db @conn
          index (stage-map db)
          work (query/worktree db)
-         after (carry-local-changes head (:tree view) index work)]
+         after (carry-local-changes "merge" head (:tree view) index work)]
      (validate-worktree! db (:work after))
      (await (ensure-tree-content! conn (:tree view) (fn [_ _] (:db view))))
      (await
@@ -1428,7 +1411,7 @@
                                      :geschichte.commit/id)})))
     (when (merge-parent conn)
       (throw (ex-info "Another merge is pending" {:type ::pending-merge})))
-    (refuse-overwrite! {:local (changed-paths (await (head-map conn)) (stage-map @conn))})
+    (refuse-overwrite! "merge" {:local (changed-paths (await (head-map conn)) (stage-map @conn))})
     (let [labels (merge {:ours "HEAD" :theirs (str theirs)} labels)
           files (volatile! (into {} (map (fn [[path entry]] [path {:entry entry}])) tree))]
       (when-not clean?
@@ -1457,7 +1440,7 @@
             files @files
             staged (stage-map db)
             {:keys [work]} (carry-local-changes
-                            staged
+                            "merge" staged
                             (into {} (map (fn [[path file]] [path (:entry file)])) files)
                             staged (query/worktree db))
             open (into (sorted-map) (filter #(:sides (val %))) files)
