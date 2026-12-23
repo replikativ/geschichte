@@ -237,6 +237,101 @@
       (is (thrown? Exception (repo/prepare-commit conn {:message "Amend" :amend? true})))
       (finally (cleanup f)))))
 
+(defn- states [conn]
+  {:head (into {} (repo/tree conn :head)) :index (into {} (repo/index-tree conn))
+   :work (into {} (repo/worktree conn))})
+
+(defn- failure [f] (try (f) nil (catch Exception error (:type (ex-data error)))))
+
+(deftest files-are-committed-in-one-step
+  (let [{:keys [conn] :as f} (fixture)]
+    (try
+      (repo/init! conn)
+      (let [one (repo/commit-files! conn {"a.md" (->bytes "one") "/docs/b.md" (->bytes "b")}
+                                    {:message "One" :author "Ada" :basis nil})]
+        (is (= "refs/heads/main" (:geschichte.ref/name one)))
+        (is (:clean? (repo/status conn)))
+        (is (= ["a.md" "docs/b.md"] (keys (repo/tree conn :head))))
+        (testing "only the named files change, in two transactions"
+          (repo/write! conn "draft.txt" (->bytes "local"))
+          (d/transact conn [{:geschichte.work/path "a.md" :geschichte.work/mode 33261}])
+          (repo/stage! conn ["a.md"])
+          (repo/write! conn "docs/b.md" (->bytes "local edit"))
+          (let [before (:max-tx @conn)
+                two (repo/commit-files! conn {"a.md" (->bytes "two") "c.md" (->bytes "two") "gone.md" nil}
+                                        {:message "Two" :basis (:geschichte.commit/id one)})]
+            (is (= 2 (- (:max-tx @conn) before)))
+            (is (= [[:geschichte.commit/id (:geschichte.commit/id one)]] (:geschichte.commit/parents two)))
+            (is (= "two" (text (repo/read-at conn (:geschichte.commit/id two) "a.md"))
+                   (text (repo/read-at conn (:geschichte.commit/id two) "c.md"))))
+            (is (= "b" (text (repo/read-at conn (:geschichte.commit/id two) "docs/b.md"))))
+            (is (= 33261 (get-in (repo/tree conn :head) ["a.md" :mode])) "The mode stays")
+            (is (= {:staged [] :unstaged ["docs/b.md"] :untracked ["draft.txt"]}
+                   (select-keys (repo/status conn) [:staged :unstaged :untracked])))))
+        (testing "nothing to commit"
+          (let [before (:max-tx @conn)]
+            (is (nil? (repo/commit-files! conn {"a.md" (->bytes "two") "gone.md" nil} {:message "Same"})))
+            (is (= before (:max-tx @conn)))))
+        (testing "a file becomes a directory"
+          (repo/commit-files! conn {"a.md" nil "a.md/x" (->bytes "x")} {:message "Three"})
+          (is (= ["a.md/x" "c.md" "docs/b.md"] (keys (repo/tree conn :head))))
+          (is (nil? (repo/read conn "a.md"))))
+        (testing "refusals write nothing"
+          (let [before @conn]
+            (is (= ::repo/stale-basis (failure #(repo/commit-files! conn {"a" (->bytes "x")} {:message "m" :basis nil}))))
+            (is (= :geschichte.tree/path-conflict
+                   (failure #(repo/commit-files! conn {"c.md/y" (->bytes "x")} {:message "m"}))))
+            (is (= ::repo/invalid-preparation (failure #(repo/commit-files! conn {"a" (->bytes "x")} {:message " "}))))
+            (is (thrown? Exception (repo/commit-files! conn {"n" (->bytes "x") "/n" nil} {:message "m"})))
+            (is (= before @conn)))
+          (repo/stage! conn ["draft.txt"])
+          (is (= ::repo/staged-changes (failure #(repo/commit-files! conn {"c.md" (->bytes "x")} {:message "m"}))))
+          (is (repo/commit-files! conn {"c.md" (->bytes "x") "draft.txt" (->bytes "x")} {:message "m"}))))
+      (finally (cleanup f)))))
+
+(deftest an-interrupted-commit-of-files-leaves-nothing-behind
+  (let [{:keys [conn] :as f} (fixture)]
+    (try
+      (repo/init! conn)
+      (let [opts {:message "m" :discard-changes? true}]
+        ;; Also before the first commit.
+        (repo/prepare-files conn {"lost" (->bytes "1")} opts)
+        (repo/commit-files! conn {"a" (->bytes "a") "b" (->bytes "b")} opts)
+        (is (= ["a" "b"] (keys (repo/tree conn :head))))
+        (repo/prepare-files conn {"a" (->bytes "2") "b" nil "new" (->bytes "2")} opts)
+        (repo/write! conn "untracked" (->bytes "3"))
+        (let [before (:max-tx @conn)]
+          (repo/commit-files! conn {"c" (->bytes "c")} opts)
+          (is (= 2 (- (:max-tx @conn) before))))
+        (is (:clean? (repo/status conn)))
+        (is (= {"a" "a" "b" "b" "c" "c"}
+               (into {} (map (fn [path] [path (text (repo/read conn path))])) (repo/files conn))))
+        (testing "another transaction in between refuses the plan"
+          (let [plan (repo/prepare-files conn {"a" (->bytes "4")} opts)]
+            (repo/set-config! conn "x" "y")
+            (is (thrown? Exception (d/transact conn [[:db.fn/call repo/prepared-commit-tx plan]]))))))
+      (finally (cleanup f)))))
+
+(deftest files-committed-in-one-step-are-as-if-staged-and-committed
+  (let [one (fixture) steps (fixture) random (java.util.Random. 7)
+        pick #(nth % (.nextInt random (count %)))]
+    (try
+      (doseq [{:keys [conn]} [one steps]] (repo/init! conn))
+      (dotimes [n 60]
+        (let [files (into {} (for [_ (range (inc (.nextInt random 4)))]
+                               [(pick ["a" "b" "d/a" "d/b" "e"])
+                                (when (pos? (.nextInt random 3)) (->bytes (str (.nextInt random 5))))]))
+              commit (repo/commit-files! (:conn one) files {:message (str n)})
+              conn (:conn steps)]
+          (doseq [[path value] files] (if value (repo/write! conn path value) (repo/remove! conn path)))
+          (repo/stage! conn (keys files))
+          (when-not (:clean? (repo/status conn)) (repo/commit! conn {:message (str n)}))
+          (is (= (states (:conn one)) (states conn)))
+          (is (= (some? commit) (= (str n) (:geschichte.commit/message (first (repo/log conn))))))))
+      (is (= (map :geschichte.commit/message (repo/log (:conn one)))
+             (map :geschichte.commit/message (repo/log (:conn steps)))))
+      (finally (cleanup one) (cleanup steps)))))
+
 (deftest branches-checkout-and-deletion
   (let [{:keys [conn] :as f} (fixture)]
     (try

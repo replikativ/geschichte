@@ -138,23 +138,31 @@
   "Current staging-index metadata, retaining explicit deletion states."
   ([db] (stage db nil))
   ([db opts]
-   (view '[:find (pull ?entry [:geschichte.stage/path
-                               :geschichte.stage/state
-                               :geschichte.stage/size
-                               :geschichte.stage/mode
-                               {:geschichte.stage/content
-                                [:geschichte.content/id]}])
-           :where [?entry :geschichte.stage/path]]
-         [db] opts
-         (fn [rows] (into (sorted-map)
-                          (map (fn [[entry]]
-                                 [(:geschichte.stage/path entry)
-                                  {:state (:geschichte.stage/state entry)
-                                   :content (get-in entry [:geschichte.stage/content
-                                                           :geschichte.content/id])
-                                   :size (:geschichte.stage/size entry)
-                                   :mode (:geschichte.stage/mode entry)}]))
-                          rows)))))
+   ;; Joins, since a `pull` per entry takes many times as long. Deleted entries
+   ;; have no content, size or mode, so only the first query finds them.
+   (let [states (view '[:find ?path ?state
+                        :where
+                        [?entry :geschichte.stage/path ?path]
+                        [?entry :geschichte.stage/state ?state]]
+                      [db] opts)
+         contents (view '[:find ?path ?content-id ?size ?mode
+                          :where
+                          [?entry :geschichte.stage/path ?path]
+                          [?entry :geschichte.stage/content ?content]
+                          [?content :geschichte.content/id ?content-id]
+                          [?entry :geschichte.stage/size ?size]
+                          [?entry :geschichte.stage/mode ?mode]]
+                        [db] opts)
+         combine (fn [states contents]
+                   (let [contents (into {} (map (juxt first identity)) contents)]
+                     (into (sorted-map)
+                           (map (fn [[path state]]
+                                  (let [[_ content size mode] (get contents path)]
+                                    [path {:state state :content content :size size :mode mode}])))
+                           states)))]
+     (if (false? (:sync? opts))
+       (async (combine (await states) (await contents)))
+       (combine states contents)))))
 
 (defn unmerged
   "The paths a pending merge could not settle, `{path {:base :ours :theirs}}`

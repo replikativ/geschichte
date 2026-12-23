@@ -304,6 +304,28 @@ token must be a UUID; unknown options and malformed tokens refuse with
 accepted. This precondition does not confer authority, retain history, or replace
 the host's store/room identity and lifetime checks.
 
+## Committing files in one step
+
+`commit-files!` commits a map from paths to their new bytes, nil to delete a
+file. Nothing else has to be written or staged before:
+
+```clojure
+(repo/commit-files! conn {"brief.md" bytes, "old.md" nil}
+                    {:message "Update the brief" :author "Ada"
+                     :basis head-id})   ; optional: refuse if the branch moved on
+```
+
+It returns the commit, or nil if nothing changes. Local changes to other files
+stay in the working tree. Changes to other files in the index are refused, since
+they would be committed too. On the JVM it takes two transactions, however many
+files there are.
+
+`prepare-files` does all but the last transaction and returns the plan that
+`prepared-commit-tx` takes, so an application can publish its own data with the
+commit, as below. If it stops in between, the files are left staged. An
+application whose repository serves only such commits passes
+`:discard-changes? true`, by which the next one undoes what is left.
+
 ## Atomic publication with application receipts
 
 `prepare-commit` captures one immutable repository DB after staging. It returns
