@@ -1134,6 +1134,14 @@
       (or (= ours theirs) (= theirs base)) ours
       (= ours base) theirs)))
 
+(defn- utf8-text
+  "The text in `value`, or nil if it is not UTF-8 or contains a NUL."
+  [value]
+  (let [text (try (bytes/decode-utf8-strict value)
+                  (catch #?(:clj Exception :cljs :default) _ nil))]
+    (when-not (or (nil? text) (str/includes? text "\u0000"))
+      text)))
+
 (defn content-merger
   "A `:resolve-content` fn for `merge.core/plan-trees`, bound to `conn`.
 
@@ -1154,59 +1162,50 @@
   Optional :read-dbs supplies [base ours theirs] immutable content views; :read-db
   supplies one shared view. Readers use these views even without a budget.
 
-  JVM-shaped: it reads and writes synchronously, which is why it lives here
-  rather than in the portable planner."
+  In ClojureScript the fn returns a partial-cps computation, which `plan-trees`
+  cannot wait for; see there."
   ([conn] (content-merger conn nil))
   ([conn {:keys [max-bytes merge-budget read-db read-dbs] :or {max-bytes max-merge-bytes}}]
    (when (and (some? read-dbs) (not (and (vector? read-dbs) (= 3 (count read-dbs)) (every? some? read-dbs))))
      (throw (ex-info "Content merge requires three immutable source views" {})))
    (fn [_path base ours theirs]
-     (let [entries [base ours theirs]
-           mode (apply merged-mode (map :mode entries))]
-       (cond
-         (nil? mode) nil
-         (= (:content base) (:content ours)) (assoc theirs :mode mode)
-         (contains? #{(:content base) (:content ours)} (:content theirs)) (assoc ours :mode mode)
+     (platform-async
+      (let [entries [base ours theirs]
+            mode (apply merged-mode (map :mode entries))]
+        (cond
+          (nil? mode) nil
+          (= (:content base) (:content ours)) (assoc theirs :mode mode)
+          (contains? #{(:content base) (:content ours)} (:content theirs)) (assoc ours :mode mode)
 
-         (every? #(and (= regular-file (file-type (:mode %)))
-                       (<= (or (:size %) 0) max-bytes)) entries)
-         (let [texts (mapv (fn [{:keys [content]} source]
-                             (try
-                               (let [reader (if source (atom source) conn)
-                                     bs (content/read-by-id reader content (when merge-budget {:merge-budget merge-budget :read-db source}))
-                                     s (when bs (bytes/decode-utf8-strict bs))]
-                                 (when (and s (not (str/includes? s "\u0000")))
-                                   s))
-                               (catch #?(:clj Exception :cljs :default) error
-                                 (if (budget/failure? error) (throw error) nil))))
-                           entries (or read-dbs (repeat read-db)))]
-           (when (every? some? texts)
-             (let [[b o t] texts
-                   {:keys [clean? text]} (text/merge-text b o t {:merge-budget merge-budget})]
-               (when clean?
-                 (let [value (bytes/utf8 text)
-                       ;; store the merged bytes and take their id; no metadata
-                       ;; to transact, the tree entry below IS the reference
-                       _ (budget/check! merge-budget)
-                       id (content/transact-content! conn value nil (constantly []))
-                       _ (budget/check! merge-budget)]
-                   {:content id
-                    ;; LONG, explicitly. `:geschichte.work/size` is
-                    ;; `:db.type/long` and datahike checks the class, so an
-                    ;; Integer here transacts fine into a plan and then throws
-                    ;; the moment that plan is APPLIED — which is why the
-                    ;; planning tests did not catch it and the adapter's
-                    ;; merge test did.
-                    :size (long (bytes/length value))
-                    :mode mode}))))))))))
-
-(defn- utf8-text
-  "The text in `value`, or nil if it is not UTF-8 or contains a NUL."
-  [value]
-  (let [text (try (bytes/decode-utf8-strict value)
-                  (catch #?(:clj Exception :cljs :default) _ nil))]
-    (when-not (or (nil? text) (str/includes? text "\u0000"))
-      text)))
+          (every? #(and (= regular-file (file-type (:mode %)))
+                        (<= (or (:size %) 0) max-bytes)) entries)
+          (let [texts (volatile! [])]
+            (doseq [[{:keys [content]} source] (map vector entries (or read-dbs (repeat read-db)))]
+              (let [value (try
+                            (await (content/read-by-id (if source (atom source) conn) content
+                                                       (when merge-budget {:merge-budget merge-budget :read-db source})))
+                            (catch #?(:clj Exception :cljs :default) error
+                              (if (budget/failure? error) (throw error) nil)))]
+                (vswap! texts conj (when value (utf8-text value)))))
+            (when (every? some? @texts)
+              (let [[b o t] @texts
+                    {:keys [clean? text]} (text/merge-text b o t {:merge-budget merge-budget})]
+                (when clean?
+                  (let [value (bytes/utf8 text)
+                        ;; store the merged bytes and take their id; no metadata
+                        ;; to transact, the tree entry below IS the reference
+                        _ (budget/check! merge-budget)
+                        id (await (content/transact-content! conn value nil (constantly [])))
+                        _ (budget/check! merge-budget)]
+                    {:content id
+                     ;; LONG, explicitly. `:geschichte.work/size` is
+                     ;; `:db.type/long` and datahike checks the class, so an
+                     ;; Integer here transacts fine into a plan and then throws
+                     ;; the moment that plan is APPLIED — which is why the
+                     ;; planning tests did not catch it and the adapter's
+                     ;; merge test did.
+                     :size (long (bytes/length value))
+                     :mode mode})))))))))))
 
 (defn- merge-text
   "The content of `entry` as text, or nil if it is binary or too large."

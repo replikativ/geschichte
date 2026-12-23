@@ -77,7 +77,7 @@ ids; resolve a stable `:geschichte.commit/id` to an entity id at the boundary:
 
 For the merge-base of two commits, `lowest-common-ancestors` returns the
 graph-theoretic set (a criss-cross has more than one). geschichte wraps this in
-[`geschichte.merge`](../src/geschichte/merge.clj) with a **cross-peer-stable**
+[`geschichte.merge`](../src/geschichte/merge.cljc) with a **cross-peer-stable**
 tie-break (by commit id, never a local entity id), so every replica picks the
 same base:
 

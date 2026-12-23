@@ -1,6 +1,7 @@
 # Bounded native merge planning
 
-`geschichte.merge/plan` is a JVM API. Its existing calls retain their behavior.
+`geschichte.merge/plan` works on the JVM and in ClojureScript, where it returns a
+partial-CPS computation. Its existing calls retain their behavior.
 Pass `:merge-budget` to opt into the complete finite resource profile:
 
 ```clojure

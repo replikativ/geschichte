@@ -377,7 +377,7 @@ dirty-checkout restrictions remain; refused operations preserve the complete
 workspace and pending merge. Subsequent ordinary commits therefore use only
 their current HEAD as parent, rather than inheriting a cancelled merge parent.
 
-## Bounded JVM merge planning
+## Bounded merge planning
 
 `geschichte.merge/plan` accepts `:merge-budget`, a shared operation created by
 `geschichte.budget/create`. Start with `merge/recommended-budget-policy` and
@@ -391,5 +391,5 @@ partial preparation, cancellation and the initial Node stream limitation.
 ## Async portability
 
 JVM calls return direct values. Effectful CLJS calls return partial-CPS awaitable
-values where Datahike/Konserve are asynchronous; pure query, diff, portable tree-merge planning,
-Git object, and protocol operations remain synchronous.
+values where Datahike/Konserve are asynchronous; pure query, diff, tree-merge planning over
+given trees (`geschichte.merge.core`), Git object, and protocol operations remain synchronous.

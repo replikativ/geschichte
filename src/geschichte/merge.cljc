@@ -5,7 +5,10 @@
   with datahike's graph algorithms — a single-source BFS that touches only the
   reachable subgraph. Entity ids are the traversal space; stable commit ids are
   mapped back at the query boundary. The cross-peer-stable merge-base tie-break
-  stays in `geschichte.merge.core` (commit ids, not local entity ids)."
+  stays in `geschichte.merge.core` (commit ids, not local entity ids).
+
+  `plan` and `prepare!` load snapshots and read files: they return their value on
+  the JVM and a partial-cps computation in ClojureScript."
   (:require [datahike.api :as d]
             [datahike.experimental.graph :as graph]
             [datahike.experimental.graph-spec :as graph-spec]
@@ -14,7 +17,14 @@
             [geschichte.content :as content]
             [geschichte.merge.policy :as policy]
             [geschichte.text-budget :as text-budget]
-            [geschichte.repo :as repo]))
+            [geschichte.repo :as repo]
+            [geschichte.async :as execution]
+            [is.simm.partial-cps.async :refer [await]])
+  #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]))
+  #?(:clj (:require [geschichte.macros :refer [platform-async]])))
+
+(def ^:private max-long
+  #?(:clj Long/MAX_VALUE :cljs js/Number.MAX_SAFE_INTEGER))
 
 (def ^:private commit-graph
   (graph-spec/attr-graph :geschichte.commit/parents))
@@ -68,8 +78,8 @@
                             size (:geschichte.stage/size entry)
                             mode (:geschichte.stage/mode entry)
                             content (when (uuid? id) (d/pull snapshot [:geschichte.content/size] [:geschichte.content/id id]))]
-                        (when-not (and (integer? size) (<= 0 size Long/MAX_VALUE)
-                                       (integer? mode) (<= 0 mode Long/MAX_VALUE)
+                        (when-not (and (integer? size) (<= 0 size max-long)
+                                       (integer? mode) (<= 0 mode max-long)
                                        (uuid? id) (= size (:geschichte.content/size content)))
                           (throw (ex-info "Invalid logical tree entry metadata" {:type ::invalid-tree-entry :path path}))))
                       (budget/bound! operation :object-bytes (:geschichte.stage/size entry))
@@ -80,10 +90,31 @@
           (sorted-map) (d/datoms snapshot :avet :geschichte.stage/path)))
 
 (defn- commit-view [db id]
-  (let [commit (d/pull db [:geschichte.commit/snapshot] [:geschichte.commit/id id])
-        snapshot (when-let [checkpoint (:geschichte.commit/snapshot commit)] (d/commit-as-db db checkpoint))]
-    (when-not snapshot (throw (ex-info "Missing commit snapshot" {:commit id})))
-    snapshot))
+  (platform-async
+   (let [commit (d/pull db [:geschichte.commit/snapshot] [:geschichte.commit/id id])
+         checkpoint (:geschichte.commit/snapshot commit)
+         snapshot (when checkpoint
+                    (await (execution/io-result (d/commit-as-db db checkpoint) execution/default-opts)))]
+     (when-not snapshot (throw (ex-info "Missing commit snapshot" {:commit id})))
+     snapshot)))
+
+(defn- view-tree [db view id operation]
+  (platform-async
+   (if operation
+     (tree-at-bounded view operation)
+     (await (repo/tree-at (atom db) id)))))
+
+(defn- merged-contents
+  "Merge the content of the files changed on both sides, before planning:
+   `{path entry}` of those that could be merged."
+  [conn trees views operation]
+  (platform-async
+   (let [resolve-content (repo/content-merger conn {:merge-budget operation :read-dbs views})
+         merged (volatile! {})]
+     (doseq [[path base ours theirs] (apply core/contested-files trees)]
+       (let [entry (await (resolve-content path base ours theirs))]
+         (when entry (vswap! merged assoc path entry))))
+     @merged)))
 
 (defn- restore-result-content!
   "A clean plan must be materializable. Historical representations need not be
@@ -91,14 +122,16 @@
    commit view, using the existing guarded content writer. Only immutable
    content is added; no HEAD, worktree or index changes during planning."
   [conn result views trees operation]
-  (when (:clean? result)
-    (repo/ensure-tree-content!
-     conn (:tree result)
-     (fn [path entry]
-       (some (fn [[view tree]] (when (= (:content entry) (:content (get tree path))) view))
-             (map vector views trees)))
-     {:merge-budget operation}))
-  result)
+  (platform-async
+   (when (:clean? result)
+     (await
+      (repo/ensure-tree-content!
+       conn (:tree result)
+       (fn [path entry]
+         (some (fn [[view tree]] (when (= (:content entry) (:content (get tree path))) view))
+               (map vector views trees)))
+       {:merge-budget operation})))
+   result))
 
 (defn ancestor-distances
   "Return {commit-id shortest-parent-distance}, including the root at distance 0.
@@ -149,37 +182,43 @@
   (or `::absent` for deletion)."
   ([conn ours theirs] (plan conn ours theirs nil))
   ([conn ours theirs {:keys [merge-content? merge-budget] :or {merge-content? true}}]
-   (when (some? merge-budget) (policy/require! merge-budget))
-   (let [db @conn
-         base (if merge-budget
-                (core/merge-base-from-distances (partial superseded? db merge-budget)
-                                                (distances-at db ours merge-budget)
-                                                (distances-at db theirs merge-budget))
-                (merge-base conn ours theirs))]
-     (budget/check! merge-budget)
-     (when-not base
-       (throw (ex-info "Commits have no common ancestor"
-                       {:ours ours :theirs theirs})))
-     ;; Content merging on by default: a path both sides edited in different
-     ;; places is not a conflict anyone wants reported, and leaving it off by
-     ;; default would mean every existing caller keeps arbitrating merges that
-     ;; resolve themselves. `:merge-content? false` restores the structural-only
-     ;; plan for callers that want to see raw tree divergence.
-     (let [;; A budget admits one source snapshot, so its caller loads the
-           ;; files of imported commits beforehand.
-           db (if merge-budget
-                db
-                (do (run! #(repo/load-commit! conn %) (distinct [base ours theirs])) @conn))
-           views (mapv #(commit-view db %) [base ours theirs])
-           trees (mapv (fn [view commit]
-                         (if merge-budget (tree-at-bounded view merge-budget)
-                             (repo/tree-at (reify clojure.lang.IDeref (deref [_] db)) commit))) views [base ours theirs])
-           result (apply core/plan-trees
-                         (concat [base ours theirs] trees
-                                 [{:merge-budget merge-budget
-                                   :resolve-content (when merge-content?
-                                                      (repo/content-merger conn {:merge-budget merge-budget :read-dbs views}))}]))]
-       (restore-result-content! conn result views trees merge-budget)))))
+   (platform-async
+    (when (some? merge-budget) (policy/require! merge-budget))
+    (let [db @conn
+          base (if merge-budget
+                 (core/merge-base-from-distances (partial superseded? db merge-budget)
+                                                 (distances-at db ours merge-budget)
+                                                 (distances-at db theirs merge-budget))
+                 (merge-base conn ours theirs))]
+      (budget/check! merge-budget)
+      (when-not base
+        (throw (ex-info "Commits have no common ancestor"
+                        {:ours ours :theirs theirs})))
+      (let [;; A budget admits one source snapshot, so its caller loads the
+            ;; files of imported commits beforehand.
+            db (if merge-budget
+                 db
+                 (do #?(:clj (run! #(repo/load-commit! conn %) (distinct [base ours theirs])))
+                     @conn))
+            base-view (await (commit-view db base))
+            ours-view (await (commit-view db ours))
+            theirs-view (await (commit-view db theirs))
+            views [base-view ours-view theirs-view]
+            base-tree (await (view-tree db base-view base merge-budget))
+            ours-tree (await (view-tree db ours-view ours merge-budget))
+            theirs-tree (await (view-tree db theirs-view theirs merge-budget))
+            trees [base-tree ours-tree theirs-tree]
+            ;; Content merging on by default: a path both sides edited in different
+            ;; places is not a conflict anyone wants reported, and leaving it off by
+            ;; default would mean every existing caller keeps arbitrating merges that
+            ;; resolve themselves. `:merge-content? false` restores the structural-only
+            ;; plan for callers that want to see raw tree divergence.
+            merged (when merge-content?
+                     (await (merged-contents conn trees views merge-budget)))
+            result (core/plan-trees base ours theirs base-tree ours-tree theirs-tree
+                                    {:merge-budget merge-budget
+                                     :resolve-content (fn [path _ _ _] (get merged path))})]
+        (await (restore-result-content! conn result views trees merge-budget)))))))
 
 (defn prepare!
   "Plan and stage a merge. Conflicting plans are returned unchanged and do not
@@ -189,7 +228,8 @@
   preparation."
   ([conn ours theirs] (prepare! conn ours theirs nil))
   ([conn ours theirs {:keys [keep-conflicts?] :as opts}]
-   (let [result (plan conn ours theirs)]
-     (if (or (:clean? result) keep-conflicts?)
-       (repo/prepare-merge! conn result opts)
-       result))))
+   (platform-async
+    (let [result (await (plan conn ours theirs))]
+      (if (or (:clean? result) keep-conflicts?)
+        (await (repo/prepare-merge! conn result opts))
+        result)))))

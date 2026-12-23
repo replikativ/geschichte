@@ -84,6 +84,16 @@
       {:path path :value merged :merged? true}
       {:path path :conflict {:base base :ours ours :theirs theirs}})))
 
+(defn contested-files
+  "The files that only merging their content can settle: `[path base ours theirs]`
+  for each path all three trees have and both sides changed differently."
+  [base-tree ours-tree theirs-tree]
+  (for [[path base] (sort-by key base-tree)
+        :let [ours (get ours-tree path)
+              theirs (get theirs-tree path)]
+        :when (and ours theirs (not= ours theirs) (not= ours base) (not= theirs base))]
+    [path base ours theirs]))
+
 (defn plan-trees
   "Plan a merge from already-resolved commit IDs and immutable path maps.
 
@@ -94,7 +104,8 @@
 
   This namespace stays pure: the resolver is passed in because merging content
   means READING it, and reading needs a connection. `geschichte.repo/content-merger`
-  builds one."
+  builds one. Where reading is asynchronous, merge the `contested-files` first and
+  let the resolver look up the results, as `geschichte.merge/plan` does."
   ([base-id ours-id theirs-id base-tree ours-tree theirs-tree]
    (plan-trees base-id ours-id theirs-id base-tree ours-tree theirs-tree nil))
   ([base-id ours-id theirs-id base-tree ours-tree theirs-tree

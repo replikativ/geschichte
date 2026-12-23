@@ -27,6 +27,24 @@ Host facilities are separate capabilities:
 The Git-shaped interpretation and Datalog query views are therefore usable for a
 browser UI even when clone/push and host filesystem projection remain server-side.
 
+## Merging
+
+`geschichte.merge/plan` and `prepare!` work without a JVM, including edits to
+different lines of one file, conflicts and planning budgets. They return
+partial-CPS computations:
+
+```clojure
+(async
+  (let [ours (:geschichte.commit/id (repo/head-commit conn))
+        {:keys [kind]} (await (merge/plan conn ours theirs))]
+    (if (= :fast-forward kind)
+      (await (repo/fast-forward! conn theirs))
+      (await (merge/prepare! conn ours theirs {:keep-conflicts? true})))))
+```
+
+The commits of both sides must be in the local store. Commits imported from Git
+whose files have not been loaded yet need a JVM to load them first.
+
 ## Reading cold snapshots
 
 The existing arities of `geschichte.query` views and `content/info` return
