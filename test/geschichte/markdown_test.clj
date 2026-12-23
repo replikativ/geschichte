@@ -188,3 +188,21 @@
            (:source changed)))
     (is (= "^evidence" (:fragment (first (md/references changed)))))
     (is (= "Our plan" (:label (first (md/references changed)))))))
+
+(deftest link-destinations-in-angle-brackets-may-have-spaces
+  (let [targets #(mapv :target (md/link-references (md/parse %)))]
+    (is (= ["my file.md" "b.md#x y" "c" ""] (targets "[a](<my file.md>) ![b](<b.md#x y> \"T\") [c](<c>) [d](<>)")))
+    (is (= ["my file.md"] (targets "[a]\n\n[a]: <my file.md> 'T'")))
+    (is (= ["a>b(c.md"] (targets "[a](<a\\>b(c.md>)")))
+    (is (= ["x.md" "y(1).md"] (targets "[a](x.md) [b](y(1).md)")) "Others are as before")
+    (doseq [source ["[a](my file.md)" "f[i](a, b)" "[a](<b)c" "[a](<b\nc>)" "[a](<b\\>)" "[a]\n\n[a]: this is prose"]]
+      (is (= [] (targets source)) source))))
+
+(deftest wiki-links-in-tables-escape-the-bar
+  (let [source (str "| a | b |\n|---|---|\n| [[Notes\\|Team]] | ![[x.png\\|100]] |\n"
+                    "| [[Plan#Costs\\|c]] [[Plain]] | [[Plan#^id-1]] |\n\n[[Out\\|x]]\n")
+        refs (md/references (md/parse source))]
+    (is (= [["Notes" nil "Team"] ["x.png" nil "100"] ["Plan" "Costs" "c"] ["Plain" nil nil] ["Plan" "^id-1"] ["Out\\" nil "x"]]
+           (map (fn [{:keys [target fragment label]}] (if (= "^id-1" fragment) [target fragment] [target fragment label])) refs)))
+    (doseq [{:keys [target target-from target-to]} refs]
+      (is (= target (subs source target-from target-to)) "So that a renamed note can be put there"))))
