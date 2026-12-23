@@ -171,5 +171,5 @@
 (def reader
   "For the index: `(code/index! conn {:readers [code/clojure markdown/reader]})`,
   and for `geschichte.code/diff`."
-  {:name :markdown :version 1 :extensions #{"md" "markdown"} :max-bytes markdown/max-source-bytes
+  {:name :markdown :version 2 :extensions #{"md" "markdown"} :max-bytes markdown/max-source-bytes
    :read read-markdown})

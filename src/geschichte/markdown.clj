@@ -10,9 +10,11 @@
   (:require [clj-yaml.core :as yaml]
             [geschichte.markdown.math :as math]
             [hasch.core :as hasch])
-  (:import [com.vladsch.flexmark.parser Parser]
+  (:import [com.vladsch.flexmark.parser InlineParserFactory Parser]
+           [com.vladsch.flexmark.parser.core ReferencePreProcessorFactory]
+           [com.vladsch.flexmark.parser.internal CommonmarkInlineParser]
            [com.vladsch.flexmark.ast Heading Text HtmlEntity Code FencedCodeBlock IndentedCodeBlock Link LinkRef Image ImageRef Reference OrderedList]
-           [com.vladsch.flexmark.util.sequence Escaping]
+           [com.vladsch.flexmark.util.sequence BasedSequence Escaping]
            [com.vladsch.flexmark.ext.tables TablesExtension TableCell]
            [com.vladsch.flexmark.ext.gfm.tasklist TaskListExtension TaskListItem]
            [com.vladsch.flexmark.ext.gfm.strikethrough StrikethroughExtension]
@@ -28,15 +30,30 @@
 
 (def syntax-profile
   "Pinned syntax projection, not a claim of complete Obsidian/plugin support."
-  {:id :geschichte/markdown-syntax :version 9 :parser "flexmark/0.64.8"
+  {:id :geschichte/markdown-syntax :version 10 :parser "flexmark/0.64.8"
    :features #{:tables :tasks :strikethrough :footnotes :wikilinks :wiki-embeds
                :inline-math :standalone-display-math :reference-links}})
+
+(def ^:private inline-parser-factory
+  "Accepts spaces in [a](<my file.md>), as CommonMark does since 0.29. The option
+  `SPACE_IN_LINK_URLS` would also make a link of `f[i](a, b)`."
+  (reify InlineParserFactory
+    (inlineParser [_ options special delimiters processors references extensions]
+      (proxy [CommonmarkInlineParser] [options special delimiters processors references extensions]
+        (parseLinkDestination []
+          (let [^CommonmarkInlineParser this this]
+            (if (= \< (.peek this))
+              (.match this #"^<[^<>\\\n\r\x00]*+(?:\\[^\n\r\x00][^<>\\\n\r\x00]*+)*+>")
+              (proxy-super parseLinkDestination))))))))
 
 (defn- parser ^Parser []
   (-> (Parser/builder)
       (.extensions [(TablesExtension/create) (TaskListExtension/create)
                     (StrikethroughExtension/create) (FootnoteExtension/create)
                     (WikiLinkExtension/create) (math/extension)])
+      (.customInlineParserFactory inline-parser-factory)
+      ;; With another inline parser, Flexmark leaves out reference definitions.
+      (.paragraphPreProcessorFactory (ReferencePreProcessorFactory.))
       (.set WikiLinkExtension/LINK_FIRST_SYNTAX true)
       (.set WikiLinkExtension/ALLOW_ANCHORS true)
       (.set WikiLinkExtension/IMAGE_LINKS true)
@@ -160,15 +177,20 @@
       (instance? WikiNode node)
       (assoc :reference
              (let [^WikiNode wiki node
-                   target (.getPageRef wiki)
+                   ;; In a table, [[Note\|label]] is how to write [[Note|label]].
+                   cell? (some? (.getAncestorOfType wiki (into-array Class [TableCell])))
+                   unescaped (fn [^BasedSequence part]
+                               (if (and cell? (.endsWith part "\\")) (.subSequence part 0 (dec (.length part))) part))
                    label (.getText wiki)
-                   fragment (.getAnchorRef wiki)]
+                   labelled? (seq (str label))
+                   fragment (cond-> (.getAnchorRef wiki) labelled? unescaped)
+                   ^BasedSequence target (cond-> (.getPageRef wiki) labelled? unescaped)]
                (cond-> {:kind (if (instance? WikiImage node) :embed :wikilink)
                         :target (str target)
                         :target-from (+ offset (.getStartOffset target))
                         :target-to (+ offset (.getEndOffset target))
                         :status :unresolved}
-                 (seq (str label)) (assoc :label (str label))
+                 labelled? (assoc :label (str label))
                  (seq (str fragment)) (assoc :fragment (str fragment))))))))
 
 (defn references
