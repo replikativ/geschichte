@@ -12,9 +12,10 @@
     (.mkdirs directory)))
 
 (def ^:private optional-namespaces
-  "Integrations that are not part of the standalone native CLI and require
+  "Integrations that are not part of the standalone native CLI. Most require
    dependencies supplied by their own aliases."
   #{'geschichte.code.embed
+    'geschichte.code.office
     'geschichte.yggdrasil})
 
 (def ^:private preloaded-namespaces

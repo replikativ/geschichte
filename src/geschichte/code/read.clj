@@ -451,13 +451,16 @@
 (def ^:private platforms
   {"clj" [:clj] "cljs" [:cljs] "cljc" [:clj :cljs] "cljd" [:cljd] "bb" [:bb]})
 
+(def extensions "Of the files with Clojure code. EDN files hold data."
+  (set (keys platforms)))
+
 (defn extension [path]
   (some-> (re-find #"\.([^./]+)$" (str path)) second str/lower-case))
 
 (defn clojure-file?
-  "Whether `path` names a file with Clojure code. EDN files hold data."
+  "Whether `path` names a file with Clojure code."
   [path]
-  (contains? platforms (extension path)))
+  (contains? extensions (extension path)))
 
 (defn- read-slices
   "`slices` with the `:form` and `:context` of each for one platform."
