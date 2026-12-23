@@ -89,11 +89,13 @@
               (git! "branch" "-D" "main")
               (is (= :missing-branch (:pull/status (outcome nil))))
               (is (nil? (repo/read conn "docs.md")))
-              (repo/write! conn "draft.md" (.getBytes "local draft\n" "UTF-8"))
-              (is (= :local-changes (:pull/status (outcome nil)))))
+              (repo/write! conn "docs.md" (.getBytes "local draft\n" "UTF-8"))
+              (is (= :local-changes (:pull/status (outcome {:branch "docs" :policy :merge}))))
+              (is (= "local draft\n" (String. ^bytes (repo/read conn "docs.md") "UTF-8")))
+              (repo/remove! conn "docs.md"))
             (repo/write! conn "draft.md" (.getBytes "local draft\n" "UTF-8"))
             (let [fetched (ssh/fetch! conn "origin" argv-fn {:haves haves})]
-              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"clean worktree"
+              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not a fast-forward"
                                     (client/apply-pull! conn "origin" fetched)))
               (is (= "local draft\n" (String. ^bytes (repo/read conn "draft.md") "UTF-8")))))
           (finally (d/release conn))))

@@ -270,24 +270,46 @@
             (recur (into (pop pending) parents) (conj seen oid)))))
       false)))
 
+(defn- import-commit!
+  "Record the fetched commit `oid` with its files, leaving refs, index and
+  worktree as they are. Returns its id."
+  [conn oid opts]
+  (let [id (checkout/record-history! conn oid opts)]
+    (checkout/load-files! conn id opts)
+    id))
+
+(defn- unless-overwriting
+  "Call `f`; if local changes are in its way, say so as the pull's status."
+  [f]
+  (try (f)
+       (catch clojure.lang.ExceptionInfo error
+         (throw (if (= ::repo/local-changes (:type (ex-data error)))
+                  (ex-info (ex-message error)
+                           (assoc (ex-data error) :pull/status :local-changes) error)
+                  error)))))
+
 (defn apply-pull!
   "Apply an already-fetched result with explicit `:ff-only` or `:merge` policy.
   Optional :branch selects the remote source branch, independently of :ref,
   the local destination. A missing selected branch never falls back to HEAD.
-  Ancestry is decided from exact Git objects before worktree mutation."
+  Ancestry is decided from exact Git objects before worktree mutation.
+  Local changes stay, as with `repo/fast-forward!` and `repo/prepare-merge!`,
+  which refuse to overwrite any: `:pull/status` is `:local-changes` then. The first pull into an unborn branch needs a
+  clean worktree."
   ([conn remote fetched] (apply-pull! conn remote fetched nil))
   ([conn remote fetched {:keys [policy ref object-store branch]
                          :or {policy :ff-only} :as opts}]
-   (when-not (:clean? (repo/status conn))
-     (throw (ex-info "Pull requires a clean worktree and index"
-                     {:pull/status :local-changes :status (repo/status conn)})))
    (let [remote-head (fetched-head fetched branch)
          remote-oid (:oid remote-head)
          current-ref (repo/current-ref conn)
          current (repo/head-commit conn)
-         current-id (:geschichte.commit/id current)]
+         current-id (:geschichte.commit/id current)
+         status (repo/status conn)]
      (when-not remote-oid
        (throw (ex-info "Fetched remote has no branch tip" {:remote remote})))
+     (when-not (or current (:clean? status))
+       (throw (ex-info "Pull requires a clean worktree and index"
+                       {:pull/status :local-changes :status status})))
      (if-not current
        (assoc (checkout-fetched! conn fetched (assoc opts :oid remote-oid
                                                      :ref (or ref current-ref)))
@@ -298,8 +320,12 @@
            {:pull/status :up-to-date :oid current-oid}
 
            (git-ancestor? conn object-store current-oid remote-oid opts)
-           (assoc (checkout/materialize! conn remote-oid
-                                         (assoc opts :ref (or ref current-ref)))
+           (assoc (if (or (:clean? status) (not= current-ref (or ref current-ref)))
+                    (checkout/materialize! conn remote-oid
+                                           (assoc opts :ref (or ref current-ref)))
+                    (let [id (import-commit! conn remote-oid opts)]
+                      (unless-overwriting #(repo/fast-forward! conn id))
+                      {:commit id :git-oid remote-oid :ref current-ref}))
                   :pull/status :fast-forward
                   :from current-oid :to remote-oid)
 
@@ -315,12 +341,8 @@
            (let [_ (when (:import-budget opts)
                      (throw (ex-info "Budgeted pull does not support divergent merge preparation"
                                      {:type ::unsupported-merge-policy})))
-                 temporary-ref (str "refs/pull/" remote)
-                 remote-commit
-                 (checkout/materialize! conn remote-oid (assoc opts :ref temporary-ref))
-                 remote-id (:commit remote-commit)]
-             (repo/checkout! conn current-ref)
-             (assoc (merge/prepare! conn current-id remote-id)
+                 remote-id (import-commit! conn remote-oid opts)]
+             (assoc (unless-overwriting #(merge/prepare! conn current-id remote-id))
                     :pull/status :merge-prepared
                     :from current-oid :to remote-oid))
 

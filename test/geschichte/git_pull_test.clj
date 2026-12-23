@@ -1,5 +1,5 @@
 (ns geschichte.git-pull-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [geschichte.git.client :as client]
             [geschichte.git.pack :as pack]
@@ -46,9 +46,20 @@
               (store/import-pack! target encoded)
               (client/checkout-fetched! target (fetched base-oid)))
 
+            (testing "a pull keeps local changes and overwrites none"
+              (repo/write! ff-target "remote.txt" (utf8 "mine\n"))
+              (is (= [["remote.txt"] :local-changes]
+                     (try (client/apply-pull! ff-target "origin" (fetched remote-oid)) nil
+                          (catch clojure.lang.ExceptionInfo error ((juxt :untracked :pull/status) (ex-data error))))))
+              (is (= base-oid (:geschichte.commit/git-oid
+                               (repo/commit-by-id ff-target (:geschichte.commit/id (repo/head-commit ff-target))))))
+              (repo/remove! ff-target "remote.txt")
+              (repo/write! ff-target "base.txt" (utf8 "mine\n")))
             (let [result (client/apply-pull! ff-target "origin"
                                              (fetched remote-oid))]
               (is (= :fast-forward (:pull/status result)))
+              (is (= ["base.txt"] (:unstaged (repo/status ff-target))))
+              (is (= "mine\n" (String. ^bytes (repo/read ff-target "base.txt") "UTF-8")))
               (is (= "remote\n" (String. ^bytes (repo/read ff-target "remote.txt")
                                          "UTF-8"))))
 

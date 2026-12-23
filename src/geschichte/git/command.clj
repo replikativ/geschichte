@@ -2671,6 +2671,19 @@
       (repo/checkout-side! conn (filter open paths) side)
       (ok))))
 
+(defn- carried-changes
+  "What Git lists after a checkout: tracked files that differ from HEAD."
+  [conn]
+  (let [head (repo/tree conn :head)
+        index (repo/index-tree conn)
+        work (repo/worktree conn)]
+    (apply str
+           (for [path (sort (set (concat (keys head) (keys index))))
+                 :let [before (get head path)
+                       after (when (contains? index path) (get work path))]
+                 :when (not= before after)]
+             (str (cond (nil? before) "A" (nil? after) "D" :else "M") "\t" path "\n")))))
+
 (defn- git-checkout [conn repo-relative args]
   (validate-options! "checkout" args
                      {"-f" :flag "--force" :flag
@@ -2714,8 +2727,15 @@
               (when create?
                 (repo/create-ref! conn name
                                   (when start (revision/require conn start))))
-              (repo/checkout! conn name {:force? force?})
-              (ok (if quiet? "" (str "Switched to branch '" name "'\n")))))))))
+              (try
+                (with-exit 1 #(repo/checkout! conn name {:force? force?}))
+                (catch Exception error
+                  (when create? (repo/delete-branch! conn name {:force? true}))
+                  (throw error)))
+              (ok (if quiet?
+                    ""
+                    (str (when-not (or create? force?) (carried-changes conn))
+                         "Switched to branch '" name "'\n")))))))))
 
 (defn- git-rev-parse [conn root repo-relative args]
   (validate-options! "rev-parse" args
@@ -2862,9 +2882,9 @@
       (throw (ex-info "pull refspecs are not implemented yet" {:args args})))
     (refuse-pending-merge! conn "merge")
     (let [{:keys [remote url]} (remote-context conn global-config operands)
-          result ((require-remote-op remote-ops :pull)
-                  {:conn conn :remote remote :url url
-                   :options {:policy :ff-only}})]
+          result (with-exit 1 #((require-remote-op remote-ops :pull)
+                                {:conn conn :remote remote :url url
+                                 :options {:policy :ff-only}}))]
       (ok (if (some #{"-q" "--quiet"} args) ""
               (str (name (:pull/status result)) "\n"))))))
 
