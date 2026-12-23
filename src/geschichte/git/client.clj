@@ -113,15 +113,29 @@
                                         (assoc (ex-data error) :type ::incomplete-fetch) error)
                                error))))))}))))
 
+(defn- selected-refs [refs opts]
+  ;; A server can return more than the requested ls-refs prefixes.
+  (if (contains? opts :exact-ref)
+    (let [name (:exact-ref opts)
+          matches (filterv #(= name (:ref %)) refs)]
+      (when-not (and (string? name) (seq name) (= 1 (count matches)))
+        (throw (ex-info "Expected exactly one advertised Git ref"
+                        {:ref name :matches (count matches)})))
+      matches)
+    refs))
+
 (defn fetch-refs!
   "Fetch what is missing of the advertised `refs` and record them under
   `remote`. `request-pack!` sends the request bytes and calls its second
-  argument with the response stream."
+  argument with the response stream. With :exact-ref, select one full ref
+  name before planning wants or recording tracking refs. This does not
+  filter extra objects a server might include in its pack."
   [conn remote refs capabilities opts request-pack!]
   (store/with-store
     (or (:object-store opts) conn)
     (fn [object-store]
-      (let [{:keys [wants haves options up-to-date? import-opts]}
+      (let [refs (selected-refs refs opts)
+            {:keys [wants haves options up-to-date? import-opts]}
             (when (some :oid refs) (plan-fetch conn object-store refs opts))]
         (cond
           (not-any? :oid refs)

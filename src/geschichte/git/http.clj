@@ -246,7 +246,8 @@
   is recorded unless everything reachable from the new refs is then stored; see
   `client/plan-fetch`. Optional :haves overrides the commits named to the
   server; everything reachable from them must be held. Budgeted fetches are not
-  checked and fetch everything unless :haves is given."
+  checked and fetch everything unless :haves is given.
+  Use :exact-ref (e.g. \"refs/heads/main\") to request and track only that tip."
   ([conn remote url] (fetch! send-http conn remote url nil))
   ([conn remote url opts] (fetch! send-http conn remote url opts))
   ([send-fn conn remote url {:keys [prefixes]
