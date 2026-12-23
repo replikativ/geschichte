@@ -367,7 +367,7 @@
       (repo/checkout! conn "main")
       (let [result (run ["merge" "feature"])]
         (is (zero? (:exit result)) (:stderr result))
-        (is (str/includes? (:stdout result) "Merge 'feature'"))
+        (is (str/includes? (:stdout result) "Merge branch 'feature'"))
         (is (= 2 (count (:geschichte.commit/parents
                          (repo/commit-by-id
                           conn (:geschichte.commit/id (repo/head-commit conn)))))))

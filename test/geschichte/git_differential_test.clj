@@ -399,3 +399,215 @@
                                  ["--no-renames" "--name-status"]]]
                   (is (#{0 1} (:exit (run (into ["diff"] (concat options ["archive" "main"]))))))))
               (finally (delete-tree! root)))))))))
+
+(def ^:private identity-options
+  ["-c" "user.name=Ada" "-c" "user.email=ada@example.test"])
+
+(defn- write-files! [roots files]
+  (doseq [root roots, [path text] files]
+    (let [file (.toFile (.resolve ^Path root ^String path))]
+      (if text
+        (do (.mkdirs (.getParentFile file)) (spit file text))
+        (.delete file)))))
+
+(defn- read-files [^Path root]
+  (into (sorted-map)
+        (keep (fn [^java.io.File file]
+                (let [path (str (.relativize root (.toPath file)))]
+                  (when (and (.isFile file)
+                             (not (re-find #"^\.(git|geschichte)/" path)))
+                    [path (slurp file)]))))
+        (file-seq (.toFile root))))
+
+(defn- with-both
+  "Call `f` with a function that runs the same arguments with Git and `ges`,
+  expects the same standard output and exit code, and returns them."
+  [f]
+  (is (git-available?) "Native Git is required for differential oracle tests")
+  (when (git-available?)
+    (let [[git-root ges-root :as roots]
+          (vec (repeatedly 2 #(Files/createTempDirectory "geschichte-merge-oracle-"
+                                                         (make-array FileAttribute 0))))
+          git (fn [args] (-> (apply process-input git-root ""
+                                    ;; `merge --continue` opens an editor.
+                                    (concat identity-options ["-c" "core.editor=true"] args))
+                             (select-keys [:exit :output])))
+          ges (fn [args] (let [{:keys [exit stdout]}
+                               (cli/run (vec (concat ["-C" (str ges-root)] identity-options args)))]
+                           {:exit exit :output stdout}))]
+      (try
+        (git ["init" "-q" "-b" "main"])
+        (ges ["init" "-q" "-b" "main"])
+        (f {:roots roots
+            :both (fn [& args]
+                    (let [expected (git args)]
+                      (is (= expected (ges args)) (str/join " " args))
+                      expected))
+            ;; What Git and `ges` say differs, as commit IDs do.
+            :quietly (fn [& args]
+                       (let [expected (:exit (git args))]
+                         (is (= expected (:exit (ges args))) (str/join " " args))
+                         expected))
+            :same-files (fn [] (is (= (read-files git-root) (read-files ges-root))))})
+        (finally (run! delete-tree! roots))))))
+
+(defn- diverge!
+  "Commit `base` on main, `theirs` on feature and `ours` on main again."
+  [{:keys [roots quietly]} base ours theirs]
+  (letfn [(commit! [files message]
+            (write-files! roots files)
+            (quietly "add" "-A")
+            (quietly "commit" "-q" "-m" message))]
+    (commit! base "base")
+    (quietly "checkout" "-q" "-b" "feature")
+    (commit! theirs "theirs")
+    (quietly "checkout" "-q" "main")
+    (commit! ours "ours")))
+
+(deftest conflicted-merge-oracle
+  (with-both
+    (fn [{:keys [both quietly same-files roots] :as run}]
+      (diverge! run
+                {"f" "a\nold\nc\n" "gone-ours" "x\n" "gone-theirs" "x\n" "keep" "k\n"
+                 "both-ends" "1\n2\n3\n4\n5\n6\n7\n"}
+                {"f" "a\nOURS\nc\n" "gone-ours" nil "gone-theirs" "y\n" "added" "same\none\n"
+                 "dir" "file\n" "both-ends" "one\n2\n3\n4\n5\n6\n7\n"}
+                {"f" "a\nTHEIRS\nc\n" "gone-ours" "z\n" "gone-theirs" nil "added" "same\ntwo\n"
+                 "dir/x" "in\n" "both-ends" "1\n2\n3\n4\n5\n6\nseven\n" "new" "new\n"})
+      (let [merged (both "merge" "feature")
+            state (fn []
+                    (same-files)
+                    (both "status" "--porcelain")
+                    (both "ls-files")
+                    (both "ls-files" "-s")
+                    (both "ls-files" "-u")
+                    (both "diff" "--name-only")
+                    (both "diff" "--name-status")
+                    (both "diff" "--name-only" "--diff-filter=U")
+                    (both "diff" "HEAD" "--name-status")
+                    (both "diff" "--no-renames" "--cached" "--name-status")
+                    (both "diff" "--check"))]
+        (is (= 1 (:exit merged)))
+        (is (str/includes? (:output merged) "CONFLICT (add/add)"))
+        (is (str/includes? (:output merged) "CONFLICT (file/directory)"))
+        (state)
+        (testing "nothing goes on without a decision"
+          (both "commit" "-m" "too early")
+          (both "merge" "--continue")
+          (both "merge" "feature")
+          (both "checkout" "feature")
+          (both "restore" "f")
+          (both "checkout" "--" "f")
+          (both "stash")
+          (both "checkout" "--ours" "gone-ours")
+          (quietly "checkout" "--ours" "--theirs" "keep")
+          (both "checkout" "--ours" "--theirs" "f")
+          (both "checkout" "--ours")
+          (state))
+        (testing "either side can be taken and is still open"
+          (both "checkout" "--theirs" "--" "f")
+          (state)
+          (both "checkout" "--ours" "f")
+          (state))
+        (testing "a decision is an add, rm or reset"
+          (write-files! roots {"f" "a\nBOTH\nc\n"})
+          (both "add" "f")
+          (both "rm" "gone-ours")
+          (state)
+          (both "add" "gone-theirs" "added")
+          (quietly "reset" "-q" "--" "dir~HEAD")
+          (state)
+          (both "merge" "--continue" "now")
+          (quietly "merge" "--continue"))
+        (both "status" "--porcelain")
+        (both "log" "--format=%s" "-1")
+        (is (= "2\n" (:output (both "rev-list" "--count" "--max-count=2" "HEAD"))))
+        (both "merge-base" "--is-ancestor" "feature" "HEAD")
+        (both "merge" "--continue")
+        (both "merge" "--abort")
+        (both "ls-files" "-s")
+        (same-files)))))
+
+(deftest aborted-merge-oracle
+  (with-both
+    (fn [{:keys [both quietly same-files roots] :as run}]
+      (diverge! run
+                {"f" "old\n" "g" "g\n" "keep" "k\n" "dropped" "d\n"}
+                {"f" "OURS\n" "dropped" nil}
+                {"f" "THEIRS\n" "g" "G\n" "dropped" "D\n" "new" "new\n"})
+      (both "merge" "feature")
+      (write-files! roots {"keep" "changed\n" "untracked" "u\n" "f" "half done\n"})
+      (both "merge" "--abort")
+      (same-files)
+      (is (= " M keep\n?? untracked\n" (:output (both "status" "--porcelain"))))
+      (both "restore" "keep")
+      (write-files! roots {"untracked" nil})
+      (testing "content that is nowhere else is not thrown away"
+        (both "merge" "feature")
+        (write-files! roots {"new" "mine\n"})
+        (both "merge" "--abort")
+        (same-files)
+        (both "status" "--porcelain")
+        (quietly "reset" "-q" "--hard")
+        (both "status" "--porcelain")
+        (both "merge" "--abort"))
+      (testing "a merge without conflicts can be aborted as well"
+        (both "rm" "-q" "f")
+        (quietly "commit" "-q" "-m" "no f")
+        (quietly "checkout" "-q" "-b" "other")
+        (write-files! roots {"other" "o\n"})
+        (quietly "add" "-A")
+        (quietly "commit" "-q" "-m" "other")
+        (quietly "checkout" "-q" "main")
+        (write-files! roots {"main" "m\n"})
+        (quietly "add" "-A")
+        (quietly "commit" "-q" "-m" "main")
+        (quietly "merge" "--no-commit" "other")
+        (both "status" "--porcelain")
+        (quietly "merge" "other")
+        (both "merge" "--abort")
+        (both "status" "--porcelain")
+        (same-files))
+      (testing "commit concludes it with the message of the merge"
+        (quietly "merge" "--no-commit" "-m" "Take other" "other")
+        (quietly "commit" "--no-edit")
+        (is (= "Take other\n" (:output (both "log" "--format=%s" "-1"))))
+        (both "status" "--porcelain")))))
+
+(deftest unsupported-merge-control-changes-nothing
+  (with-both
+    (fn [{:keys [both same-files] :as run}]
+      (diverge! run {"f" "old\n"} {"f" "OURS\n"} {"f" "THEIRS\n"})
+      (both "merge" "feature")
+      (let [ges #(cli/run (into ["-C" (str (second (:roots run)))] %))]
+        (doseq [args [["merge" "--quit"] ["merge" "--squash" "feature"]
+                      ["checkout" "--merge" "f"] ["restore" "--ours" "f"]
+                      ["ls-files" "--unmerge"]]]
+          (is (= 129 (:exit (ges args))) (str/join " " args))))
+      (same-files)
+      (both "status" "--porcelain"))))
+
+(deftest file-modes-merge-like-content
+  (with-both
+    (fn [{:keys [roots both quietly same-files] :as run}]
+      (let [executable! (fn [path]
+                          (doseq [root roots]
+                            (.setExecutable (.toFile (.resolve ^Path root ^String path)) true)))]
+        (write-files! roots {"f" "a\nb\nc\n" "g" "g\n" "binary" "\u0000"})
+        (quietly "add" "-A")
+        (quietly "commit" "-q" "-m" "base")
+        (quietly "checkout" "-q" "-b" "feature")
+        (write-files! roots {"f" "a\nb\nC\n" "g" "G\n" "binary" "\u0000theirs"})
+        (executable! "binary")
+        (quietly "add" "-A")
+        (quietly "commit" "-q" "-m" "theirs")
+        (quietly "checkout" "-q" "main")
+        (write-files! roots {"f" "A\nb\nc\n" "binary" "\u0000ours"})
+        (executable! "f")
+        (executable! "g")
+        (quietly "add" "-A")
+        (quietly "commit" "-q" "-m" "ours")
+        (is (= 1 (quietly "merge" "feature")))
+        (both "ls-files" "-s")
+        (both "diff" "--name-status")
+        (same-files)))))

@@ -156,6 +156,39 @@
                                    :mode (:geschichte.stage/mode entry)}]))
                           rows)))))
 
+(defn unmerged
+  "The paths a pending merge could not settle, `{path {:base :ours :theirs}}`
+  with an entry for each side that has the file. Empty without such a merge."
+  ([db] (unmerged db nil))
+  ([db opts]
+   (if (contains? (d/schema db) :geschichte.unmerged/path)
+     (let [side [:geschichte.stage/size :geschichte.stage/mode
+                 {:geschichte.stage/content [:geschichte.content/id]}]]
+       (view [:find (list 'pull '?entry [:geschichte.unmerged/path
+                                         {:geschichte.unmerged/base side}
+                                         {:geschichte.unmerged/ours side}
+                                         {:geschichte.unmerged/theirs side}])
+              :where '[?entry :geschichte.unmerged/path]]
+             [db] opts
+             (fn [rows]
+               (into (sorted-map)
+                     (map (fn [[row]]
+                            [(:geschichte.unmerged/path row)
+                             (into {}
+                                   (keep (fn [[key attribute]]
+                                           (when-let [entry (get row attribute)]
+                                             [key {:content (get-in entry [:geschichte.stage/content
+                                                                           :geschichte.content/id])
+                                                   :size (:geschichte.stage/size entry)
+                                                   :mode (:geschichte.stage/mode entry)}])))
+                                   {:base :geschichte.unmerged/base
+                                    :ours :geschichte.unmerged/ours
+                                    :theirs :geschichte.unmerged/theirs})]))
+                     rows))))
+     (if (false? (:sync? opts))
+       (async (sorted-map))
+       (sorted-map)))))
+
 (defn content
   ([db id] (content db id nil))
   ([db id opts]

@@ -66,7 +66,7 @@
     :summary "List commits reachable from revisions."}
    {:path ["cat-file"] :category :inspect :synopsis "cat-file (-t|-s|-p|--batch) OBJECT"
     :summary "Inspect Git-compatible object representations."}
-   {:path ["ls-files"] :category :inspect :synopsis "ls-files [-c|-m|-o|-d] [--stage] [-- PATH...]"
+   {:path ["ls-files"] :category :inspect :synopsis "ls-files [-c|-m|-o|-d|-u] [--stage] [-- PATH...]"
     :summary "List paths in the index or workspace."}
    {:path ["ls-tree"] :category :inspect :synopsis "ls-tree [-r] [-d] [-l] [--name-only] TREE [PATH...]"
     :summary "List the contents of a tree."}
@@ -83,11 +83,11 @@
     :summary "List, create, move or delete branches."}
    {:path ["tag"] :category :history :synopsis "tag [-l] [-d] [-f] [NAME [REV]]"
     :summary "List, create or delete tags."}
-   {:path ["checkout"] :category :history :synopsis "checkout [-b|-B] BRANCH [START] | checkout [REV] -- PATH..."
+   {:path ["checkout"] :category :history :synopsis "checkout [-b|-B] BRANCH [START] | checkout [REV|--ours|--theirs] -- PATH..."
     :summary "Switch branches or restore paths."}
    {:path ["switch"] :category :history :synopsis "switch [-c|-C] [--detach] BRANCH"
     :summary "Switch the current workspace branch."}
-   {:path ["merge"] :category :history :synopsis "merge [--ff-only|--no-ff] [-m MESSAGE] REV"
+   {:path ["merge"] :category :history :synopsis "merge [--ff-only] [--no-commit] [-m MESSAGE] REV | merge (--abort|--continue)"
     :summary "Join histories with a fast-forward or merge commit."}
    {:path ["merge-base"] :category :history :synopsis "merge-base [--is-ancestor] REV REV"
     :summary "Find a best common ancestor."}

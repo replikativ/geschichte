@@ -307,11 +307,37 @@
 (defn- status-code [kind]
   ({:added "A" :deleted "D" :modified "M"} kind " "))
 
+(def ^:private unmerged-codes
+  {:both-modified "UU" :both-added "AA" :both-deleted "DD"
+   :deleted-by-us "DU" :deleted-by-them "UD"
+   :added-by-us "AU" :added-by-them "UA"})
+
+(defn- unresolved-conflict
+  "Git's answer when `action` needs an index without unmerged paths. `listed?`
+  names them as well."
+  [conn action listed?]
+  (when-let [open (seq (keys (repo/unmerged conn)))]
+    {:stdout (if listed? (apply str (map #(str "U\t" % "\n") open)) "")
+     :stderr (str "error: " action " is not possible because you have unmerged files.\n"
+                  "hint: Fix them up in the work tree, and then use 'git add/rm <file>'\n"
+                  "hint: as appropriate to mark resolution and make a commit.\n"
+                  "fatal: Exiting because of an unresolved conflict.\n")
+     :exit 128}))
+
+(defn- needs-merge [conn message]
+  (when-let [open (seq (keys (repo/unmerged conn)))]
+    {:stdout (apply str (map #(str % ": needs merge\n") open))
+     :stderr (str "error: " message "\n")
+     :exit 1}))
+
 (defn- short-status [entries]
   (apply str
          (mapcat
-          (fn [{:keys [path index worktree]}]
+          (fn [{:keys [path index worktree unmerged]}]
             (cond-> []
+              unmerged
+              (conj (str (unmerged-codes unmerged) " " path "\n"))
+
               (= :ignored worktree)
               (conj (str "!! " path "\n"))
 
@@ -353,8 +379,10 @@
                                                 (= "no" untracked-mode))
                                            (dissoc entry :worktree)
                                            :else entry)]
-                               (when (or (:index entry) (:worktree entry))
+                               (when (or (:index entry) (:worktree entry) (:unmerged entry))
                                  entry))))
+                     ;; Untracked and ignored files come last.
+                     (sort-by #(get {:untracked 1 :ignored 2} (:worktree %) 0))
                      vec)
         short? (some #{"-s" "--short" "--porcelain" "--porcelain=v1" "-sb"} args)
         show-branch? (some #{"-b" "--branch" "-sb"} args)
@@ -363,6 +391,14 @@
       (ok (str (when show-branch? (str "## " branch "\n"))
                (short-status entries)))
       (ok (str "On branch " branch "\n"
+               (cond
+                 (some :unmerged entries)
+                 (str "You have unmerged paths.\n"
+                      "  (fix conflicts and run \"git commit\")\n"
+                      "  (use \"git merge --abort\" to abort the merge)\n\n")
+                 (repo/pending-merge conn)
+                 (str "All conflicts fixed but you are still merging.\n"
+                      "  (use \"git commit\" to conclude merge)\n\n"))
                (if (empty? entries)
                  "nothing to commit, working tree clean\n"
                  (short-status entries)))))))
@@ -380,7 +416,7 @@
                            (= % "-u") (= % "--update") (= % "--")
                            (= % "-f") (= % "--force")) args)
         rules (ignore/rules conn)]
-    (let [tracked (keys (query/stage @conn))
+    (let [tracked (distinct (concat (keys (query/stage @conn)) (keys (repo/unmerged conn))))
           worktree (repo/files conn)
           candidates (vec (distinct (concat tracked worktree)))
           cwd-relative (or (repo-relative ".") "")
@@ -454,7 +490,9 @@
                    (short-option-char? args \q))
         amend? (boolean (some #{"--amend"} args))
         _ (when stage-tracked?
-            (repo/stage! conn (keys (query/stage @conn))))
+            (repo/stage! conn (distinct (concat (keys (query/stage @conn))
+                                                (keys (repo/unmerged conn))))))
+        unresolved (unresolved-conflict conn "Committing" true)
         message (or (option-value args "-m" "--message")
                     (option-value args "-am" "--message")
                     (when-let [path (or (option-value args "-F" "--file")
@@ -470,16 +508,18 @@
                                 "commit -F requires a host message reader"
                                 {:path path}))))
                     (when (and amend? (some #{"--no-edit"} args))
-                      (:geschichte.commit/message (repo/head-commit conn))))
+                      (:geschichte.commit/message (repo/head-commit conn)))
+                    (:message (repo/pending-merge conn)))
         committer (configured-author
                    (merge @global-config (repo/configuration conn)))
-        author (or (option-value args nil "--author") committer)
-        commit (repo/commit! conn {:message message :author author
-                                   :committer committer
-                                   :amend? amend?})]
-    (ok (if quiet? ""
-            (str "[" (str/replace (:geschichte.ref/name commit) #"^refs/heads/" "")
-                 " " (:geschichte.commit/id commit) "] " message "\n")))))
+        author (or (option-value args nil "--author") committer)]
+    (or unresolved
+        (let [commit (repo/commit! conn {:message message :author author
+                                         :committer committer
+                                         :amend? amend?})]
+          (ok (if quiet? ""
+                  (str "[" (str/replace (:geschichte.ref/name commit) #"^refs/heads/" "")
+                       " " (:geschichte.commit/id commit) "] " message "\n")))))))
 
 (defn- decode-text [value]
   (try
@@ -1034,7 +1074,7 @@
                        :else [:index :worktree])
         allowed-kinds (when diff-filter
                         (set (keep {\A :added \D :deleted \M :modified
-                                    \R :renamed}
+                                    \R :renamed \U :unmerged}
                                    diff-filter)))
         normalize-line (case whitespace-mode
                          :all #(str/replace % #"\s+" "")
@@ -1048,13 +1088,16 @@
             (and left right
                  (= (mapv normalize-line (str/split-lines left))
                     (mapv normalize-line (str/split-lines right))))))
+        tracked (when (and (= right :worktree) (not= left :index))
+                  (into (set (keys (repo/index-tree conn))) (keys (repo/unmerged conn))))
         changed (->> (source-changes conn left right)
                      ;; Git's ordinary diff never reports untracked files.
                      ;; A physical Geschichte projection imports them into its
                      ;; authoritative worktree, so exclude worktree-only rows
                      ;; unless a future explicit --no-index mode requests them.
                      (filterv #(not (and (= right :worktree)
-                                         (nil? (:before %)))))
+                                         (nil? (:before %))
+                                         (not (contains? tracked (:path %))))))
                      (#(if renames?
                          (->> % plan-exact-renames
                               (plan-similar-renames conn rename-threshold))
@@ -1077,6 +1120,15 @@
                             (assoc :path old-path :old-path path)))
                         changed)
                   changed)
+        ;; A path a merge left open has no single version in the index. Git
+        ;; reports it as unmerged; the worktree is compared with our version.
+        open (when (or (= :index left) (= :index right))
+               (->> (keys (repo/unmerged conn))
+                    (filter #(and (or (nil? allowed-kinds) (allowed-kinds :unmerged))
+                                  (path-selected? paths %)))
+                    (map (fn [path] {:path path :kind :unmerged}))))
+        with-open (fn [changes] (sort-by (juxt :path #(not= :unmerged (:kind %)))
+                                         (concat open changes)))
         rendered (when-not (or quiet? (and (not check?) (or name-only? name-status?)))
                    (mapv #(render-file-diff conn context normalize-line %) changed))
         whitespace-errors
@@ -1089,6 +1141,9 @@
                           :add (recur
                                 (next operations) (inc line-number)
                                 (cond-> errors
+                                  (re-find #"^(?:<{7}|={7}|>{7}|\|{7})(?:\s|$)" line)
+                                  (conj (str path ":" line-number
+                                             ": leftover conflict marker\n"))
                                   (re-find #"[ \t]+$" line)
                                   (conj (str path ":" line-number
                                              ": trailing whitespace.\n+"
@@ -1103,18 +1158,19 @@
           check? (apply str whitespace-errors)
           name-only? (apply str (map #(str (:path %)
                                            (if nul-terminated? "\u0000" "\n"))
-                                     changed))
+                                     (with-open changed)))
           name-status? (apply str
                               (map (fn [{:keys [path old-path kind similarity]}]
                                      (let [separator (if nul-terminated? "\u0000" "\t")
                                            terminator (if nul-terminated? "\u0000" "\n")]
                                        (str ({:added "A" :deleted "D" :modified "M"
+                                              :unmerged "U"
                                               :renamed (format "R%03d" similarity)} kind "M")
                                             separator
                                             (when (= :renamed kind)
                                               (str old-path separator))
                                             path terminator)))
-                                   changed))
+                                   (with-open changed)))
           numstat? (render-numstat rendered)
           patch-with-raw? (str (render-raw conn rendered (= right :worktree)
                                            abbrev nul-terminated?)
@@ -1134,17 +1190,21 @@
                                                    :abbrev abbrev
                                                    :reverse? reverse?}))
           stat? (render-stat rendered)
-          :else (render-patches conn rendered
-                                {:binary-patch? binary-patch?
-                                 :full-index? full-index?
-                                 :abbrev abbrev
-                                 :reverse? reverse?}))
+          :else (apply str
+                       (map #(if (= :unmerged (:kind %))
+                               (str "* Unmerged path " (:path %) "\n")
+                               (render-patches conn [%]
+                                               {:binary-patch? binary-patch?
+                                                :full-index? full-index?
+                                                :abbrev abbrev
+                                                :reverse? reverse?}))
+                            (with-open rendered))))
         output (if (= color "always") (colorize-patch output) output)]
     {:stdout output
      :stderr ""
      :exit (cond
              (and check? (seq whitespace-errors)) 2
-             (and exit-code? (seq changed)) 1
+             (and exit-code? (or (seq changed) (seq open))) 1
              :else 0)}))
 
 (defn- git-log [conn args]
@@ -1300,15 +1360,29 @@
                      {"-z" :flag "-o" :flag "--others" :flag
                       "-i" :flag "--ignored" :flag
                       "--exclude-standard" :flag "--error-unmatch" :flag
-                      "-s" :flag "--stage" :flag})
-  (let [nul? (boolean (some #{"-z"} args))
+                      "-s" :flag "--stage" :flag
+                      "-u" :flag "--unmerged" :flag})
+  (let [unmerged? (boolean (some #{"-u" "--unmerged"} args))
+        stages? (or unmerged? (boolean (some #{"-s" "--stage"} args)))
+        open (repo/unmerged conn)
+        index (query/stage @conn)
+        ;; Git's index has up to three entries for an unmerged path, and
+        ;; lists it as many times.
+        entries (fn [path]
+                  (if-let [sides (get open path)]
+                    (keep (fn [[stage side]] (when-let [entry (get sides side)] [stage entry]))
+                          [[1 :base] [2 :ours] [3 :theirs]])
+                    [[0 (get index path)]]))
+        nul? (boolean (some #{"-z"} args))
         others? (boolean (some #{"-o" "--others"} args))
         ignored? (boolean (some #{"-i" "--ignored"} args))
         rules (ignore/rules conn)
-        tracked (->> (query/stage @conn)
+        tracked (->> index
                      (keep (fn [[path entry]]
-                             (when (= :present (:state entry)) path))))
-        tracked-set (set tracked)
+                             (when (and (= :present (:state entry)) (not (open path))) path)))
+                     (concat (keys open)))
+        tracked (if unmerged? (keys open) tracked)
+        tracked-set (into (set tracked) (keys open))
         untracked (remove tracked-set (repo/files conn))
         pathspecs (vec (remove #(or (= % "--") (str/starts-with? % "-")) args))
         selected (cond
@@ -1325,15 +1399,18 @@
       (throw (ex-info (str "pathspec '" (first unmatched)
                            "' did not match any file(s) known to git") {}))
       (ok (str (str/join separator
-                         (if (some #{"-s" "--stage"} args)
-                           (map (fn [path]
-                                  (let [{:keys [mode] :as entry}
-                                        (get (repo/index-tree conn) path)]
-                                    (str (format "%06o" mode) " "
-                                         (git-blob-oid conn entry)
-                                         " 0\t" path)))
-                                selected)
-                           selected))
+                         (cond
+                           (or ignored? others?) selected
+                           stages?
+                           (mapcat (fn [path]
+                                     (map (fn [[stage {:keys [mode] :as entry}]]
+                                            (str (format "%06o" mode) " "
+                                                 (git-blob-oid conn entry)
+                                                 " " stage "\t" path))
+                                          (entries path)))
+                                   selected)
+                           :else
+                           (mapcat #(repeat (if (open %) (count (entries %)) 1) %) selected)))
                (when (seq selected) separator))))))
 
 (defn- short-option-char? [args character]
@@ -1761,6 +1838,7 @@
 (defn- expand-repository-paths [conn repo-relative specs extra-paths]
   (let [known (->> (concat (keys (repo/tree-at conn))
                            (keys (query/stage @conn))
+                           (keys (repo/unmerged conn))
                            (repo/files conn)
                            extra-paths)
                    distinct sort vec)
@@ -1868,6 +1946,9 @@
           moved (filterv #(or (= from %)
                               (str/starts-with? % (str from "/")))
                          tracked)]
+      (when-let [open (some (repo/unmerged conn) moved)]
+        (throw (ex-info (str "conflicted, source=" from ", destination=" to)
+                        {:unmerged open})))
       (when (empty? moved)
         (throw (ex-info (str "bad source, source=" from
                              ", destination=" to) {})))
@@ -2124,10 +2205,83 @@
 
 (declare effective-config)
 
-(defn- git-merge [conn global-config args]
-  (validate-options! "merge" args
-                     {"--ff-only" :flag "--no-commit" :flag
-                      "--no-edit" :flag "-m" :value "--message" :value})
+(defn- refuse-pending-merge! [conn action]
+  (when (repo/pending-merge conn)
+    (throw (ex-info (str "You have not concluded your merge (MERGE_HEAD exists).\n"
+                         "Please, commit your changes before you " action ".")
+                    {}))))
+
+(defn- conflict-report
+  "What Git prints about the paths of a merge it could not settle itself."
+  [{:keys [merged open]} {:keys [ours theirs]}]
+  (let [report
+        (fn [{:keys [path conflict unmarked moved sides]}]
+          (let [content (fn [reason]
+                          (str "Auto-merging " path "\n"
+                               "CONFLICT (" reason "): Merge conflict in " path "\n"))
+                [kept gone] (if (:ours sides) [ours theirs] [theirs ours])]
+            (str
+             (when unmarked
+               (str "warning: Cannot merge " (name unmarked) " files: "
+                    path " (" ours " vs. " theirs ")\n"))
+             (when-let [{:keys [from side]} moved]
+               (str "CONFLICT (file/directory): directory in the way of " from " from "
+                    (if (= :ours side) ours theirs) "; moving it to " path " instead.\n"))
+             (case conflict
+               :content (content "content")
+               :add-add (content "add/add")
+               :modify-delete
+               (str "CONFLICT (modify/delete): " path " deleted in " gone
+                    " and modified in " kept ".  Version " kept " of " path " left in tree.\n")
+               :distinct-types
+               (str "CONFLICT (distinct types): " path
+                    " had different types on each side.  Version " ours " of " path
+                    " left in tree.\n")
+               nil))))]
+    (->> (concat (map (fn [path] [path (str "Auto-merging " path "\n")]) merged)
+                 (map (juxt #(get-in % [:moved :from] (:path %)) report) open))
+         (sort-by first)
+         (map second)
+         (apply str))))
+
+(defn- conclude-merge! [conn global-config message]
+  (let [author (configured-author (effective-config conn global-config))
+        commit (repo/commit! conn {:message message :author author})]
+    (ok (str "[" (str/replace (:geschichte.ref/name commit) #"^refs/heads/" "") " "
+             (:geschichte.commit/id commit) "] "
+             (:geschichte.commit/message commit) "\n"))))
+
+(defn- git-merge-control
+  "`--abort` and `--continue`, which act on the pending merge."
+  [conn global-config operation args]
+  (when (not= 1 (count args))
+    (throw (ex-info (str operation " expects no arguments") {:exit 129})))
+  (case operation
+    "--abort"
+    (if (repo/pending-merge conn)
+      (do (repo/abort-merge! conn) (ok))
+      (throw (ex-info "There is no merge to abort (MERGE_HEAD missing)." {})))
+    "--continue"
+    (if (repo/pending-merge conn)
+      (or (unresolved-conflict conn "Committing" true)
+          (conclude-merge! conn global-config nil))
+      (throw (ex-info "There is no merge in progress (MERGE_HEAD missing)." {})))))
+
+(defn- merge-message
+  "The message Git gives a merge of `expression` into the current branch."
+  [conn expression]
+  (let [refs (repo/refs conn)
+        expression (str/replace expression #"^refs/(heads|tags|remotes)/" "")
+        kind (some (fn [[prefix kind]]
+                     (when (contains? refs (str prefix expression)) kind))
+                   [["refs/tags/" "tag"] ["refs/heads/" "branch"]
+                    ["refs/remotes/" "remote-tracking branch"]])
+        into-branch (str/replace (repo/current-ref conn) #"^refs/heads/" "")]
+    (str "Merge " (or kind "commit") " '" expression "'"
+         (when-not (contains? #{"main" "master"} into-branch)
+           (str " into " into-branch)))))
+
+(defn- merge-revision! [conn global-config args]
   (let [message-option (option-value args "-m" "--message")
         operands (loop [remaining args, out []]
                    (if-let [arg (first remaining)]
@@ -2143,6 +2297,8 @@
         ours (or (repo/head-commit conn)
                  (throw (ex-info "cannot merge into an unborn branch" {})))
         theirs (revision/require conn expression)
+        message (or message-option (merge-message conn expression))
+        labels {:ours "HEAD" :theirs expression}
         plan (merge/plan conn (:geschichte.commit/id ours)
                          (:geschichte.commit/id theirs))]
     (case (:kind plan)
@@ -2163,26 +2319,30 @@
         (some #{"--ff-only"} args)
         (throw (ex-info "Not possible to fast-forward, aborting." {}))
 
-        (not (:clean? plan))
-        {:stdout (apply str
-                        (map #(str "CONFLICT (content): Merge conflict in " % "\n")
-                             (keys (:conflicts plan))))
-         :stderr "Automatic merge failed; fix conflicts and then commit the result.\n"
-         :exit 1}
-
         :else
-        (do
-          (repo/prepare-merge! conn plan)
-          (if (some #{"--no-commit"} args)
+        (let [prepared (repo/prepare-merge! conn plan {:message message :labels labels
+                                                       :keep-conflicts? true})]
+          (cond
+            (:open prepared)
+            {:stdout (str (conflict-report prepared labels)
+                          "Automatic merge failed; fix conflicts and then commit the result.\n")
+             :stderr "" :exit 1}
+
+            (some #{"--no-commit"} args)
             (ok "Automatic merge went well; stopped before committing as requested\n")
-            (let [message (or message-option
-                              (str "Merge '" expression "'"))
-                  author (configured-author
-                          (effective-config conn global-config))
-                  commit (repo/commit! conn {:message message :author author})]
-              (ok (str "[" (str/replace (:geschichte.ref/name commit)
-                                        #"^refs/heads/" "") " "
-                       (:geschichte.commit/id commit) "] " message "\n")))))))))
+
+            :else (conclude-merge! conn global-config message)))))))
+
+(defn- git-merge [conn global-config args]
+  (validate-options! "merge" args
+                     {"--ff-only" :flag "--no-commit" :flag
+                      "--no-edit" :flag "-m" :value "--message" :value
+                      "--abort" :flag "--continue" :flag})
+  (if-let [operation (some #{"--abort" "--continue"} args)]
+    (git-merge-control conn global-config operation args)
+    (or (unresolved-conflict conn "Merging" false)
+        (do (refuse-pending-merge! conn "merge")
+            (merge-revision! conn global-config args)))))
 
 (defn- git-merge-base [conn args]
   (validate-options! "merge-base" args {"--is-ancestor" :flag})
@@ -2248,8 +2408,12 @@
   (let [operation (if (contains? #{"push" "pop" "apply" "list" "show"
                                    "drop" "clear"} (first args))
                     (first args) "push")
-        args (if (= operation (first args)) (vec (rest args)) (vec args))]
-    (case operation
+        args (if (= operation (first args)) (vec (rest args)) (vec args))
+        unresolved (when (contains? #{"push" "pop" "apply"} operation)
+                     (needs-merge conn "could not write index"))]
+    (case (if unresolved :unresolved operation)
+      :unresolved unresolved
+
       "list"
       (do
         (validate-options! "stash list" args {})
@@ -2412,6 +2576,7 @@
   (let [expressions (vec (remove #(str/starts-with? % "-") args))]
     (when (empty? expressions)
       (throw (ex-info "cherry-pick requires at least one commit" {})))
+    (refuse-pending-merge! conn "cherry-pick")
     (when-not (:clean? (repo/status conn))
       (throw (ex-info "your local changes would be overwritten by cherry-pick"
                       {})))
@@ -2430,6 +2595,7 @@
                       "-q" :flag "--quiet" :flag})
   (when (some #{"--continue" "--skip" "--abort" "--quit"} args)
     (throw (ex-info "no rebase in progress" {})))
+  (refuse-pending-merge! conn "rebase")
   (when-not (:clean? (repo/status conn))
     (throw (ex-info "cannot rebase: You have unstaged changes." {})))
   (let [onto-name (option-value args nil "--onto")
@@ -2473,13 +2639,43 @@
       (ok (str "Successfully rebased and updated "
                (repo/current-ref conn) ".\n")))))
 
+(defn- checkout-side!
+  "Put our or their version of unmerged paths into the worktree. They stay
+  unmerged until they are added."
+  [conn repo-relative args]
+  (let [separator (index-of args "--")
+        [options operands] (if (neg? separator)
+                             [args (remove #(str/starts-with? % "-") args)]
+                             [(subvec args 0 separator) (subvec args (inc separator))])
+        [side version] (if (= "--ours" (last (filter #{"--ours" "--theirs"} options)))
+                         [:ours "our"] [:theirs "their"])]
+    (when-let [other (first (remove #{"--ours" "--theirs" "-q" "--quiet"}
+                                    (if (neg? separator)
+                                      (filter #(str/starts-with? % "-") args)
+                                      options)))]
+      (throw (ex-info (str "'--ours/--theirs' cannot be used with " other) {:exit 128})))
+    (when (empty? operands)
+      (throw (ex-info "'--ours/--theirs' cannot be used with switching branches" {:exit 128})))
+    (let [open (repo/unmerged conn)
+          paths (expand-repository-paths conn repo-relative operands [])]
+      (when-let [missing (first (filter #(and (open %) (nil? (get-in open [% side]))) paths))]
+        (throw (ex-info (str "path '" missing "' does not have " version " version") {:exit 1})))
+      (repo/restore-paths! conn (remove open paths) {:source :index})
+      (repo/checkout-side! conn (filter open paths) side)
+      (ok))))
+
 (defn- git-checkout [conn repo-relative args]
   (validate-options! "checkout" args
                      {"-f" :flag "--force" :flag
                       "-q" :flag "--quiet" :flag
-                      "-b" :flag "-B" :flag "-c" :flag "-C" :flag})
+                      "-b" :flag "-B" :flag "-c" :flag "-C" :flag
+                      "--ours" :flag "--theirs" :flag})
   (let [separator (index-of args "--")]
-    (if (not (neg? separator))
+    (cond
+      (some #{"--ours" "--theirs"} args)
+      (checkout-side! conn repo-relative args)
+
+      (not (neg? separator))
       (let [revision-name (when (pos? separator)
                             (first (remove #(str/starts-with? % "-")
                                            (subvec args 0 separator))))
@@ -2494,6 +2690,8 @@
                               :staged? (boolean source)
                               :worktree? true})
         (ok))
+
+      :else
       (let [force? (boolean (some #{"-f" "--force"} args))
             quiet? (boolean (some #{"-q" "--quiet"} args))
             create? (boolean (some #{"-b" "-B" "-c" "-C"} args))
@@ -2503,11 +2701,14 @@
           (throw (ex-info "you must specify a branch" {})))
         (when (or (and (not create?) start) (seq extra))
           (throw (ex-info "too many arguments for checkout" {:args args})))
-        (when create?
-          (repo/create-ref! conn name
-                            (when start (revision/require conn start))))
-        (repo/checkout! conn name {:force? force?})
-        (ok (if quiet? "" (str "Switched to branch '" name "'\n")))))))
+        (or (when-not force?
+              (needs-merge conn "you need to resolve your current index first"))
+            (do
+              (when create?
+                (repo/create-ref! conn name
+                                  (when start (revision/require conn start))))
+              (repo/checkout! conn name {:force? force?})
+              (ok (if quiet? "" (str "Switched to branch '" name "'\n")))))))))
 
 (defn- git-rev-parse [conn root repo-relative args]
   (validate-options! "rev-parse" args
@@ -2652,6 +2853,7 @@
   (let [operands (vec (remove #(str/starts-with? % "-") args))]
     (when (> (count operands) 1)
       (throw (ex-info "pull refspecs are not implemented yet" {:args args})))
+    (refuse-pending-merge! conn "merge")
     (let [{:keys [remote url]} (remote-context conn global-config operands)
           result ((require-remote-op remote-ops :pull)
                   {:conn conn :remote remote :url url

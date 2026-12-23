@@ -247,7 +247,34 @@
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one}])
 
-(def schema (into (into base-schema commit-identity) ref-connection))
+;; Added after repositories existed; writers install it like `commit-identity`.
+(def pending-merge
+  [;; The message a merge will be committed with, Git's MERGE_MSG.
+   {:db/ident :geschichte.repo/merge-message
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   ;; A path a merge could not settle, Git's index stages 1, 2 and 3. An absent
+   ;; side has no such file. Each side is an entry with the content, size and
+   ;; mode attributes of `:geschichte.stage`, but no path.
+   {:db/ident :geschichte.unmerged/path
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique :db.unique/identity}
+   {:db/ident :geschichte.unmerged/base
+    :db/valueType :db.type/ref
+    :db/cardinality :db.cardinality/one
+    :db/isComponent true}
+   {:db/ident :geschichte.unmerged/ours
+    :db/valueType :db.type/ref
+    :db/cardinality :db.cardinality/one
+    :db/isComponent true}
+   {:db/ident :geschichte.unmerged/theirs
+    :db/valueType :db.type/ref
+    :db/cardinality :db.cardinality/one
+    :db/isComponent true}])
+
+(def schema
+  (reduce into base-schema [commit-identity ref-connection pending-merge]))
 
 (defn- absent [attributes installed]
   (filterv #(not (contains? installed (:db/ident %))) attributes))
@@ -262,3 +289,8 @@
   "Like `missing-commit-identity`, for `ref-connection`."
   [installed]
   (absent ref-connection installed))
+
+(defn missing-pending-merge
+  "Like `missing-commit-identity`, for `pending-merge`."
+  [installed]
+  (absent pending-merge installed))

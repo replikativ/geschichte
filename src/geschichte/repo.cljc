@@ -328,29 +328,61 @@
                         :before before :after after}))))
            vec)))))
 
+(defn- conflict-kind [{:keys [base ours theirs]}]
+  (cond
+    (and ours theirs) (if base :both-modified :both-added)
+    ours (if base :deleted-by-them :added-by-us)
+    theirs (if base :deleted-by-us :added-by-them)
+    :else :both-deleted))
+
+(defn unmerged
+  "The paths the pending merge could not settle, `{path {:kind :base :ours
+   :theirs}}`. The three sides are tree entries, for `read-entry`; a side
+   without the file is absent. `:kind` is `:both-modified`, `:both-added`,
+   `:deleted-by-us`, `:deleted-by-them`, `:added-by-us` or `:added-by-them`.
+   Staging a path settles it."
+  [conn]
+  (into (sorted-map)
+        (map (fn [[path sides]] [path (assoc sides :kind (conflict-kind sides))]))
+        (query/unmerged @conn)))
+
+(defn- resolved-tx
+  "Forget the conflicts of `paths`, whose index entries are being decided."
+  [db paths]
+  (when-let [open (seq (keys (query/unmerged db)))]
+    (let [paths (set paths)]
+      (mapv (fn [path] [:db/retractEntity [:geschichte.unmerged/path path]])
+            (filter paths open)))))
+
 (defn status-entries
   "Return one structured three-tree status record per changed path.
 
    `:index` describes HEAD-to-index change and `:worktree` describes
-   index-to-worktree change. An unindexed worktree path is `:untracked`."
+   index-to-worktree change. An unindexed worktree path is `:untracked`. A path
+   that a merge left open has only `:unmerged`, its kind as in `unmerged`."
   [conn]
   (platform-async
    (let [head (await (tree conn :head))
          index (index-tree conn)
          work (query/worktree @conn)
+         open (unmerged conn)
          paths (sort (set/union (set (keys head))
                                 (set (keys index))
-                                (set (keys work))))]
+                                (set (keys work))
+                                (set (keys open))))]
      (->> paths
           (keep (fn [path]
-                  (let [head-entry (get head path)
+                  (let [conflict (:kind (get open path))
+                        head-entry (get head path)
                         index-entry (get index path)
                         work-entry (get work path)
                         index-kind (change-kind head-entry index-entry)
                         work-kind (if index-entry
                                     (change-kind index-entry work-entry)
                                     (when work-entry :untracked))]
-                    (when (or index-kind work-kind)
+                    (cond
+                      conflict {:path path :unmerged conflict}
+                      (or index-kind work-kind)
                       (cond-> {:path path}
                         index-kind (assoc :index index-kind)
                         work-kind (assoc :worktree work-kind))))))
@@ -468,12 +500,15 @@
           (some? mode) (conj [:db/retract eid :geschichte.stage/mode mode])))
       [])))
 
-(defn stage! [conn paths]
+(defn stage!
+  "Take the worktree's version of `paths`, or their absence, into the index.
+   This also settles paths that a merge left open."
+  [conn paths]
   (platform-async
    (let [paths (mapv normalize-path paths)
          tx-data (vec (mapcat #(stage-tx @conn %) paths))]
-     (when (seq tx-data)
-       (await (transact-data conn tx-data)))
+     (when-let [tx-data (seq (into tx-data (resolved-tx @conn paths)))]
+       (await (transact-data conn (vec tx-data))))
      paths)))
 
 (defn stage-all! [conn]
@@ -481,6 +516,7 @@
    (let [paths (sort (set/union
                       (set (keys (query/stage @conn)))
                       (set (keys (await (head-map conn))))
+                      (set (keys (query/unmerged @conn)))
                       (set (keys (query/worktree @conn)))))]
      (await (stage! conn paths)))))
 
@@ -490,21 +526,25 @@
        sort vec))
 
 (defn status
-  "Return Git-shaped three-tree status data."
+  "Return Git-shaped three-tree status data. If a merge left paths open,
+   they are in `:unmerged` and also count as `:unstaged`."
   [conn]
   (platform-async
    (let [head (await (head-map conn))
          index (stage-map @conn)
          work (query/worktree @conn)
+         open (set (keys (query/unmerged @conn)))
          tracked (set (keys index))]
-     {:branch (current-ref conn)
-      :head (some-> (head-commit conn) :geschichte.commit/id)
-      :staged (changed-paths head index)
-      :unstaged (->> (changed-paths index work)
-                     (filter tracked) vec)
-      :untracked (->> (set/difference (set (keys work)) tracked)
-                      sort vec)
-      :clean? (and (= head index) (= index work))})))
+     (cond->
+      {:branch (current-ref conn)
+       :head (some-> (head-commit conn) :geschichte.commit/id)
+       :staged (changed-paths head index)
+       :unstaged (->> (changed-paths index work)
+                      (filter tracked) (into open) sort vec)
+       :untracked (->> (set/difference (set (keys work)) tracked open)
+                       sort vec)
+       :clean? (and (= head index) (= index work) (empty? open))}
+       (seq open) (assoc :unmerged (vec (sort open)))))))
 
 (defn refs [conn]
   (query/refs @conn))
@@ -515,8 +555,35 @@
          [?repo :geschichte.repo/id]
          [?repo :geschichte.repo/merge-parent ?commit]] @conn))
 
+(defn pending-merge
+  "The merge that the next commit will conclude, or nil: the merged `:parent`
+   commit ID, the `:message` it will get unless told otherwise, and the
+   `:unmerged` paths that must be settled first."
+  [conn]
+  (when-let [parent (merge-parent conn)]
+    {:parent (:geschichte.commit/id parent)
+     :message (:geschichte.repo/merge-message (query/repository @conn))
+     :unmerged (unmerged conn)}))
+
+(defn- end-merge-tx
+  "Forget the pending merge of `db`, if any."
+  [db]
+  (let [{:geschichte.repo/keys [merge-parent merge-message] :as repository} (query/repository db)
+        eid (:db/id repository)]
+    (vec (concat
+          (when merge-parent
+            [[:db/retract eid :geschichte.repo/merge-parent (:db/id merge-parent)]])
+          (when merge-message
+            [[:db/retract eid :geschichte.repo/merge-message merge-message]])
+          (map (fn [path] [:db/retractEntity [:geschichte.unmerged/path path]])
+               (keys (query/unmerged db)))))))
+
 (defn commit!
   "Publish the current staging index as a logical Geschichte commit.
+
+  With a pending merge, this concludes it: the merged commit becomes the second
+  parent, and the message defaults to the one the merge was prepared with.
+  Paths the merge left open must be settled first, see `unmerged`.
 
   With `:amend? true`, replace the current ref tip while retaining the
   amended commit's parents. Pending merges cannot be amended. The old commit
@@ -528,9 +595,13 @@
   [conn {:keys [message author committer time amend?]
          :or {author "unknown"}}]
   (platform-async
-   (when (str/blank? message)
-     (throw (ex-info "Commit message must not be blank" {})))
-   (let [head (head-commit conn)
+   (let [message (if (some? message) message (:message (pending-merge conn)))
+         _ (when (str/blank? message)
+             (throw (ex-info "Commit message must not be blank" {})))
+         _ (when-let [open (seq (keys (query/unmerged @conn)))]
+             (throw (ex-info "Committing is not possible because you have unmerged files"
+                             {:type ::unmerged-files :paths (vec open)})))
+         head (head-commit conn)
          ;; The ref view omits parent order, which an amended merge must keep.
          head (if (and head amend?)
                 (commit-by-id conn (:geschichte.commit/id head))
@@ -578,15 +649,11 @@
                     first-parent
                     (assoc :geschichte.commit/first-parent first-parent))
            tx-data
-           (cond-> (into (schema/missing-commit-identity (d/schema @conn))
-                         [commit
-                          {:geschichte.ref/name ref-name
-                           :geschichte.ref/target [:geschichte.commit/id id]}])
-             second-parent
-             (conj [:db/retract
-                    (:db/id (query/repository @conn))
-                    :geschichte.repo/merge-parent
-                    (:db/id second-parent)]))]
+           (-> (schema/missing-commit-identity (d/schema @conn))
+               (into [commit
+                      {:geschichte.ref/name ref-name
+                       :geschichte.ref/target [:geschichte.commit/id id]}])
+               (into (end-merge-tx @conn)))]
        (await (transact-data conn tx-data))
        (assoc commit :geschichte.ref/name ref-name)))))
 
@@ -793,7 +860,9 @@
    - `:worktree?` replaces working-tree entries.
 
    Missing source entries remove the corresponding destination entry. Other
-   paths, including untracked files, are preserved."
+   paths, including untracked files, are preserved. Replacing the index entry of
+   a path that a merge left open settles it; until then the index has no version
+   of it to restore."
   ([conn paths] (restore-paths! conn paths {}))
   ([conn paths {:keys [source staged? worktree?]
                 :or {staged? false worktree? true}}]
@@ -805,6 +874,10 @@
           view (await (source-view conn source))
           tree (:tree view)
           db @conn
+          _ (when (and worktree? (not staged?) (= :index source))
+              (when-let [open (some (set paths) (keys (query/unmerged db)))]
+                (throw (ex-info (str "path '" open "' is unmerged")
+                                {:type ::unmerged-files :paths [open] :exit 1}))))
           replace-selected (fn [target]
                              (merge (apply dissoc target paths) (select-keys tree paths)))
           _ (when worktree? (validate-worktree! db (replace-selected (query/worktree db))))
@@ -821,7 +894,8 @@
                  (when staged?
                    (concat (retract-paths-tx @conn :geschichte.stage/path [path])
                            (when entry [(stage-entry-tx path entry)]))))))
-            paths))]
+            paths))
+          tx-data (cond-> tx-data staged? (into (resolved-tx db paths)))]
       (await (ensure-tree-content! conn (select-keys tree paths) (fn [_ _] (:db view))))
       (when (seq tx-data) (await (transact-data conn tx-data)))
       paths))))
@@ -869,9 +943,7 @@
                     (concat
                      (retract-paths-tx @conn :geschichte.work/path tracked-paths)
                      (map (fn [[path entry]] (work-entry-tx path entry)) tree)))
-          cancel-merge (when second-parent
-                         [[:db/retract (:db/id (query/repository @conn))
-                           :geschichte.repo/merge-parent (:db/id second-parent)]])
+          cancel-merge (end-merge-tx @conn)
           tx-data (vec (concat [ref-tx] index-tx work-tx cancel-merge))]
       (when (#{:mixed :hard} mode)
         (await (ensure-tree-content! conn tree (fn [_ _] (:db view)))))
@@ -936,34 +1008,6 @@
        (await (stage! conn batch)))
      (d/commit-id @conn))))
 
-(defn prepare-merge!
-  "Install a clean merge plan and remember its second logical parent."
-  [conn {:keys [ours theirs tree conflicts clean?] :as plan}]
-  (platform-async
-   (validate-worktree! @conn tree)
-   (when-not clean?
-     (throw (ex-info "Cannot apply a merge plan with unresolved conflicts"
-                     {:conflicts conflicts})))
-   (when-not (= ours (some-> (head-commit conn) :geschichte.commit/id))
-     (throw (ex-info "Merge plan is stale: HEAD has moved"
-                     {:planned ours
-                      :head (some-> (head-commit conn)
-                                    :geschichte.commit/id)})))
-   (let [current-status (await (status conn))]
-     (when-not (:clean? current-status)
-       (throw (ex-info "Merge requires a clean worktree and index"
-                       {:status current-status}))))
-   (let [repo-id (:geschichte.repo/id (query/repository @conn))
-         tx-data
-         (into (into (retract-entities-tx @conn :geschichte.work/path)
-                     (retract-entities-tx @conn :geschichte.stage/path))
-               (concat (materialize-tx tree)
-                       [{:geschichte.repo/id repo-id
-                         :geschichte.repo/merge-parent
-                         [:geschichte.commit/id theirs]}]))]
-     (await (transact-data conn tx-data))
-     (assoc plan :prepared? true))))
-
 (defn checkout!
   "Switch logical branches and materialize the selected committed tree.
    A successful checkout cancels any pending merge in the same transaction;
@@ -977,7 +1021,9 @@
           ref (or (ref-entity @conn name)
                   (throw (ex-info "Unknown ref" {:ref name})))
           current-status (await (status conn))
-          second-parent (merge-parent conn)
+          _ (when (and (not force?) (seq (:unmerged current-status)))
+              (throw (ex-info "you need to resolve your current index first"
+                              {:type ::unmerged-files :paths (:unmerged current-status)})))
           commit (:geschichte.ref/target ref)
           view (await (source-view conn (or commit :empty)))
           tree (:tree view)
@@ -1004,9 +1050,7 @@
                    [{:geschichte.repo/id
                      (:geschichte.repo/id (query/repository @conn))
                      :geschichte.repo/head name}]
-                   (when second-parent
-                     [[:db/retract (:db/id (query/repository @conn))
-                       :geschichte.repo/merge-parent (:db/id second-parent)]])))]
+                   (end-merge-tx @conn)))]
         (await (ensure-tree-content! conn tree (fn [_ _] (:db view))))
         (await (transact-data conn tx-data))
         name)))))
@@ -1077,6 +1121,19 @@
 ;; Content-level merge — the resolver `merge.core/plan-trees` takes
 ;; ---------------------------------------------------------------------------
 
+(def ^:private max-merge-bytes (* 1 1024 1024))
+
+(defn- file-type [mode] (bit-and mode 61440))
+(def ^:private regular-file 32768)
+
+(defn- merged-mode
+  "The mode of a file changed on both sides, or nil if they disagree."
+  [base ours theirs]
+  (when (= (file-type ours) (file-type theirs))
+    (cond
+      (or (= ours theirs) (= theirs base)) ours
+      (= ours base) theirs)))
+
 (defn content-merger
   "A `:resolve-content` fn for `merge.core/plan-trees`, bound to `conn`.
 
@@ -1090,8 +1147,9 @@
   produce a plausible-looking wrong answer: a side whose bytes are not valid
   UTF-8 or contain a NUL (binary — line merging is meaningless), a side over
   `max-bytes` (a merge is not the place to load an arbitrarily large blob), and
-  any entry whose `:mode` differs across the sides (a file that became a symlink
-  is not a text change).
+  sides that are different kinds of file (one that became a symlink is not a text
+  change) or were both given another mode. If only one side changed the mode, or
+  only one the content, that change is taken.
 
   Optional :read-dbs supplies [base ours theirs] immutable content views; :read-db
   supplies one shared view. Readers use these views even without a budget.
@@ -1099,13 +1157,19 @@
   JVM-shaped: it reads and writes synchronously, which is why it lives here
   rather than in the portable planner."
   ([conn] (content-merger conn nil))
-  ([conn {:keys [max-bytes merge-budget read-db read-dbs] :or {max-bytes (* 1 1024 1024)}}]
+  ([conn {:keys [max-bytes merge-budget read-db read-dbs] :or {max-bytes max-merge-bytes}}]
    (when (and (some? read-dbs) (not (and (vector? read-dbs) (= 3 (count read-dbs)) (every? some? read-dbs))))
      (throw (ex-info "Content merge requires three immutable source views" {})))
    (fn [_path base ours theirs]
-     (let [entries [base ours theirs]]
-       (when (and (apply = (map :mode entries))
-                  (every? #(<= (or (:size %) 0) max-bytes) entries))
+     (let [entries [base ours theirs]
+           mode (apply merged-mode (map :mode entries))]
+       (cond
+         (nil? mode) nil
+         (= (:content base) (:content ours)) (assoc theirs :mode mode)
+         (contains? #{(:content base) (:content ours)} (:content theirs)) (assoc ours :mode mode)
+
+         (every? #(and (= regular-file (file-type (:mode %)))
+                       (<= (or (:size %) 0) max-bytes)) entries)
          (let [texts (mapv (fn [{:keys [content]} source]
                              (try
                                (let [reader (if source (atom source) conn)
@@ -1134,4 +1198,243 @@
                     ;; planning tests did not catch it and the adapter's
                     ;; merge test did.
                     :size (long (bytes/length value))
-                    :mode (:mode ours)}))))))))))
+                    :mode mode}))))))))))
+
+(defn- utf8-text
+  "The text in `value`, or nil if it is not UTF-8 or contains a NUL."
+  [value]
+  (let [text (try (bytes/decode-utf8-strict value)
+                  (catch #?(:clj Exception :cljs :default) _ nil))]
+    (when-not (or (nil? text) (str/includes? text "\u0000"))
+      text)))
+
+(defn- merge-text
+  "The content of `entry` as text, or nil if it is binary or too large."
+  [conn {:keys [content size mode]}]
+  (platform-async
+   (when (and (= regular-file (file-type mode)) (<= size max-merge-bytes))
+     (utf8-text (await (content/read-by-id conn content))))))
+
+(defn- marked-entry
+  "The file with conflict markers for a path both sides have, as
+   `{:entry … :conflicts n}`, or nil if its content cannot be marked."
+  [conn {:keys [base ours theirs]} labels]
+  (platform-async
+   (let [base-text (if base (await (merge-text conn base)) "")
+         ours-text (await (merge-text conn ours))
+         theirs-text (await (merge-text conn theirs))]
+     (when (and base-text ours-text theirs-text)
+       (let [{:keys [text conflicts]} (text/conflict-text base-text ours-text theirs-text labels)
+             value (bytes/utf8 text)
+             id (await (content/transact-content! conn value nil (constantly [])))]
+         {:conflicts conflicts
+          :entry {:content id
+                  :size (long (bytes/length value))
+                  :mode (:mode ours)}})))))
+
+(defn- settle-conflict
+  "What to put into the worktree for a path the plan could not merge:
+   `{:entry :sides :conflict}`, or only `:entry` if it is settled after all."
+  [conn {:keys [kind] :as conflict} labels]
+  (platform-async
+   (let [{:keys [base ours theirs] :as sides}
+         (into {} (filter #(map? (val %))) (select-keys conflict [:base :ours :theirs]))]
+     (cond
+       ;; Each side alone is fine here, only their paths exclude each other.
+       (= :file-directory kind) {:entry (if (= ours base) theirs ours)}
+
+       (not (and ours theirs))
+       {:entry (or ours theirs) :sides sides :conflict :modify-delete}
+
+       (not= (file-type (:mode ours)) (file-type (:mode theirs)))
+       {:entry ours :sides sides :conflict :distinct-types}
+
+       :else
+       (let [marked (await (marked-entry conn sides labels))
+             mode (merged-mode (:mode base) (:mode ours) (:mode theirs))]
+         (if (and base mode (= 0 (:conflicts marked)))
+           {:entry (assoc (:entry marked) :mode mode)}
+           (cond-> {:entry (assoc (or (:entry marked) ours) :mode (or mode (:mode ours)))
+                    :sides sides
+                    :conflict (if base :content :add-add)}
+             (nil? marked) (assoc :unmarked (if (some #(> (:size %) max-merge-bytes) (vals sides))
+                                              :large :binary)))))))))
+
+(defn- free-path [taken? path label]
+  (let [path (str path "~" (str/replace label "/" "_"))]
+    (first (clojure.core/remove taken? (cons path (map #(str path "_" %) (range)))))))
+
+(defn- move-aside
+  "A file cannot stay where the other side has a directory. As in Git it moves
+   to `path~label` and is left open."
+  [files trees labels]
+  (let [taken? (into (set (keys files)) (mapcat keys) (vals trees))]
+    (reduce (fn [files path]
+              (let [{:keys [entry sides] :as file} (get files path)
+                    side (if (get-in trees [:ours path]) :ours :theirs)]
+                (-> files
+                    (dissoc path)
+                    (assoc (free-path taken? path (get labels side))
+                           (assoc file
+                                  :sides (or sides {side entry})
+                                  :moved {:from path :side side})))))
+            files
+            (distinct (map first (path-tree/prefix-conflicts (keys files)))))))
+
+(defn- replace-tree-tx
+  "Turn the entries `before` into `after`, touching only what differs."
+  [db attribute entry-tx before after]
+  (let [paths (filter #(not= (get before %) (get after %))
+                      (set/union (set (keys before)) (set (keys after))))]
+    (into (retract-paths-tx db attribute paths)
+          (keep (fn [path] (when-let [entry (get after path)] (entry-tx path entry))))
+          paths)))
+
+(defn- unmerged-tx [path sides]
+  (into {:geschichte.unmerged/path path}
+        (map (fn [[side {:keys [content size mode]}]]
+               [(keyword "geschichte.unmerged" (name side))
+                {:geschichte.stage/content [:geschichte.content/id content]
+                 :geschichte.stage/size size
+                 :geschichte.stage/mode mode}]))
+        sides))
+
+(defn prepare-merge!
+  "Install a merge plan in the worktree and index and remember its second
+   logical parent. `commit!` concludes the merge, `abort-merge!` undoes it.
+
+   Options:
+   - `:message` is the commit message `commit!` will use by default.
+   - `:keep-conflicts?` also accepts a plan with conflicts, which is otherwise
+     refused. As in Git, what could be merged is staged. A text changed
+     differently on both sides gets conflict markers; of other files the
+     worktree keeps our version, or the one that still exists. These paths are
+     left open: edit them and `stage!` them, see `unmerged`.
+   - `:labels` name the sides in conflict markers; `:ours` is \"HEAD\" and
+     `:theirs` the commit ID by default.
+
+   Returns the plan with `:prepared?` and, if paths were left open, `:open`, a
+   vector with a map for each of them:
+   - `:path`, and `:sides` with its `:base`, `:ours` and `:theirs` entries;
+   - `:conflict`, one of `:content`, `:add-add`, `:modify-delete`,
+     `:distinct-types`, or absent if only the path was in the way;
+   - `:unmarked` with `:binary` or `:large` if it could not get markers;
+   - `:moved {:from path :side side}` if it had to make way for a directory."
+  ([conn plan] (prepare-merge! conn plan nil))
+  ([conn {:keys [base ours theirs tree conflicts clean?] :as plan}
+    {:keys [message keep-conflicts? labels]}]
+   (platform-async
+    (when-not (or clean? keep-conflicts?)
+      (throw (ex-info "Cannot apply a merge plan with unresolved conflicts"
+                      {:conflicts conflicts})))
+    (when clean? (validate-worktree! @conn tree))
+    (when-not (= ours (some-> (head-commit conn) :geschichte.commit/id))
+      (throw (ex-info "Merge plan is stale: HEAD has moved"
+                      {:planned ours
+                       :head (some-> (head-commit conn)
+                                     :geschichte.commit/id)})))
+    (when (merge-parent conn)
+      (throw (ex-info "Another merge is pending" {:type ::pending-merge})))
+    (let [current-status (await (status conn))]
+      (when-not (:clean? current-status)
+        (throw (ex-info "Merge requires a clean worktree and index"
+                        {:status current-status}))))
+    (let [labels (merge {:ours "HEAD" :theirs (str theirs)} labels)
+          files (volatile! (into {} (map (fn [[path entry]] [path {:entry entry}])) tree))]
+      (when-not clean?
+        (let [base-view (await (source-view conn base))
+              ours-view (await (source-view conn ours))
+              theirs-view (await (source-view conn theirs))
+              views {:base base-view :ours ours-view :theirs theirs-view}]
+          ;; Only the plan of a clean merge comes with its content.
+          (await (ensure-tree-content!
+                  conn tree
+                  (fn [path {:keys [content]}]
+                    (some (fn [view] (when (= content (get-in view [:tree path :content])) (:db view)))
+                          (vals views)))))
+          (doseq [side [:base :ours :theirs]]
+            (await (ensure-tree-content!
+                    conn
+                    (into {} (keep (fn [[path conflict]]
+                                     (when (map? (get conflict side)) [path (get conflict side)])))
+                          conflicts)
+                    (fn [_ _] (get-in views [side :db])))))
+          (doseq [[path conflict] conflicts]
+            (let [settled (await (settle-conflict conn conflict labels))]
+              (vswap! files assoc path settled)))
+          (vswap! files move-aside (update-vals views :tree) labels)))
+      (let [db @conn
+            files @files
+            work (into {} (map (fn [[path file]] [path (:entry file)])) files)
+            open (into (sorted-map) (filter #(:sides (val %))) files)
+            ;; Until it is settled, the index has our version of an open path.
+            index (into {} (keep (fn [[path {:keys [entry sides moved]}]]
+                                   (cond (nil? sides) [path entry]
+                                         (and (:ours sides) (not moved)) [path (:ours sides)])))
+                        files)
+            _ (validate-worktree! db work)
+            _ (path-tree/assert-valid! index)
+            tx-data
+            (-> (schema/missing-pending-merge (d/schema db))
+                (into (replace-tree-tx db :geschichte.work/path work-entry-tx (query/worktree db) work))
+                (into (replace-tree-tx db :geschichte.stage/path stage-entry-tx (stage-map db) index))
+                (into (map (fn [[path {:keys [sides]}]] (unmerged-tx path sides))) open)
+                (conj (cond-> {:geschichte.repo/id (:geschichte.repo/id (query/repository db))
+                               :geschichte.repo/merge-parent [:geschichte.commit/id theirs]}
+                        message (assoc :geschichte.repo/merge-message message))))]
+        (await (transact-data conn tx-data))
+        (cond-> (assoc plan :prepared? true)
+          (seq open) (assoc :open (mapv (fn [[path file]] (assoc (dissoc file :entry) :path path))
+                                        open))))))))
+
+(defn checkout-side!
+  "Put the version of `side`, `:base`, `:ours` or `:theirs`, of open paths into
+   the worktree. They stay open until they are staged, see `unmerged`."
+  [conn paths side]
+  (platform-async
+   (let [paths (mapv normalize-path paths)
+         db @conn
+         open (query/unmerged db)
+         work (query/worktree db)
+         entries (into {} (map (fn [path]
+                                 [path (or (get-in open [path side])
+                                           (throw (ex-info "Path has no such version"
+                                                           {:path path :side side})))]))
+                       paths)
+         tx-data (replace-tree-tx db :geschichte.work/path work-entry-tx work (merge work entries))]
+     (validate-worktree! db (merge work entries))
+     (when (seq tx-data) (await (transact-data conn tx-data)))
+     paths)))
+
+(defn abort-merge!
+  "Undo the pending merge and go back to HEAD, as `git merge --abort`. Files the
+   merge did not touch keep changes made since; a staged file that was edited
+   again is refused, because its content is nowhere else."
+  [conn]
+  (platform-async
+   (when-not (merge-parent conn)
+     (throw (ex-info "There is no merge to abort" {:type ::no-pending-merge})))
+   (let [view (await (source-view conn :head))
+         db @conn
+         head (:tree view)
+         index (stage-map db)
+         work (query/worktree db)
+         open (set (keys (query/unmerged db)))
+         staged (changed-paths head index)
+         _ (when-let [edited (seq (filter #(and (not (open %)) (not= (get index %) (get work %)))
+                                          staged))]
+             (throw (ex-info (str "Entry '" (first edited) "' not uptodate. Cannot merge.")
+                             {:type ::edited-since-merge :paths (vec edited)})))
+         restore (fn [entries]
+                   (let [paths (into open staged)]
+                     (merge (apply dissoc entries paths) (select-keys head paths))))
+         work-after (restore work)]
+     (validate-worktree! db work-after)
+     (await (ensure-tree-content! conn (select-keys head (into open staged)) (fn [_ _] (:db view))))
+     (await
+      (transact-data
+       conn
+       (-> (replace-tree-tx db :geschichte.work/path work-entry-tx work work-after)
+           (into (replace-tree-tx db :geschichte.stage/path stage-entry-tx index (restore index)))
+           (into (end-merge-tx db)))))
+     (:geschichte.commit/id (head-commit conn)))))

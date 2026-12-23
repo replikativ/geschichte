@@ -95,7 +95,7 @@
     (repo/ensure-tree-content!
      conn (:tree result)
      (fn [path entry]
-       (some (fn [[view tree]] (when (= entry (get tree path)) view))
+       (some (fn [[view tree]] (when (= (:content entry) (:content (get tree path))) view))
              (map vector views trees)))
      {:merge-budget operation}))
   result)
@@ -182,10 +182,14 @@
        (restore-result-content! conn result views trees merge-budget)))))
 
 (defn prepare!
-  "Plan and stage a clean merge. Conflicting plans are returned unchanged and do
-  not mutate the repository. Call `geschichte.repo/commit!` after preparation."
-  [conn ours theirs]
-  (let [result (plan conn ours theirs)]
-    (if (:clean? result)
-      (repo/prepare-merge! conn result)
-      result)))
+  "Plan and stage a merge. Conflicting plans are returned unchanged and do not
+  mutate the repository, unless `:keep-conflicts?` asks to leave their paths open
+  in the worktree; this and the other options are those of
+  `geschichte.repo/prepare-merge!`. Call `geschichte.repo/commit!` after
+  preparation."
+  ([conn ours theirs] (prepare! conn ours theirs nil))
+  ([conn ours theirs {:keys [keep-conflicts?] :as opts}]
+   (let [result (plan conn ours theirs)]
+     (if (or (:clean? result) keep-conflicts?)
+       (repo/prepare-merge! conn result opts)
+       result))))

@@ -268,3 +268,57 @@
                  (when-let [conn @owned] (d/release conn))
                  (<! (d/delete-database cfg))
                  (done)))))))
+
+(deftest node-conflicted-merge
+  (async done
+         (go
+           (let [cfg {:store {:backend :memory :id (random-uuid)}
+                      :schema-flexibility :write :keep-history? true :commit-graph? true}
+                 owned (atom nil)]
+             (try
+               (<! (d/create-database cfg))
+               (let [conn (<! (d/connect cfg {:sync? false}))
+                     write (fn [text] (repo/write! conn "f" (bytes/utf8 text)))]
+                 (reset! owned conn)
+                 (bridge/unwrap-result (<! (take-cps (repo/init! conn))))
+                 (bridge/unwrap-result (<! (take-cps (write "a\nold\n"))))
+                 (bridge/unwrap-result (<! (take-cps (repo/stage-all! conn))))
+                 (let [base (bridge/unwrap-result (<! (take-cps (repo/commit! conn {:message "base"}))))]
+                   (bridge/unwrap-result (<! (take-cps (write "a\ntheirs\n"))))
+                   (bridge/unwrap-result (<! (take-cps (repo/stage-all! conn))))
+                   (let [theirs (bridge/unwrap-result (<! (take-cps (repo/commit! conn {:message "theirs"}))))]
+                     (bridge/unwrap-result (<! (take-cps (repo/reset! conn base {:mode :hard}))))
+                     (bridge/unwrap-result (<! (take-cps (write "a\nours\n"))))
+                     (bridge/unwrap-result (<! (take-cps (repo/stage-all! conn))))
+                     (let [ours (bridge/unwrap-result (<! (take-cps (repo/commit! conn {:message "ours"}))))
+                           base-tree (bridge/unwrap-result (<! (take-cps (repo/tree-at conn base))))
+                           ours-tree (bridge/unwrap-result (<! (take-cps (repo/tree-at conn ours))))
+                           theirs-tree (bridge/unwrap-result (<! (take-cps (repo/tree-at conn theirs))))
+                           plan {:base (:geschichte.commit/id base)
+                                 :ours (:geschichte.commit/id ours)
+                                 :theirs (:geschichte.commit/id theirs)
+                                 :tree {} :clean? false
+                                 :conflicts {"f" {:base (get base-tree "f") :ours (get ours-tree "f")
+                                                  :theirs (get theirs-tree "f")}}}
+                           opts {:keep-conflicts? true :message "Both" :labels {:theirs "feature"}}]
+                       (bridge/unwrap-result (<! (take-cps (repo/prepare-merge! conn plan opts))))
+                       (is (= "a\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n"
+                              (bytes/decode-utf8
+                               (bridge/unwrap-result (<! (take-cps (repo/read conn "f")))))))
+                       (is (= :both-modified (get-in (repo/unmerged conn) ["f" :kind])))
+                       (is (= ["f"] (:unmerged (bridge/unwrap-result (<! (take-cps (repo/status conn)))))))
+                       (bridge/unwrap-result (<! (take-cps (repo/abort-merge! conn))))
+                       (is (nil? (repo/pending-merge conn)))
+                       (is (= ours-tree (repo/worktree conn)))
+                       (bridge/unwrap-result (<! (take-cps (repo/prepare-merge! conn plan opts))))
+                       (bridge/unwrap-result (<! (take-cps (repo/checkout-side! conn ["f"] :theirs))))
+                       (bridge/unwrap-result (<! (take-cps (repo/stage! conn ["f"]))))
+                       (let [commit (bridge/unwrap-result (<! (take-cps (repo/commit! conn {}))))]
+                         (is (= "Both" (:geschichte.commit/message commit)))
+                         (is (= 2 (count (:geschichte.commit/parents commit)))))))))
+               (catch :default error
+                 (is false (str "Node conflicted merge test failed: " (.-message error))))
+               (finally
+                 (when-let [conn @owned] (d/release conn))
+                 (<! (d/delete-database cfg))
+                 (done)))))))

@@ -28,7 +28,7 @@ private preparation; no successful checkout should be exposed in that case.
 | Native import | `ges import-git` | normal, bare, and linked-worktree discovery; loose/packed SHA-1 and SHA-256 objects, packed/loose refs, symbolic HEAD, alternates, useful config, safe in-place opt-in |
 | Inspect | `status`, `diff`, `log`, `show`, `ls-files`, `rev-parse`, `merge-base` | common agent forms, short/porcelain-v1 status, two/three-dot revision ranges, history path filtering, name/stat output, formatted log, commit patches, `REV:path`, and ancestry exit-status checks |
 | Stage/commit | `add`, `commit`, `rm`, `mv`, `restore`, `reset`, `clean` | three-tree local workflow, ignores/force-add, tracked `commit -a/-am`, path restore/reset, safe clean force policy |
-| Refs | `branch`, `switch`, `checkout`, `tag`, `merge` | branch start points, lightweight tags, fast-forward and clean two-parent merges; conflicts are reported without unsafe partial mutation |
+| Refs | `branch`, `switch`, `checkout`, `tag`, `merge` | branch start points, lightweight tags, fast-forward and two-parent merges; conflicts leave markers in the files and unmerged paths in the index, settled with `add`, `rm`, or `checkout --ours`/`--theirs`, and concluded with `commit`, `merge --continue`, or `merge --abort` |
 | Configuration | `config`, `remote` | local values/remotes persist in Datahike; host-global values are layered above them |
 | Network | `fetch`, `pull`, `push` | one named remote, all advertised refs, fast-forward-only pull, one branch refspec; push sends only what the advertised refs lack and refuses to discard remote commits without `--force`; successful remote clones retain origin/upstream; fetches transfer only missing objects and move no ref unless its whole history has arrived; transport I/O is injected by the host |
 | Workspaces | `worktree list/add/remove/prune` | physical JVM projections and Muschel mounts; named refs, `-b`/`-B`, conservative dirty removal, force removal, stale pruning, and multiple isolated checkouts of the same logical ref |
@@ -73,8 +73,17 @@ path ambiguity diagnostics matching Git.
   existing exact-object store, so incremental fetches use the same bounded
   primitive scanner as full clones.
 - Pull accepts only explicit fast-forward-only behavior at the command layer.
-- Merge does not yet install Git-compatible unmerged index stages or conflict
-  markers; it reports conflicts and leaves the worktree untouched.
+- A merge starts only in a clean worktree without untracked files, while Git
+  minds only the files it would overwrite.
+- Merges do not follow renames, and a file that both sides turned into
+  different kinds of file (say one into a symbolic link) stays as ours instead of
+  being kept twice. Text over 1 MiB counts as binary.
+- For an unmerged path `diff` compares the worktree with our version, as
+  `git diff --ours` does; the combined `diff --cc` form is not available, and
+  `--stat`, `--numstat` and `--raw` do not list the path as unmerged. Markers are
+  always in the `merge` style; `merge.conflictStyle` is not read.
+- `cherry-pick` and `rebase` refuse to start or continue on a conflict and leave
+  the repository unchanged.
 - No annotated/signed tags, rename/copy detection, binary patches, submodules,
   linked-Git administrative files, hooks, signing, attributes, filters, or sparse
   checkout. Detached worktrees are rejected before mutation.
@@ -104,8 +113,8 @@ permissions with the host and refuses unsupported history reconstruction.
 2. Host-level clone and fuller fetch/pull/push refspec/upstream behavior.
    Clone must create storage and a host projection, so it intentionally does
    not masquerade as an ordinary command against an already-open connection.
-3. Git-compatible conflict index stages, conflict-marker materialization, abort
-   flows, and then cherry-pick/rebase.
+3. Conflicts in cherry-pick and rebase, with the unmerged paths that merge has,
+   and merges next to unrelated local changes.
 4. Stash and reflog/history recovery.
 5. Plumbing commands only when observed agent/IDE usage requires them.
 

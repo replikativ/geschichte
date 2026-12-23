@@ -3,7 +3,8 @@
             [datahike.api :as d]
             [geschichte.merge :as merge]
             [geschichte.query :as query]
-            [geschichte.repo :as repo]))
+            [geschichte.repo :as repo]
+            [geschichte.schema :as schema]))
 
 (defn- utf8 [s] (.getBytes ^String s "UTF-8"))
 
@@ -166,3 +167,97 @@
         (finally
           (d/release conn)
           (d/delete-database cfg))))))
+
+(defn- with-conflict
+  "Call `f` with a connection on main and two commits that changed `f` and `g`
+  alike, but `f` differently."
+  [f]
+  (let [cfg {:store {:backend :memory :id (random-uuid)}
+             :schema-flexibility :write :keep-history? true :commit-graph? true}
+        _ (d/create-database cfg)
+        conn (d/connect cfg)
+        commit! (fn [files message]
+                  (doseq [[path text] files] (repo/write! conn path (utf8 text)))
+                  (repo/stage-all! conn)
+                  (:geschichte.commit/id (repo/commit! conn {:message message})))]
+    (try
+      ;; A repository from before conflicts were stored.
+      (with-redefs [schema/schema (vec (remove (set schema/pending-merge) schema/schema))]
+        (repo/init! conn))
+      (commit! {"f" "old\n" "g" "g\n"} "base")
+      (repo/branch! conn "feature")
+      (let [ours (commit! {"f" "ours\n"} "ours")]
+        (repo/checkout! conn "feature")
+        (let [theirs (commit! {"f" "theirs\n" "g" "G\n"} "theirs")]
+          (repo/checkout! conn "main")
+          (f {:conn conn :ours ours :theirs theirs})))
+      (finally (d/release conn) (d/delete-database cfg)))))
+
+(defn- text [conn path] (some-> (repo/read conn path) (String. "UTF-8")))
+
+(deftest conflicts-are-refused-unless-asked-for
+  (with-conflict
+    (fn [{:keys [conn ours theirs]}]
+      (is (= {} (repo/unmerged conn)) "also without the attributes")
+      (is (nil? (repo/pending-merge conn)))
+      (let [before @conn
+            plan (merge/prepare! conn ours theirs)]
+        (is (not (:clean? plan)))
+        (is (not (:prepared? plan)))
+        (is (thrown? Exception (repo/prepare-merge! conn plan)))
+        (is (= before @conn))))))
+
+(deftest open-conflicts-are-settled-by-staging
+  (with-conflict
+    (fn [{:keys [conn ours theirs]}]
+      (let [plan (merge/prepare! conn ours theirs {:keep-conflicts? true :message "Both"
+                                                   :labels {:theirs "feature"}})]
+        (is (= [{:path "f" :conflict :content}]
+               (mapv #(select-keys % [:path :conflict]) (:open plan)))))
+      (is (= "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n" (text conn "f")))
+      (let [{:keys [parent message unmerged]} (repo/pending-merge conn)]
+        (is (= [theirs "Both" ["f"]] [parent message (keys unmerged)]))
+        (is (= :both-modified (get-in unmerged ["f" :kind])))
+        (is (= ["old\n" "ours\n" "theirs\n"]
+               (mapv #(String. ^bytes (repo/read-entry conn (get-in unmerged ["f" %])) "UTF-8")
+                     [:base :ours :theirs]))))
+      (is (= [{:path "f" :unmerged :both-modified} {:path "g" :index :modified}]
+             (repo/status-entries conn)))
+      (is (= {:staged ["g"] :unstaged ["f"] :unmerged ["f"] :untracked [] :clean? false}
+             (select-keys (repo/status conn) [:staged :unstaged :unmerged :untracked :clean?])))
+      (let [before @conn
+            refused (fn [f] (try (f) nil (catch Exception error (:type (ex-data error)))))]
+        (is (= ::repo/unmerged-files (refused #(repo/commit! conn {:message "early"}))))
+        (is (= ::repo/unmerged-files (refused #(repo/checkout! conn "feature"))))
+        (is (= ::repo/unmerged-files (refused #(repo/restore-paths! conn ["f"]))))
+        (is (= ::repo/pending-merge (refused #(merge/prepare! conn ours theirs
+                                                              {:keep-conflicts? true}))))
+        (is (= before @conn)))
+      (repo/checkout-side! conn ["f"] :theirs)
+      (is (= "theirs\n" (text conn "f")))
+      (is (seq (repo/unmerged conn)) "a choice is not yet a decision")
+      (repo/stage! conn ["f"])
+      (is (= {} (repo/unmerged conn)))
+      (let [commit (repo/commit! conn {})]
+        (is (= "Both" (:geschichte.commit/message commit)))
+        (is (= #{ours theirs} (set (map second (:geschichte.commit/parents commit)))))
+        (is (nil? (repo/pending-merge conn)))
+        (is (:clean? (repo/status conn)))
+        (is (empty? (d/q '[:find ?e :where [?e :geschichte.stage/content]
+                           (not [?e :geschichte.stage/path])] @conn))
+            "the stored sides are gone")))))
+
+(deftest everything-that-leaves-a-merge-forgets-its-conflicts
+  (doseq [leave! [#(repo/abort-merge! (:conn %))
+                  #(repo/reset! (:conn %) (:ours %) {:mode :hard})
+                  #(repo/checkout! (:conn %) "main" {:force? true})]]
+    (with-conflict
+      (fn [{:keys [conn ours theirs] :as fixture}]
+        (merge/prepare! conn ours theirs {:keep-conflicts? true})
+        (leave! fixture)
+        (is (nil? (repo/pending-merge conn)))
+        (is (= {} (repo/unmerged conn)))
+        (is (:clean? (repo/status conn)))
+        (is (= ["ours\n" "g\n"] [(text conn "f") (text conn "g")]))
+        (is (:prepared? (merge/prepare! conn ours theirs {:keep-conflicts? true}))
+            "and it can start again")))))
