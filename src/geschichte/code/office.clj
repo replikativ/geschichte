@@ -21,7 +21,8 @@
   Formulas are read, not computed. Pictures, charts, formatting and macros are
   only in `:parts`, by which `geschichte.code/diff` tells that they changed."
   (:refer-clojure :exclude [descendants])
-  (:require [clojure.string :as str])
+  (:require [clojure.string :as str]
+            [geschichte.code.cells :as cells])
   (:import [java.io InputStream]
            [java.nio.file Files OpenOption]
            [java.nio.file.attribute FileAttribute]
@@ -37,9 +38,6 @@
   "With more, only formulas, names and text are read, and no more of them."
   5000)
 (def ^:private max-cells 500000)
-(def ^:private max-range-cells
-  "A larger range is used as one name, \"Sheet1!A1:A9999\"."
-  500)
 
 (defn- refuse! [message] (throw (ex-info message {:type ::unreadable})))
 
@@ -227,55 +225,9 @@
 ;; ---------------------------------------------------------------------------
 ;; Excel
 
-(defn- column ^long [letters] (reduce (fn [^long n c] (+ (* 26 n) (- (int c) 64))) 0 letters))
-(defn- letters [^long column]
-  (loop [n column found ""]
-    (if (zero? n) found
-        (recur (quot (dec n) 26) (str (char (+ 65 (rem (dec n) 26))) found)))))
-
-(def ^:private formula-token
-  "A string, or a cell, range or name with its sheet."
-  #"(?x) \"(?:[^\"]|\"\")*\"
-    | (?<![\p{L}\p{N}_.]) (?: ( '(?:[^']|'')+' | [\p{L}_\[][\p{L}\p{N}_.\[\]]* ) ! )?
-      (?: \$?([A-Z]{1,3})\$?([0-9]+) (?: : \$?([A-Z]{1,3})\$?([0-9]+) )? (?![\p{L}\p{N}_.(])
-        | \$?([A-Z]{1,3}) : \$?([A-Z]{1,3}) (?![\p{L}\p{N}_.(])
-        | \$?([0-9]+) : \$?([0-9]+)
-        | ([\p{L}_\\][\p{L}\p{N}_.\\]*) (?![\p{L}\p{N}_.(!]) )")
-
-(defn- formula-uses
-  "What a formula on `sheet` refers to: \"Sheet1!A1\", ranges cell by cell unless
-  they are large, and those of the defined `names` in it."
-  [sheet names formula]
-  (into #{}
-        (mapcat
-         (fn [[_ other c1 r1 c2 r2 ca cb ra rb name]]
-           (let [on (str (if other (str/replace (str/replace other #"^'|'$" "") "''" "'") sheet) "!")]
-             (cond
-               c2 (let [[x1 x2] (sort [(column c1) (column c2)])
-                        [y1 y2] (sort [(parse-long r1) (parse-long r2)])]
-                    (if (> (* (inc (- x2 x1)) (inc (- y2 y1))) (long max-range-cells))
-                      [(str on (letters x1) y1 ":" (letters x2) y2)]
-                      (for [x (range x1 (inc x2)) y (range y1 (inc y2))] (str on (letters x) y))))
-               c1 [(str on c1 r1)]
-               ca [(str on ca ":" cb)]
-               ra [(str on ra ":" rb)]
-               name (when-let [defined (names (str/lower-case name))] [defined])))))
-        (re-seq formula-token formula)))
-
-(defn- moved
-  "A formula as it reads some rows and columns further: Excel stores one that
-  was filled into several cells once."
-  [formula ^long rows ^long columns]
-  (str/replace formula
-               #"\"(?:[^\"]|\"\")*\"|'(?:[^']|'')+'!|(?<![\p{L}\p{N}_.$])(\$?)([A-Z]{1,3})(\$?)([0-9]+)(?![\p{L}\p{N}_.(!])"
-               (fn [[whole c$ c r$ r]]
-                 (if-not c whole
-                         (str c$ (if (= "" c$) (letters (+ columns (column c))) c)
-                              r$ (if (= "" r$) (+ rows (long (parse-long r))) r))))))
-
 (defn- position [address]
   (if-let [[_ c r] (re-matches #"([A-Z]{1,3})([0-9]+)" (str address))]
-    [(column c) (parse-long r)]
+    [(cells/column c) (parse-long r)]
     (refuse! "Invalid cell address")))
 
 (defn- cell
@@ -290,7 +242,7 @@
                    (cond
                      (seq own) (do (when id (vswap! shared assoc id [(position address) own])) own)
                      id (let [[[c0 r0] own] (@shared id) [c1 r1] (position address)]
-                          (when own (moved own (- (long r1) (long r0)) (- (long c1) (long c0))))))))
+                          (when own (cells/shifted own (- (long r1) (long r0)) (- (long c1) (long c0))))))))
         kind (attribute element "t")]
     (cond
       source [:formula (str "=" source)]
@@ -311,11 +263,11 @@
     (cond->
      {:forms (into (vec (for [[name formula] names]
                           (form path :name name (str "=" formula) (qualify [name])
-                                (qualify (formula-uses "" defined formula)))))
+                                (qualify (cells/formula-uses "" defined formula)))))
                    (map (fn [[sheet address kind text]]
                           (let [name (str sheet "!" address)]
                             (form path (if (= :formula kind) :formula :value) name text (qualify [name])
-                                  (if (= :formula kind) (qualify (formula-uses sheet defined text)) #{})))))
+                                  (if (= :formula kind) (qualify (cells/formula-uses sheet defined text)) #{})))))
                    kept)}
       (not= (count kept) (count cells))
       (assoc :error (str "Only " (count kept) " of " (count cells) " cells: "
@@ -331,32 +283,26 @@
         strings (mapv text (all package "xl/sharedStrings.xml" "si"))
         cells (reduce
                (fn [cells sheet]
-                 (let [name (attribute sheet "name") shared (volatile! {})]
+                 (let [name (attribute sheet "name") shared (volatile! {})
+                       ;; A row or cell without its address is the next one.
+                       at (volatile! [0 0])]
                    (elements package (str (targets (attribute sheet :rel))) #{"c"}
-                             (fn [cells element]
-                               (if-let [[kind text] (cell strings shared element)]
-                                 (add-cell cells [name (attribute element "r") kind text])
-                                 cells))
-                             cells)))
+                             (fn [cells {:keys [tag] :as element}]
+                               (let [address (attribute element "r") [c r] @at]
+                                 (if (= "row" tag)
+                                   (do (vreset! at [0 (or (some-> address parse-long) (inc (long r)))]) cells)
+                                   (let [[c r] (vreset! at (if address (position address) [(inc (long c)) r]))
+                                         address (str (cells/letters c) r)]
+                                     (if-let [[kind text] (cell strings shared (assoc-in element [:attributes "r"] address))]
+                                       (add-cell cells [name address kind text])
+                                       cells)))))
+                             cells #{"row"})))
                [] (all package part "sheet"))]
     (workbook complete? path cells
               (for [name (all package part "definedName")
                     :when (not (or (= "1" (attribute name "hidden"))
                                    (str/starts-with? (attribute name "name") "_xlnm.")))]
                 [(attribute name "name") (content name)]))))
-
-(defn- touches?
-  "Whether a use of a range is of one of the `defined` cells."
-  [use defined]
-  (when-let [[_ sheet c1 r1 c2 r2] (re-matches #"(?s)(.*!)([A-Z]*)([0-9]*):([A-Z]*)([0-9]*)" use)]
-    (let [within? (fn [low value high] (or (= "" low) (<= (long low) (long value) (long high))))
-          [c1 c2] (if (= "" c1) ["" ""] [(column c1) (column c2)])
-          [r1 r2] (if (= "" r1) ["" ""] [(parse-long r1) (parse-long r2)])]
-      (some (fn [^String name]
-              (when (str/starts-with? name sheet)
-                (when-let [[_ c r] (re-matches #"([A-Z]+)([0-9]+)" (subs name (count sheet)))]
-                  (and (within? c1 (column c) c2) (within? r1 (parse-long r) r2)))))
-            defined))))
 
 ;; ---------------------------------------------------------------------------
 ;; PowerPoint
@@ -495,7 +441,7 @@
                                              found)))))]
                     (-> (reduce (fn [state i]
                                   (reduce (fn [state [column kind text]]
-                                            (update state :cells add-cell [sheet (str (letters column) (+ row (long i))) kind text]))
+                                            (update state :cells add-cell [sheet (str (cells/letters column) (+ row (long i))) kind text]))
                                           state found))
                                 state (if (seq found) (range times) nil))
                         (assoc :row (+ row times)))))
@@ -548,12 +494,13 @@
   "For the index: `(code/index! conn {:readers [code/clojure office/reader]})`.
   Of a workbook with more than 5,000 cells it reads formulas and text only, up
   to that number, and says so in the `:error` of the file."
-  {:name :office :version 2
+  {:name :office :version 3
    :extensions #{"docx" "docm" "dotx" "dotm" "xlsx" "xlsm" "xltx" "xltm"
                  "pptx" "pptm" "potx" "potm" "ppsx" "ppsm"
                  "odt" "ott" "ods" "ots" "odp" "otp"}
    :max-bytes (* 25 1024 1024)
-   :read (partial read-office false) :touches? touches?})
+   :read (partial read-office false) :touches? cells/touches?
+   :moves cells/moves :follow cells/follow})
 
 (def complete-reader
   "For `geschichte.code/diff`: reads every cell, up to half a million."

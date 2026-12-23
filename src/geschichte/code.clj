@@ -98,7 +98,15 @@
 
   For `diff`, a reader may return `:parts`, a map from what else is in the file
   to a digest, and have a function `:touches?` of a used name and a set of
-  defined ones, for names that stand for several, like a range of cells."
+  defined ones, for names that stand for several, like a range of cells. When
+  names are positions, like \"Sheet1!B5\", it may also have
+
+    :moves   a function of the forms of an old and a new version, that returns
+             data on what moved between them, nil for nothing
+    :follow  a function of such data, that returns one of an old form: the form
+             as it reads after that. When it has another name, `:was` is the one
+             it had; it is `:gone` if it no longer is there, and `:broken` if
+             something that it uses is not."
   {:name :clojure :version 1 :extensions read/extensions
    :read (fn [path ^bytes payload] (read/file path (String. payload "UTF-8")))})
 
@@ -534,7 +542,15 @@
   either of them nil when there is no file. Needs no repository. A map with
 
     :changes   forms that were added, removed or edited, as `:kind`, `:name`,
-               `:defines`, and the text `:before` and `:after`, nil for none
+               `:defines`, and the text `:before` and `:after`, nil for none.
+               When rows were inserted or deleted, cells that only moved are no
+               changes. `:name` is then that in the new version, `:was` that in
+               the old one if it is another or the row is gone, and a formula
+               `:before` is as the move alone would have left it
+    :moves     the rows and columns that were inserted, by their numbers in the
+               new version, or deleted, by those in the old one, such as
+               `{:sheet \"Budget\" :inserted \"5:7\"}`. It is what explains the
+               difference with the fewest changes
     :affected  forms of the new version that are the same but use what changed,
                such as formulas over an edited cell, as `:kind`, `:name`,
                `:defines` and `:text`
@@ -549,14 +565,20 @@
   ([path before after opts]
    (when-let [reader (reader-for (options->readers opts) path)]
      (let [[old new] (map #(when % (read-file reader path %)) [before after])
-           removed (unpaired (:forms old) (:forms new))
-           added (unpaired (:forms new) (:forms old))
+           moves (when-let [moves (:moves reader)]
+                   (when (and old new) (moves (:forms old) (:forms new))))
+           old-forms (if moves (mapv ((:follow reader) moves) (:forms old)) (:forms old))
+           ;; These are changes whatever is in their place now.
+           lost? (some-fn :gone :broken)
+           kept (remove lost? old-forms)
+           removed (into (unpaired kept (:forms new)) (filter lost?) old-forms)
+           added (unpaired (:forms new) kept)
            ;; The same thing in both versions is paired in order.
            numbered (fn [forms]
                       (second (reduce (fn [[seen rows] form]
-                                        (let [id [(:kind form) (:name form) (:defines form)]
+                                        (let [id [(:name form) (:defines form) (:gone form)]
                                               ;; What has no name is not the same thing.
-                                              id (if (seq (:defines form)) id [id (:text form)])]
+                                              id (if (seq (:defines form)) id [id (:kind form) (:text form)])]
                                           [(update seen id (fnil inc 0))
                                            (conj rows [[id (seen id 0)] form])]))
                                       [{} []] forms)))
@@ -569,13 +591,28 @@
                     (:error old) (assoc :before (:error old))
                     (:error new) (assoc :after (:error new)))]
        (cond-> {:changes (into (mapv (fn [[id form]]
-                                       (assoc (shown form) :before (:text (old-by-id id)) :after (:text form)))
+                                       (let [{:keys [text was]} (old-by-id id)]
+                                         (cond-> (assoc (shown form) :before text :after (:text form))
+                                           was (assoc :was was))))
                                      new-rows)
                                (for [[id form] old-rows :when (not (contains? new-by-id id))]
-                                 (assoc (shown form) :before (:text form) :after nil)))
-                :affected (let [changed (into removed added)]
-                            (mapv #(assoc (shown %) :text (:text %))
-                                  (affected (remove (set added) (:forms new)) changed (:touches? reader))))}
+                                 (cond-> (assoc (shown form) :before (:text form) :after nil)
+                                   (:was form) (assoc :was (:was form)))))
+                :affected (let [touches? (:touches? reader)
+                                unchanged (remove (set added) (:forms new))
+                                ;; What is gone has a name of the old version, by
+                                ;; which something else may go now.
+                                gone (into #{} (comp (filter :gone) (mapcat :defines)) removed)
+                                heirs (into #{} (comp (filter (fn [{:keys [uses]}]
+                                                                (or (some gone uses)
+                                                                    (when touches? (some #(touches? % gone) uses)))))
+                                                      (mapcat :defines))
+                                            (when (seq gone) kept))
+                                direct (filter #(some heirs (:defines %)) unchanged)
+                                changed (concat (remove :gone removed) added direct)
+                                found (into (set direct) (affected unchanged changed touches?))]
+                            (into [] (comp (filter found) (map #(assoc (shown %) :text (:text %)))) unchanged))}
+         moves (assoc :moves moves)
          (seq parts) (assoc :parts (vec (sort parts)))
          (seq errors) (assoc :errors errors))))))
 

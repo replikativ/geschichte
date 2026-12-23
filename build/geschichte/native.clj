@@ -14,7 +14,8 @@
 (def ^:private optional-namespaces
   "Integrations that are not part of the standalone native CLI. Most require
    dependencies supplied by their own aliases."
-  #{'geschichte.code.embed
+  #{'geschichte.code.cells
+    'geschichte.code.embed
     'geschichte.code.office
     'geschichte.yggdrasil})
 

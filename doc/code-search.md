@@ -158,6 +158,23 @@ all of history, and only those.
 ;;     :parts    ["xl/worksheets/sheet1.xml"]}
 ```
 
+When rows or columns were inserted or deleted, the cells that only moved are not
+changes, and neither are formulas that were adjusted to it:
+
+```clojure
+;; => {:moves   [{:sheet "Budget" :inserted "5:5"}]
+;;     :changes [{:kind :value :name "Budget!B5" :before nil :after "120" …}
+;;               {:kind :value :name "Budget!B9" :was "Budget!B8" :before "20" :after "25" …}]
+;;     …}
+```
+
+A program that inserts a row without adjusting the formulas breaks them: they
+are changes then. The moves are found by what is in the cells. They are what
+explains the difference with the fewest changes, not a record of what someone
+did, and together with the changes they are always the whole difference.
+`code/history` does not follow them: it goes by the address of a cell, so where
+a row was inserted above it shows what was at that address before.
+
 `:affected` is what stayed the same but uses what changed, through any number of
 steps. `:parts` are the parts of the document that differ in any way: when there
 are other ones than the changes explain, something changed that is not read, such
