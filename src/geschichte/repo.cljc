@@ -8,6 +8,7 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [datahike.api :as d]
+            [datahike.blob :as blob]
             [geschichte.async :as execution]
             [geschichte.bytes :as bytes]
             [geschichte.budget :as budget]
@@ -476,6 +477,35 @@
      (await (transact-data conn [[:db/retractEntity eid]]))
      true)))
 
+(defn- work-entry-tx [path {:keys [content size mode]}]
+  {:geschichte.work/path path
+   :geschichte.work/content [:geschichte.content/id content]
+   :geschichte.work/size size
+   :geschichte.work/mode mode})
+
+(defn- stage-entry-tx [path {:keys [content size mode]}]
+  {:geschichte.stage/path path
+   :geschichte.stage/state :present
+   :geschichte.stage/content [:geschichte.content/id content]
+   :geschichte.stage/size size
+   :geschichte.stage/mode mode})
+
+(defn- delete-stage-tx [db path]
+  (if-let [stage (stage-row db path)]
+    (let [eid (:db/id stage)
+          content-id (get-in stage [:geschichte.stage/content :geschichte.content/id])
+          size (:geschichte.stage/size stage)
+          mode (:geschichte.stage/mode stage)]
+      ;; Deletion markers remain in the index after commit. Re-staging
+      ;; them must not emit a lookup ref for content that is already gone
+      ;; (or nil-valued scalar retractions).
+      (cond-> [[:db/add eid :geschichte.stage/state :deleted]]
+        content-id (conj [:db/retract eid :geschichte.stage/content
+                          [:geschichte.content/id content-id]])
+        (some? size) (conj [:db/retract eid :geschichte.stage/size size])
+        (some? mode) (conj [:db/retract eid :geschichte.stage/mode mode])))
+    []))
+
 (defn- stage-tx [db path]
   (if-let [work (work-row db path)]
     [{:geschichte.stage/path path
@@ -485,20 +515,7 @@
        (get-in work [:geschichte.work/content :geschichte.content/id])]
       :geschichte.stage/size (:geschichte.work/size work)
       :geschichte.stage/mode (:geschichte.work/mode work)}]
-    (if-let [stage (stage-row db path)]
-      (let [eid (:db/id stage)
-            content-id (get-in stage [:geschichte.stage/content :geschichte.content/id])
-            size (:geschichte.stage/size stage)
-            mode (:geschichte.stage/mode stage)]
-        ;; Deletion markers remain in the index after commit. Re-staging
-        ;; them must not emit a lookup ref for content that is already gone
-        ;; (or nil-valued scalar retractions).
-        (cond-> [[:db/add eid :geschichte.stage/state :deleted]]
-          content-id (conj [:db/retract eid :geschichte.stage/content
-                            [:geschichte.content/id content-id]])
-          (some? size) (conj [:db/retract eid :geschichte.stage/size size])
-          (some? mode) (conj [:db/retract eid :geschichte.stage/mode mode])))
-      [])))
+    (delete-stage-tx db path)))
 
 (defn stage!
   "Take the worktree's version of `paths`, or their absence, into the index.
@@ -661,6 +678,17 @@
   {:store (select-keys (get-in db [:config :store]) [:backend :id])
    :branch (get-in db [:config :branch])})
 
+(defn- check-preparation! [db message amend?]
+  (when (or amend? (str/blank? message))
+    (throw (ex-info "Prepared commits require a message and do not support amend"
+                    {:type ::invalid-preparation})))
+  (let [repository (query/repository db)]
+    (when-not (and repository (query/current-ref db) (d/commit-id db))
+      (throw (ex-info "Repository is not initialized" {:type ::invalid-preparation})))
+    (when (:geschichte.repo/merge-parent repository)
+      (throw (ex-info "Prepared commits do not support pending merges"
+                      {:type ::invalid-preparation})))))
+
 (defn prepare-commit
   "Prepare an ordinary commit (or explicit no-op) from ONE immutable DB.
 
@@ -672,19 +700,12 @@
    are deliberately unsupported. Preparation does not mutate the repository."
   [conn {:keys [message author committer time amend?] :or {author "unknown"}}]
   (platform-async
-   (when (or amend? (str/blank? message))
-     (throw (ex-info "Prepared commits require a message and do not support amend"
-                     {:type ::invalid-preparation})))
    (let [db @conn
+         _ (check-preparation! db message amend?)
          repository (query/repository db)
          ref-name (query/current-ref db)
          head (:geschichte.ref/target (ref-entity db ref-name))
          snapshot (d/commit-id db)]
-     (when-not (and repository ref-name snapshot)
-       (throw (ex-info "Repository is not initialized" {:type ::invalid-preparation})))
-     (when (:geschichte.repo/merge-parent repository)
-       (throw (ex-info "Prepared commits do not support pending merges"
-                       {:type ::invalid-preparation})))
      (let [index (stage-map db)
            _ (path-tree/assert-valid! index)
            head-tree (if head (stage-map (await (snapshot-db db head))) {})
@@ -738,6 +759,108 @@
     (into (schema/missing-commit-identity (d/schema db))
           [commit {:geschichte.ref/name ref
                    :geschichte.ref/target [:geschichte.commit/id (:geschichte.commit/id commit)]}])))
+
+(defn- unchanged-tx
+  "Refuse unless the head, index and working tree of `db` are still those of
+   `before`. Transactions of something else do no harm."
+  [db before]
+  (when-not (or (= (:max-tx before) (:max-tx db))
+                (every? (fn [part] (= (part before) (part db)))
+                        [query/repository #(ref-entity % (query/current-ref %)) query/stage query/worktree]))
+    (throw (ex-info "The repository changed while files were prepared" {:type ::stale-preparation})))
+  [])
+
+(defn- transact-with-contents!
+  "Transact `tx-data`, which refers to the content of `values`."
+  [conn values tx-data]
+  #?(:clj (if (seq values)
+            (content/transact-content-batch!
+             conn (map-indexed (fn [i {:keys [value base-id]}]
+                                 {:value value :base-id base-id
+                                  :tx-fn (constantly (if (zero? i) tx-data []))})
+                               values))
+            (transact-data conn tx-data))
+     :cljs (platform-async
+            (doseq [{:keys [value base-id]} values]
+              (await (content/transact-content! conn value base-id (constantly []))))
+            (await (transact-data conn tx-data)))))
+
+(defn prepare-files
+  "Write and stage `files`, a map from paths to their new bytes, nil to delete
+   one, and prepare a commit of just these changes on the current branch. On the
+   JVM this takes a single transaction, and none if nothing changes. Returns the
+   plan for `prepared-commit-tx`, as `prepare-commit` does, of which this takes
+   the options, and
+
+     :basis             the id of the commit that `files` are meant for, nil for
+                        an unborn branch. Another head is refused with
+                        `::stale-basis`.
+     :discard-changes?  for a repository whose working tree and index serve only
+                        such commits: other changes in them, which an interrupted
+                        one has left, are undone. Without it, changes to other
+                        files stay in the working tree, and those in the index
+                        are refused with `::staged-changes`.
+
+   A file keeps its mode. The bytes replace local changes to the same file."
+  [conn files {:keys [basis message amend? discard-changes?] :as opts}]
+  (platform-async
+   (let [db @conn
+         _ (check-preparation! db message amend?)
+         head-id (:geschichte.commit/id (head-commit conn))
+         _ (when (and (contains? opts :basis) (not= basis head-id))
+             (throw (ex-info "The branch has another head than the files are meant for"
+                             {:type ::stale-basis :basis basis :head head-id})))
+         named (mapv (fn [[path value]] [(normalize-path path) value]) files)
+         files (into (sorted-map) named)
+         _ (when-not (= (count named) (count files))
+             (throw (ex-info "Two names of the same file" {:paths (mapv first named)})))
+         head (await (head-map conn))
+         index (stage-map db)
+         work (query/worktree db)
+         _ (when-not discard-changes?
+             (when-let [staged (seq (clojure.core/remove #(contains? files %) (changed-paths head index)))]
+               (throw (ex-info "The index has changes to other files"
+                               {:type ::staged-changes :paths (vec staged)}))))
+         entries (into {} (for [[path value] files]
+                            [path (when value
+                                    {:content (blob/blob-id value) :size (long (bytes/length value))
+                                     :mode (long (:mode (or (get index path) (get head path)) default-mode))})]))
+         replace-files (fn [tree]
+                         (reduce-kv (fn [tree path entry]
+                                      (if entry (assoc tree path entry) (dissoc tree path)))
+                                    tree entries))
+         new-index (path-tree/assert-valid! (replace-files (if discard-changes? head index)))
+         new-work (validate-worktree! db (replace-files (if discard-changes? head work)))
+         staged (changed-paths index new-index)
+         written (changed-paths work new-work)
+         tx-data (concat
+                  (mapcat #(if-let [entry (get new-index %)]
+                             [(stage-entry-tx % entry)]
+                             (delete-stage-tx db %))
+                          staged)
+                  (map #(if-let [entry (get new-work %)]
+                          (work-entry-tx % entry)
+                          [:db/retractEntity [:geschichte.work/path %]])
+                       written))]
+     (when (seq tx-data)
+       (await (transact-with-contents!
+               conn
+               (vec (for [path (distinct (concat staged written))
+                          :let [value (get files path)] :when value]
+                      {:value value :base-id (:content (get head path))}))
+               (into [[:db.fn/call unchanged-tx db]] tx-data))))
+     (await (prepare-commit conn (dissoc opts :basis :discard-changes?))))))
+
+(defn commit-files!
+  "Commit `files`, a map from paths to their new bytes, nil to delete one. Takes
+   the options of `prepare-files`. Returns the commit, or nil if nothing changes.
+   To publish other data in the same transaction, use `prepare-files`."
+  [conn files opts]
+  (platform-async
+   (let [{:keys [commit ref] :as plan} (await (prepare-files conn files opts))]
+     (when commit
+       (await (transact-data conn [[:db.fn/call prepared-commit-tx plan]]))
+       (assoc commit :geschichte.ref/name ref)))))
 
 (defn create-ref!
   "Create a logical ref at `commit` (or current HEAD when omitted)."
@@ -821,19 +944,6 @@
                :in $ ?attr [?path ...]
                :where [?e ?attr ?path]]
              db attr (vec paths))))
-
-(defn- work-entry-tx [path {:keys [content size mode]}]
-  {:geschichte.work/path path
-   :geschichte.work/content [:geschichte.content/id content]
-   :geschichte.work/size size
-   :geschichte.work/mode mode})
-
-(defn- stage-entry-tx [path {:keys [content size mode]}]
-  {:geschichte.stage/path path
-   :geschichte.stage/state :present
-   :geschichte.stage/content [:geschichte.content/id content]
-   :geschichte.stage/size size
-   :geschichte.stage/mode mode})
 
 (defn restore-paths!
   "Restore exact repository paths from the index, HEAD, or a logical commit.

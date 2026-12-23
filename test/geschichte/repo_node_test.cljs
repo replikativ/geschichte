@@ -143,7 +143,15 @@
                    (let [noop (bridge/unwrap-result
                                (<! (take-cps (repo/prepare-commit conn {:message "No change"}))))]
                      (is (:noop? noop))
-                     (is (= [] (repo/prepared-commit-tx @conn noop))))))
+                     (is (= [] (repo/prepared-commit-tx @conn noop)))))
+                 (let [commit! (fn [files] (take-cps (repo/commit-files! conn files {:message "Files" :basis (:geschichte.commit/id (repo/head-commit conn))})))
+                       commit (bridge/unwrap-result
+                               (<! (commit! {"a.txt" (bytes/utf8 "a") "b.txt" (bytes/utf8 "b") "wiki/brief.md" nil})))]
+                   (is (= (:geschichte.commit/id commit) (:geschichte.commit/id (repo/head-commit conn))))
+                   (is (= ["a.txt" "b.txt"] (keys (bridge/unwrap-result (<! (take-cps (repo/tree conn :head)))))))
+                   (is (= "b" (bytes/decode-utf8 (bridge/unwrap-result (<! (take-cps (repo/read conn "b.txt")))))))
+                   (is (:clean? (bridge/unwrap-result (<! (take-cps (repo/status conn))))))
+                   (is (nil? (bridge/unwrap-result (<! (commit! {"a.txt" (bytes/utf8 "a")})))))))
                (catch :default error (is false (str "Prepared publication failed: " error)))
                (finally
                  (when-let [conn @owned] (d/release conn))
