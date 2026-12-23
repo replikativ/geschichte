@@ -164,6 +164,37 @@ A reader is a map with a pure function, so you can write one for other files:
 see the docstring of `code/clojure`. One that is added later reads its files in
 all of history, and only those.
 
+## Markdown
+
+`geschichte.code.markdown` reads Markdown with the wiki links, block anchors and
+properties of Obsidian. It needs the libraries of the `:markdown` alias:
+
+```clojure
+(require '[geschichte.code.markdown :as markdown])
+(def readers [code/clojure markdown/reader])
+
+(code/index! conn {:readers readers})
+(code/history @conn "notes/plan.md#Costs")            ; a section
+(code/history @conn "notes/plan.md#property-status")  ; a property
+(code/uses conn "[[plan]]" {:readers readers})        ; wiki links to a note
+(code/uses conn "notes/plan.md" {:readers readers})   ; links with a path
+(code/uses conn "geschichte.repo/commit!" {:readers readers}) ; code and what documents it
+```
+
+A section goes up to the next heading, of whatever level. A section also has the
+names by which links go to it, `"notes/plan.md#open-questions"` or
+`"notes/plan.md#^block-id"`. Vars and keywords count when inline code names them
+with their namespace. Wiki links are stored as they are written, in lower case:
+two notes in different directories can both be `"[[plan]]"`, but only one is
+`"[[projects/plan]]"`.
+
+Files that are not UTF-8, larger than 2 MB, or whose properties are no valid YAML
+are listed under `:unreadable`.
+
+The parser below it, `geschichte.markdown`, can be used by itself. `parse` returns
+the syntax with its places in the source, and `patch` edits the source without
+changing anything else in it. It comes from Simmis.
+
 ## PDF files
 
 `geschichte.code.pdf` reads the text of PDF files. It needs PDFBox, so add
