@@ -21,6 +21,7 @@
             [clojure.set :as set]
             [clojure.string :as str]
             [datahike.api :as d]
+            [geschichte.code.alias :as alias]
             [geschichte.code.read :as read]
             [geschichte.git.checkout :as checkout]
             [geschichte.git.ls-refs :as ls-refs]
@@ -52,6 +53,8 @@
      (attribute :code.form/defines :db.type/string many indexed)
      (attribute :code.form/uses :db.type/string many indexed)
      (attribute :code.form/keywords :db.type/keyword many indexed) ; qualified only
+     ;; What names stand for, "app.Task -> app.model.Task". `uses` follows them.
+     (attribute :code.form/aliases :db.type/string many)
 
      ;; A file as it is at an indexed ref.
      (attribute :code.file/id :db.type/string identity)     ; "refs/heads/main:src/a.clj"
@@ -101,7 +104,8 @@
 
   A form has a `:text` and optionally `:kind`, `:name`, `:ns`, `:keywords`, and
   sets of strings: the names it `:defines` and `:uses`. A name should be unique
-  in a repository, like \"namespace/name\" or \"path#section\".
+  in a repository, like \"namespace/name\" or \"path#section\". `:aliases` tell
+  what names stand for that other files may use, see `geschichte.code.alias`.
 
   For `diff`, a form may have a `:result`, what the file says that it evaluates
   to; it is no part of the form in the index. A reader may return `:parts`, a map from what else is in the file
@@ -147,8 +151,10 @@
 ;; ---------------------------------------------------------------------------
 ;; Forms
 
-(defn- form-entity [{:keys [text kind name ns defines uses keywords]}]
-  (let [identity (pr-str [ns text (sort defines) (sort uses) (sort keywords)])]
+(defn- form-entity [{:keys [text kind name ns defines uses keywords aliases]}]
+  (let [aliases (sort (map alias/->text aliases))
+        identity (pr-str (cond-> [ns text (sort defines) (sort uses) (sort keywords)]
+                           (seq aliases) (conj aliases)))]
     (cond-> {:code.form/hash (object/object-id :blob (object/utf8 identity))
              :code.form/text text}
       kind (assoc :code.form/kind kind)
@@ -156,6 +162,7 @@
       ns (assoc :code.form/ns ns)
       (seq defines) (assoc :code.form/defines (vec defines))
       (seq uses) (assoc :code.form/uses (vec uses))
+      (seq aliases) (assoc :code.form/aliases (vec aliases))
       ;; Datahike takes two keywords like [:user/id :user/name] for a lookup
       ;; ref when the first is a unique attribute, so pairs are made longer.
       (seq keywords) (assoc :code.form/keywords (cond-> (vec keywords)
@@ -163,11 +170,13 @@
                                                   (conj (first keywords)))))))
 
 (defn- file-reader
-  "Two functions: `:read!`, of a path and a blob, returns `{:ns :error :hashes}`
-  and gives forms it has not seen before to `new-form!`. `:moves!`, of a path and
-  two blobs, returns what moved between them."
-  [object-store readers new-form!]
-  (let [known (HashMap.)
+  "Three functions: `:read!`, of a path and a blob, returns `{:ns :error :hashes}`.
+  `:new-forms!` returns the forms that it has read for the first time since it was
+  called last. `:moves!`, of a path and two blobs, returns what moved between
+  them."
+  [object-store readers]
+  (let [new (volatile! [])
+        known (HashMap.)
         seen (HashSet.)
         read-blob (fn [reader path oid] (read-file reader path (store/read-payload object-store oid)))
         ;; The version before is mostly the one read last.
@@ -176,7 +185,8 @@
         forms! (fn [reader path oid]
                  (or (some (fn [[id forms]] (when (= id [oid path]) forms)) @recent)
                      (remember! [oid path] (:forms (read-blob reader path oid)))))]
-    {:moves!
+    {:new-forms! (fn [] (let [forms @new] (vreset! new []) forms))
+     :moves!
      (fn [path old new]
        (when-let [{:keys [moves] :as reader} (reader-for readers path)]
          (when (and moves old new)
@@ -192,7 +202,7 @@
                    result (assoc (select-keys file [:ns :error])
                                  :hashes (into #{} (map :code.form/hash) entities))]
                (doseq [{:code.form/keys [hash] :as entity} entities]
-                 (when (.add seen hash) (new-form! entity)))
+                 (when (.add seen hash) (vswap! new conj entity)))
                (.put known id result)
                (when (:moves reader) (remember! [oid path] forms))
                result))))}))
@@ -321,13 +331,11 @@
              :when (reader-for readers (:code.change/path (d/entity db e)))]
          [:db/retractEntity e])))))
 
-(defn- index-history! [conn object-store readers commits]
+(defn- index-history! [conn object-store readers {:keys [new-forms!] :as reading} commits]
   (let [db @conn
-        forms (volatile! [])
-        reading (file-reader object-store readers #(vswap! forms conj %))
         write! (fn [tx] (when (seq tx) (d/transact conn tx)))
         size #(+ 1 (count (:code.change/added %)) (count (:code.change/removed %)))]
-    (loop [commits commits tx [] pending 0]
+    (loop [commits commits forms [] tx [] pending 0]
       (if-let [{:keys [oid] :as commit} (first commits)]
         (let [entity (:e (first (d/datoms db :avet :geschichte.commit/git-oid oid)))
               done (commit-readers db entity)
@@ -340,12 +348,13 @@
                      (into (outdated-changes db readers entity))
                      (into changes)
                      (conj {:geschichte.commit/git-oid oid :code.commit/readers (vec (tags readers))}))
+              forms (into forms (new-forms!))
               pending (+ pending 1 (reduce + (map size changes)))]
-          (if (> (+ pending (* 10 (count @forms))) 20000)
+          (if (> (+ pending (* 10 (count forms))) 20000)
             ;; Forms come first, for the changes to refer to them.
-            (do (write! @forms) (vreset! forms []) (write! tx) (recur (rest commits) [] 0))
-            (recur (rest commits) tx pending)))
-        (do (write! @forms) (write! tx))))))
+            (do (write! forms) (write! tx) (recur (rest commits) [] [] 0))
+            (recur (rest commits) forms tx pending)))
+        (do (write! forms) (write! tx))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The files at a ref
@@ -402,14 +411,12 @@
 
 (defn- index-files!
   "Make the files stored for `ref-name` those of the commit `tip`, at once."
-  [conn object-store readers ref-name tip]
+  [conn object-store readers {:keys [read! new-forms!]} ref-name tip]
   (let [db @conn
         stored (files-at db ref-name)
         current (into {} (map (fn [[path [_ oid]]] [path oid]))
                       (changed-files object-store #(or (reader-for readers %) (stored %)) nil
                                      (:tree (reachable/commit object-store tip))))
-        forms (volatile! [])
-        {:keys [read!]} (file-reader object-store readers #(vswap! forms conj %))
         tx (into (vec (for [[path {:keys [blob]}] stored
                             ;; A file without its reader stays while it is true.
                             :when (if (reader-for readers path)
@@ -421,7 +428,7 @@
                              (when (and reader (not= {:blob oid :reader (tag reader)} (stored path)))
                                (replace-file db ref-name reader path oid (read! path oid))))))
                  current)]
-    (d/transact conn (conj @forms {:code.ref/name ref-name}))
+    (d/transact conn (conj (new-forms!) {:code.ref/name ref-name}))
     (d/transact conn (into tx (move-ref db ref-name [:geschichte.commit/git-oid tip] readers)))))
 
 (defn- indexed-commit
@@ -464,16 +471,17 @@
                                        (map #(vector :db/retractEntity [:code.file/id (file-id ref %)]))
                                        (keys (files-at db ref)))))
               {:ref ref :commit nil :commits 0 :unreadable {}})
-            (let [commits (commits-to-index @conn object-store readers tip)]
+            (let [commits (commits-to-index @conn object-store readers tip)
+                  reading (file-reader object-store readers)]
               ;; The newest first: they record their ancestors with them.
               (doseq [{:keys [oid]} (rseq commits)]
                 (checkout/record-history! conn oid {:object-store object-store
                                                     :history-materialization-limit
                                                     Long/MAX_VALUE}))
-              (index-history! conn object-store readers commits)
+              (index-history! conn object-store readers reading commits)
               (when-not (and (= tip (indexed-commit @conn ref))
                              (every? (ref-readers @conn ref) (tags readers)))
-                (index-files! conn object-store readers ref tip))
+                (index-files! conn object-store readers reading ref tip))
               {:ref ref :commit tip :commits (count commits)
                :unreadable (unreadable @conn ref)})))))))
 
@@ -696,34 +704,51 @@
 ;; ---------------------------------------------------------------------------
 ;; Questions
 
+(defn- text-lines
+  "The first line of each of `texts`, forms of a file, nil for one that is not in
+  it as it is."
+  [^String file texts]
+  (into {} (for [^String text texts
+                 ;; A form may leave out parts, but begins as it does in the file.
+                 :let [begin (first (str/split-lines text))
+                       at (if (str/blank? begin) -1 (let [at (.indexOf file text)] (if (neg? at) (.indexOf file ^String begin) at)))]]
+             [text (when-not (neg? at) (inc (count (filter #(= \newline %) (subs file 0 at)))))])))
+
 (defn- locate
-  "Add the `:line` of each Clojure form to `rows` with a `:path`, `:blob` and
-  `:text`."
+  "Add the `:line` of each form to `rows` with a `:path`, `:blob` and `:text`,
+  where the file is text."
   [conn object-store rows]
   (store/with-store
     (or object-store conn)
     (fn [object-store]
       (into []
             (mapcat (fn [[[path blob] rows]]
-                      (if (read/clojure-file? path)
-                        (let [text (String. ^bytes (store/read-payload object-store blob) "UTF-8")
-                              lines (reduce (fn [lines {:keys [text line]}]
+                      (let [file (String. ^bytes (store/read-payload object-store blob) "UTF-8")
+                            lines (cond
+                                    (read/clojure-file? path)
+                                    (reduce (fn [lines {:keys [text line]}]
                                               (update lines text #(or % line)))
-                                            {} (read/slices text))]
-                          (map #(-> % (assoc :line (lines (:text %))) (dissoc :blob)) rows))
-                        (map #(dissoc % :blob) rows))))
+                                            {} (read/slices file))
+                                    ;; Like Office documents.
+                                    (str/includes? file "\u0000") {}
+                                    :else (text-lines file (map :text rows)))]
+                        (map (fn [row]
+                               (let [line (lines (:text row))]
+                                 (cond-> (dissoc row :blob)
+                                   (or line (read/clojure-file? path)) (assoc :line line))))
+                             rows))))
             (group-by (juxt :path :blob) rows)))))
 
-(defn- forms-with [conn attribute value {:keys [ref object-store]}]
+(defn- forms-with [conn attribute values {:keys [ref object-store]}]
   (->> (d/q '[:find ?path ?blob (pull ?form [:code.form/kind :code.form/name :code.form/ns
                                              :code.form/text
                                              [:code.form/defines :limit nil]])
-              :in $ ?name ?attribute ?value
+              :in $ ?name ?attribute [?value ...]
               :where [?form ?attribute ?value]
               [?file :code.file/forms ?form]
               [?file :code.file/ref ?ref] [?ref :code.ref/name ?name]
               [?file :code.file/path ?path] [?file :code.file/blob ?blob]]
-            @conn (or ref (repo/current-ref conn)) attribute value)
+            @conn (or ref (repo/current-ref conn)) attribute values)
        (map (fn [[path blob {:code.form/keys [kind name ns text defines]}]]
               {:path path :blob blob :kind kind :name name :ns ns :text text
                :defines (vec (sort defines))}))
@@ -731,22 +756,66 @@
        (sort-by (juxt :path :line))
        vec))
 
+(defn- meanings
+  "What names stand for at a ref: a function of a name that returns a set of
+  those that are defined, or others if none is; and the `:renamed` pairs. Nil if
+  no name stands for another."
+  [db ref-name]
+  (when (d/entity db :code.form/aliases)
+    (when-let [ref (:db/id (d/entity db [:code.ref/name ref-name]))]
+      (let [here? (fn [form]
+                    (some (fn [{:keys [e]}] (seq (d/datoms db :eavt e :code.file/ref ref)))
+                          (d/datoms db :avet :code.file/forms form)))
+            defined? (memoize (fn [name] (boolean (some #(here? (:e %)) (d/datoms db :avet :code.form/defines name)))))
+            pairs (into []
+                        (comp (partition-by :e) (filter #(here? (:e (first %)))) cat (map (comp alias/->pair :v)))
+                        (d/datoms db :aevt :code.form/aliases))
+            aliases (reduce (fn [found [name target]] (update found name (fnil conj #{}) target)) {} pairs)]
+        (when (seq pairs)
+          {:meaning (memoize (fn [name]
+                               (let [names (alias/resolve-name aliases defined? name)]
+                                 (or (not-empty (into #{} (filter defined?) names)) names))))
+           :renamed (remove (fn [[name]] (str/ends-with? name "*")) pairs)})))))
+
+(defn- names-for
+  "The names under which forms use what `name` stands for."
+  [db {:keys [meaning renamed]} name]
+  (let [wanted (conj (meaning name) name)
+        means? (fn [name] (some wanted (meaning name)))
+        ;; A thing under another name may end differently.
+        endings (loop [endings (into #{} (map alias/last-part) wanted)]
+                  (let [more (into endings (comp (filter (fn [[_ target]] (endings (alias/last-part target))))
+                                                 (filter (comp means? first))
+                                                 (map (comp alias/last-part first)))
+                                   renamed)]
+                    (if (= more endings) endings (recur more))))]
+    (into (set wanted)
+          (comp (map :v) (dedupe) (filter (comp endings alias/last-part)) (filter means?))
+          (d/datoms db :avet :code.form/uses))))
+
 (defn definitions
   "Where `var` (\"namespace/name\", or a namespace) is defined at an indexed ref:
   maps with `:path`, `:line`, `:kind`, `:name`, `:ns`, `:text` and all that the
-  form `:defines`.
+  form `:defines`. A name that stands for another, as Python names do that a
+  package takes over from its modules, is defined where the other one is.
   Options are `:ref` and `:object-store` as in `index!`."
   ([conn var] (definitions conn var nil))
-  ([conn var opts] (forms-with conn :code.form/defines (str var) opts)))
+  ([conn var opts]
+   (let [name (str var)
+         {:keys [meaning]} (meanings @conn (or (:ref opts) (repo/current-ref conn)))]
+     (forms-with conn :code.form/defines (if meaning (meaning name) [name]) opts))))
 
 (defn uses
   "The top-level forms that refer to `var` (\"namespace/name\", a namespace that
-  is required, or a qualified keyword) at an indexed ref, as in `definitions`."
+  is required, or a qualified keyword) at an indexed ref, as in `definitions`,
+  by whatever name."
   ([conn var] (uses conn var nil))
   ([conn var opts]
    (if (keyword? var)
-     (forms-with conn :code.form/keywords var opts)
-     (forms-with conn :code.form/uses (str var) opts))))
+     (forms-with conn :code.form/keywords [var] opts)
+     (let [db @conn
+           meanings (meanings db (or (:ref opts) (repo/current-ref conn)))]
+       (forms-with conn :code.form/uses (if meanings (names-for db meanings (str var)) [(str var)]) opts)))))
 
 (defn- change-rows
   "`rows` of changes, `{:id :before :after}`, with their commits."

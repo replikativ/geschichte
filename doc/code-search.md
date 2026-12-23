@@ -9,6 +9,7 @@ refers to, and which commits changed it.
 |---|---|---|
 | who uses or defines this, and how did it change? | `geschichte.code` | |
 | what is *like* this? | `geschichte.code.embed` | `:embed` alias |
+| the same for Python | `geschichte.code.python` | `:tree-sitter` alias |
 | what does this PDF say? | `geschichte.code.pdf` | `:pdf` alias |
 | what has this *structure*? | `geschichte.code.ast` | `:ast` alias |
 
@@ -67,6 +68,9 @@ A form (`:code.form/*`) is stored once for all files and commits it is in:
 - `:uses`: `"namespace/name"` of the vars it refers to, as calls or otherwise.
   An `ns` form uses the namespaces it requires.
 - `:keywords`: the qualified keywords in it, with aliases resolved.
+- `:aliases`: what names stand for that other files may use, `"app.Task -> app.model.Task"`
+  (see [Python](#python)). `uses` and `definitions` follow them; a query of your
+  own sees names as the file has them.
 
 A file at an indexed ref (`:code.file/*`) has its `:path`, `:ns`, `:forms`,
 the `:reader` that read it and its `:ref`, which leads to `:code.ref/name` and `:code.ref/commit`. A change
@@ -118,6 +122,50 @@ is listed under `:unreadable`.
 
 This is close to Datomic's [codeq](https://github.com/Datomic/codeq) (2012),
 which imported Git history and followed definitions through it.
+
+## Python
+
+`geschichte.code.python` reads Python. It needs the libraries of the
+`:tree-sitter` alias, `run.endive/runtime` and `run.endive/compiler`, which are
+plain Java: the parser is [tree-sitter](https://tree-sitter.github.io) as
+WebAssembly, so there is nothing native to install.
+
+```clojure
+(require '[geschichte.code.python :as python])
+(def readers [code/clojure (python/reader)])
+
+(code/index! conn {:readers readers})
+(code/uses conn "app.model.Task.run")         ; who calls the method
+(code/definitions conn "app.Task")            ; where a package has it from
+(code/history @conn "app.model.Task.run")
+```
+
+A name is that by which one imports it. Modules are looked for from a directory
+called `src` or else from the top of the repository; for others say
+`(python/reader {:roots ["backend"]})`. Forms are functions, classes without
+their methods, methods, variables, and the rest of the module.
+
+This is a static analysis of names, not a type checker. It parses each file, and
+follows scopes, imports, base classes, annotations, assignments, loops and what
+functions return. When that is told in another file, the form has the use as
+`"app.store.load().run"` and that file the alias `"app.store.load()* -> app.model.Task*"`,
+and `uses` puts the two together. Compared with [Jedi](https://jedi.readthedocs.io)
+on five projects, for references to what a project defines itself:
+
+| | the same |
+|---|---|
+| functions, classes, variables and modules | more than 99% |
+| methods and attributes | 89% to 97% |
+
+What to expect:
+
+- `task.run()` is found when the source says what `task` is. Nothing is known of
+  a parameter without an annotation, and it does not guess: such uses are missing.
+- When a variable gets several values, the one assigned last before it counts.
+- `getattr`, monkey patching and names built at run time go unnoticed.
+- A call of a method counts for the class that defines it, not for those that
+  override it.
+- It takes about 20 ms per file and thread for the first time.
 
 ## Office documents
 
