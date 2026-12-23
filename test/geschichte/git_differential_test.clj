@@ -428,7 +428,9 @@
     (let [[git-root ges-root :as roots]
           (vec (repeatedly 2 #(Files/createTempDirectory "geschichte-merge-oracle-"
                                                          (make-array FileAttribute 0))))
-          git (fn [args] (-> (apply process-input git-root "" (concat identity-options args))
+          git (fn [args] (-> (apply process-input git-root ""
+                                    ;; `merge --continue` opens an editor.
+                                    (concat identity-options ["-c" "core.editor=true"] args))
                              (select-keys [:exit :output])))
           ges (fn [args] (let [{:keys [exit stdout]}
                                (cli/run (vec (concat ["-C" (str ges-root)] identity-options args)))]
