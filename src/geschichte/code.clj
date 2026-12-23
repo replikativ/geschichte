@@ -17,7 +17,8 @@
 
   Two optional namespaces build on this: `geschichte.code.embed` finds forms by
   meaning and `geschichte.code.ast` by structure."
-  (:require [clojure.set :as set]
+  (:require [clojure.edn :as edn]
+            [clojure.set :as set]
             [clojure.string :as str]
             [datahike.api :as d]
             [geschichte.code.read :as read]
@@ -26,6 +27,7 @@
             [geschichte.git.object :as object]
             [geschichte.git.reachable :as reachable]
             [geschichte.git.store :as store]
+            [geschichte.query :as query]
             [geschichte.repo :as repo])
   (:import [java.util HashMap HashSet]))
 
@@ -70,6 +72,10 @@
      (attribute :code.change/path :db.type/string)
      (attribute :code.change/added :db.type/ref many)
      (attribute :code.change/removed :db.type/ref many)
+     ;; What moved in a file whose names are positions, as EDN, and for a merge
+     ;; the parent that this is about: the one the file was taken from, if any.
+     (attribute :code.change/moves :db.type/string)
+     (attribute :code.change/parent :db.type/ref)
      ;; The readers for which the changes of a commit and all its ancestors are
      ;; stored. Before there were others, `:code.commit/indexed` said so of
      ;; "clojure/1".
@@ -106,7 +112,8 @@
     :follow  a function of such data, that returns one of an old form: the form
              as it reads after that. When it has another name, `:was` is the one
              it had; it is `:gone` if it no longer is there, and `:broken` if
-             something that it uses is not."
+             something that it uses is not
+    :undo    a function of such data, that returns that for the way back"
   {:name :clojure :version 1 :extensions read/extensions
    :read (fn [path ^bytes payload] (read/file path (String. payload "UTF-8")))})
 
@@ -154,24 +161,44 @@
                                                   (conj (first keywords)))))))
 
 (defn- file-reader
-  "A function of a path and a blob that returns `{:ns :error :hashes}`, and
-  gives forms it has not seen before to `new-form!`."
+  "Two functions: `:read!`, of a path and a blob, returns `{:ns :error :hashes}`
+  and gives forms it has not seen before to `new-form!`. `:moves!`, of a path and
+  two blobs, returns what moved between them."
   [object-store readers new-form!]
   (let [known (HashMap.)
-        seen (HashSet.)]
-    (fn [path oid]
+        seen (HashSet.)
+        read-blob (fn [reader path oid] (read-file reader path (store/read-payload object-store oid)))
+        ;; The version before is mostly the one read last.
+        recent (volatile! ())
+        remember! (fn [id forms] (vswap! recent #(take 3 (cons [id forms] %))) forms)
+        forms! (fn [reader path oid]
+                 (or (some (fn [[id forms]] (when (= id [oid path]) forms)) @recent)
+                     (remember! [oid path] (:forms (read-blob reader path oid)))))]
+    {:moves!
+     (fn [path old new]
+       (when-let [{:keys [moves] :as reader} (reader-for readers path)]
+         (when (and moves old new)
+           (moves (forms! reader path old) (forms! reader path new)))))
+     :read!
+     (fn [path oid]
       ;; Clojure forms do not depend on the path. Others are named by it.
-      (let [reader (reader-for readers path)
-            id [oid (if (= :clojure (:name reader)) (read/extension path) path)]]
-        (or (.get known id)
-            (let [{:keys [forms] :as file} (read-file reader path (store/read-payload object-store oid))
-                  entities (mapv form-entity forms)
-                  result (assoc (select-keys file [:ns :error])
-                                :hashes (into #{} (map :code.form/hash) entities))]
-              (doseq [{:code.form/keys [hash] :as entity} entities]
-                (when (.add seen hash) (new-form! entity)))
-              (.put known id result)
-              result))))))
+       (let [reader (reader-for readers path)
+             id [oid (if (= :clojure (:name reader)) (read/extension path) path)]]
+         (or (.get known id)
+             (let [{:keys [forms] :as file} (read-blob reader path oid)
+                   entities (mapv form-entity forms)
+                   result (assoc (select-keys file [:ns :error])
+                                 :hashes (into #{} (map :code.form/hash) entities))]
+               (doseq [{:code.form/keys [hash] :as entity} entities]
+                 (when (.add seen hash) (new-form! entity)))
+               (.put known id result)
+               (when (:moves reader) (remember! [oid path] forms))
+               result))))}))
+
+(defn- stored-form
+  "An entity that was pulled, as its reader returned it, but for what it uses."
+  [{:code.form/keys [text kind name defines]}]
+  {:text text :kind kind :name name :defines (set defines)})
 
 (defn- form-refs [hashes]
   (mapv (fn [hash] [:code.form/hash hash]) hashes))
@@ -244,28 +271,40 @@
         found))))
 
 (defn- commit-changes
-  "What `commit` did, as `[path added removed]` with form hashes."
-  [object-store wanted? read! {:keys [tree parents]}]
+  "What `commit` did, as `[path added removed more]` with form hashes. `more` has
+  what `moved?` paths need for their history: the `:moves`, and the `:parent` of
+  a merge."
+  [object-store wanted? moved? {:keys [read! moves!]} {:keys [tree parents]}]
   (let [changes (mapv #(changed-files object-store wanted?
                                       (:tree (reachable/commit object-store %)) tree)
                       parents)
         [change & others] (if (seq changes) changes [(changed-files object-store wanted? nil tree)])
-        hashes (fn [path oid] (if oid (:hashes (read! path oid)) #{}))]
-    (for [[path [old new]] (sort-by key change)
+        hashes (fn [path oid] (if oid (:hashes (read! path oid)) #{}))
+        merge? (seq others)]
+    (for [path (sort (into (set (keys change)) (when merge? (filter moved? (mapcat keys others)))))
           ;; A file that is the same in any parent was taken over from it.
-          :when (every? #(contains? % path) others)
+          :let [[old new] (change path)
+                from (when merge? (some (fn [[parent change]] (when-not (contains? change path) parent)) (map vector parents changes)))]
+          :when (or (not from) (moved? path))
           :let [now (hashes path new)
                 before (cons (hashes path old)
-                             (map #(hashes path (first (get % path))) others))
-                added (reduce #(reduce disj %1 %2) now before)
-                removed (reduce disj (reduce #(into #{} (filter %2) %1) before) now)]
-          :when (or (seq added) (seq removed))]
-      [path added removed])))
+                             ;; History of places goes on with one parent, so it
+                             ;; needs all that differs from that one.
+                             (when-not (moved? path)
+                               (map #(hashes path (first (get % path))) others)))
+                added (when-not from (reduce #(reduce disj %1 %2) now before))
+                removed (when-not from (reduce disj (reduce #(into #{} (filter %2) %1) before) now))
+                moves (when-not from (moves! path old new))
+                parent (when (and merge? (moved? path)) (or from (first parents)))]
+          :when (or (seq added) (seq removed) parent)]
+      [path added removed (cond-> nil moves (assoc :moves moves) parent (assoc :parent parent))])))
 
-(defn- change-entity [id commit [path added removed]]
+(defn- change-entity [id commit [path added removed {:keys [moves parent]}]]
   (cond-> {:code.change/id id :code.change/commit commit :code.change/path path}
     (seq added) (assoc :code.change/added (form-refs added))
-    (seq removed) (assoc :code.change/removed (form-refs removed))))
+    (seq removed) (assoc :code.change/removed (form-refs removed))
+    moves (assoc :code.change/moves (pr-str moves))
+    parent (assoc :code.change/parent [:geschichte.commit/git-oid parent])))
 
 (defn- outdated-changes
   "Retracts what other versions of `readers` found in a commit."
@@ -283,7 +322,7 @@
 (defn- index-history! [conn object-store readers commits]
   (let [db @conn
         forms (volatile! [])
-        read! (file-reader object-store readers #(vswap! forms conj %))
+        reading (file-reader object-store readers #(vswap! forms conj %))
         write! (fn [tx] (when (seq tx) (d/transact conn tx)))
         size #(+ 1 (count (:code.change/added %)) (count (:code.change/removed %)))]
     (loop [commits commits tx [] pending 0]
@@ -293,7 +332,8 @@
               readers (into {} (remove (comp done tag val)) readers)
               changes (mapv (fn [[path :as change]]
                               (change-entity (str oid ":" path) [:geschichte.commit/git-oid oid] change))
-                            (commit-changes object-store #(reader-for readers %) read! commit))
+                            (commit-changes object-store #(reader-for readers %)
+                                            #(:moves (reader-for readers %)) reading commit))
               tx (-> tx
                      (into (outdated-changes db readers entity))
                      (into changes)
@@ -367,7 +407,7 @@
                       (changed-files object-store #(or (reader-for readers %) (stored %)) nil
                                      (:tree (reachable/commit object-store tip))))
         forms (volatile! [])
-        read! (file-reader object-store readers #(vswap! forms conj %))
+        {:keys [read!]} (file-reader object-store readers #(vswap! forms conj %))
         tx (into (vec (for [[path {:keys [blob]}] stored
                             ;; A file without its reader stays while it is true.
                             :when (if (reader-for readers path)
@@ -401,7 +441,7 @@
 (defn install!
   "Add the attributes of the index to a repository that lacks them."
   [conn]
-  (when-not (contains? (d/schema @conn) :code.commit/readers)
+  (when-not (every? (d/schema @conn) (map :db/ident schema))
     (d/transact conn schema))
   nil)
 
@@ -463,8 +503,8 @@
 
   `files` has the new bytes of each path the commit changes, nil when it is
   deleted. Writes nothing, and reads only `files`, so it takes no longer than
-  they do. Returns nil if `plan` commits nothing or the index is not at the
-  parent of the commit: `index!` then catches up afterwards. The repository
+  they do. Returns nil if `plan` commits nothing or a merge, or the index is not
+  at the parent of the commit: `index!` then catches up afterwards. The repository
   must have the attributes of the index (`install!`). Takes `:readers`, as
   `index!` does."
   ([db plan files] (commit-tx db plan files nil))
@@ -473,6 +513,7 @@
          wanted (tags readers)
          indexed (get-in (d/entity db [:code.ref/name ref]) [:code.ref/commit])]
      (when (and commit
+                (<= (count (:geschichte.commit/parents commit)) 1)
                 (= head (:geschichte.commit/id indexed))
                 (or (nil? head)
                     (and (every? (ref-readers db ref) wanted)
@@ -484,12 +525,17 @@
                                entities (mapv form-entity forms)
                                id [:code.file/id (file-id ref path)]
                                old (when (d/entity db id)
-                                     (d/pull db [{[:code.file/forms :limit nil] [:code.form/hash]}] id))]]
+                                     (d/pull db [{[:code.file/forms :limit nil]
+                                                  (cond-> [:code.form/hash]
+                                                    (:moves reader) (into [:code.form/text :code.form/kind :code.form/name
+                                                                           [:code.form/defines :limit nil]]))}] id))]]
                      {:path path :reader reader :payload payload :stored (when old id)
                       :entities entities
                       :file (assoc (select-keys file [:ns :error])
                                    :hashes (into #{} (map :code.form/hash) entities))
-                      :before (into #{} (map :code.form/hash) (:code.file/forms old))})]
+                      :before (into #{} (map :code.form/hash) (:code.file/forms old))
+                      :moves (when (and old payload (:moves reader))
+                               ((:moves reader) (map stored-form (:code.file/forms old)) forms))})]
          (vec
           (concat
            (vals (into {} (for [{:keys [entities before]} files
@@ -498,12 +544,12 @@
                                 :when (not (before hash))]
                             [hash entity])))
            [{:code.ref/name ref}]
-           (mapcat (fn [{:keys [path reader payload file stored before]}]
+           (mapcat (fn [{:keys [path reader payload file stored before moves]}]
                      (let [added (set/difference (:hashes file) before)
                            removed (set/difference before (:hashes file))]
                        (concat
                         (when (or (seq added) (seq removed))
-                          [(change-entity (str (second lookup) ":" path) lookup [path added removed])])
+                          [(change-entity (str (second lookup) ":" path) lookup [path added removed {:moves moves}])])
                         (cond payload (replace-file db ref reader path (object/object-id :blob payload) file)
                               stored [[:db/retractEntity stored]]))))
                    files)
@@ -671,30 +717,108 @@
      (forms-with conn :code.form/keywords var opts)
      (forms-with conn :code.form/uses (str var) opts))))
 
+(defn- change-rows
+  "`rows` of changes, `{:id :before :after}`, with their commits."
+  [db rows]
+  (map (fn [row {:keys [code.change/path code.change/commit]}]
+         (let [{:geschichte.commit/keys [git-oid time author message]} commit]
+           (merge {:commit git-oid :time time :author author :message message :path path} row)))
+       rows
+       (d/pull-many db [:code.change/path
+                        {:code.change/commit
+                         [:geschichte.commit/git-oid :geschichte.commit/time
+                          :geschichte.commit/author :geschichte.commit/message]}]
+                    (map :id rows))))
+
+(defn- changed-forms
+  "`{change form}` of the changes that have a form defining `var` as `attribute`."
+  [db attribute var]
+  (into {} (d/q '[:find ?change (pull ?form [:code.form/text :code.form/kind :code.form/name
+                                             [:code.form/defines :limit nil]])
+                  :in $ ?attribute ?var
+                  :where [?form :code.form/defines ?var] [?change ?attribute ?form]]
+                db attribute var)))
+
+(defn- file-changes
+  "The changes of a file up to a commit, the last first: those that led to what
+  it is there, not those of a branch whose version a merge did not take."
+  [db path commit]
+  (let [changes (into {} (d/q '[:find ?commit ?change :in $ ?path
+                                :where [?change :code.change/path ?path] [?change :code.change/commit ?commit]]
+                              db path))
+        value (fn [entity attribute] (:v (first (d/datoms db :eavt entity attribute))))]
+    (loop [commit commit found []]
+      (if-not commit
+        found
+        (let [change (changes commit)]
+          (recur (or (when change (value change :code.change/parent))
+                     (value commit :geschichte.commit/first-parent)
+                     (value commit :geschichte.commit/parents))
+                 (cond-> found change (conj change))))))))
+
+(defn- history-of-place
+  "The history of a name that is a position, along with what moved."
+  [db {:keys [follow undo]} path var commit]
+  (let [changes (file-changes db path commit)
+        added (memoize #(changed-forms db :code.change/added %))
+        removed (memoize #(changed-forms db :code.change/removed %))
+        ;; What was in a place after the first of these changes.
+        form-after (fn [changes var]
+                     (some (fn [change]
+                             (cond ((added var) change) [(stored-form ((added var) change))]
+                                   ((removed var) change) [nil]))
+                           changes))
+        text #(:text (first %))]
+    (loop [[change & earlier] changes var var rows ()]
+      (if-not change
+        (change-rows db rows)
+        (let [moves (some-> (:v (first (d/datoms db :eavt change :code.change/moves))) edn/read-string)
+              back (when moves
+                     ((follow (undo moves)) {:kind :value :name (subs var (inc (count path))) :text "" :defines #{var}}))
+              was (cond (nil? moves) var (:gone back) nil :else (first (:defines back)))]
+          (if-not (or moves ((added var) change) ((removed var) change))
+            (recur earlier var rows)
+            (let [after (text (form-after (cons change earlier) var))
+                  [old] (when was (form-after earlier was))
+                  {:keys [broken] :as old} (if (and old moves) ((follow moves) old) old)
+                  rows (cond-> rows
+                         (or broken (not= (:text old) after))
+                         (conj {:id change :name (subs var (inc (count path))) :before (:text old) :after after}))]
+              (if was
+                (recur earlier was rows)
+                (change-rows db rows)))))))))
+
 (defn history
   "The commits that changed the definition of `var` (\"namespace/name\"), a
-  commit after its ancestors: maps with `:commit` (Git OID), `:time`, `:author`, `:message`, `:path`,
-  and the text `:before` and `:after`, where nil says that it did not exist."
-  [db var]
-  (let [changes (fn [attribute]
-                  (into {} (d/q '[:find ?change ?text :in $ ?attribute ?var
-                                  :where [?form :code.form/defines ?var]
-                                  [?change ?attribute ?form] [?form :code.form/text ?text]]
-                                db attribute (str var))))
-        before (changes :code.change/removed)
-        after (changes :code.change/added)]
-    (->> (into (set (keys before)) (keys after))
-         (d/pull-many db [:db/id :code.change/path
-                          {:code.change/commit
-                           [:geschichte.commit/git-oid :geschichte.commit/time
-                            :geschichte.commit/author :geschichte.commit/message]}])
-         (map (fn [{:keys [db/id code.change/path code.change/commit]}]
-                (let [{:geschichte.commit/keys [git-oid time author message]} commit]
-                  {:id id :commit git-oid :time time :author author :message message :path path
-                   :before (before id) :after (after id)})))
-         ;; Only what its names mean changed, not the definition.
-         (remove (fn [{:keys [before after]}] (= before after)))
-         ;; `index!` stores what a commit did after what its ancestors did.
-         ;; Times don't tell: a rebase keeps those of the authors.
-         (sort-by :id)
-         (mapv #(dissoc % :id)))))
+  commit after its ancestors: maps with `:commit` (Git OID), `:time`, `:author`,
+  `:message`, `:path`, and the text `:before` and `:after`, where nil says that it
+  did not exist.
+
+  A name like \"budget.xlsx#Budget!B8\" is a place, and what is there may have
+  been elsewhere before a row was inserted. With the `:readers` of the index,
+  this is the history of what is in that place at `:ref` (the current branch by
+  default), wherever it was: `:name` is its name after each commit. A formula
+  `:before` then is as the move alone would have left it. Without them it is
+  that of the place, on all indexed branches."
+  ([db var] (history db var nil))
+  ([db var {:keys [readers ref]}]
+   (let [var (str var)
+         readers (by-extension readers)
+         path (first (for [i (range (count var))
+                           :when (and (= \# (.charAt ^String var i)) (:follow (reader-for readers (subs var 0 i))))]
+                       (subs var 0 i)))]
+     (vec
+      (if path
+        (some->> (get-in (d/entity db [:code.ref/name (or ref (query/current-ref db))]) [:code.ref/commit :db/id])
+                 (history-of-place db (reader-for readers path) path var)
+                 (map #(dissoc % :id)))
+        (let [[before after] (map #(changed-forms db % var) [:code.change/removed :code.change/added])]
+          (->> (into (set (keys before)) (keys after))
+               (map (fn [id] {:id id :before (:code.form/text (before id)) :after (:code.form/text (after id))}))
+               ;; Only what its names mean changed, not the definition.
+               (remove (fn [{:keys [before after]}] (= before after)))
+               ;; `index!` stores what a commit did after what its ancestors did.
+               ;; Times don't tell: a rebase keeps those of the authors.
+               (sort-by :id)
+               (change-rows db)
+               (map #(dissoc % :id)))))))))

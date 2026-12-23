@@ -16,9 +16,11 @@
         (recur (quot (dec n) 26) (str (char (+ 65 (rem (dec n) 26))) found)))))
 
 (def ^:private formula-token
-  "A string, or a cell, range or name with its sheet."
-  #"(?x) \"(?:[^\"]|\"\")*\"
-    | (?<![\p{L}\p{N}_.]) (?: ( '(?:[^']|'')+' | [\p{L}_\[][\p{L}\p{N}_.\[\]]* ) ! )?
+  "A string or something in another file, or a cell, range or name with its
+  sheet or sheets, as in \"Jan:Mar!A1\"."
+  #"(?x) \"(?:[^\"]|\"\")*\" | \[ '(?:[^']|'')*' \# [^\]]* \]
+    | (?<![\p{L}\p{N}_.]) (?: ( (?: (?: '(?:[^']|'')+' | [\p{L}_][\p{L}\p{N}_.]* ) : )?
+                                (?: '(?:[^']|'')+' | [\p{L}_\[][\p{L}\p{N}_.\[\]]* ) ) ! )?
       (?: \$?([A-Z]{1,3})\$?([0-9]+) (?: : \$?([A-Z]{1,3})\$?([0-9]+) )? (?![\p{L}\p{N}_.(])
         | \$?([A-Z]{1,3}) : \$?([A-Z]{1,3}) (?![\p{L}\p{N}_.(])
         | \$?([0-9]+) : \$?([0-9]+)
@@ -29,24 +31,36 @@
   [text]
   (str/replace (str/replace text #"^'|'$" "") "''" "'"))
 
+(defn- sheets-named
+  "The sheets of a reference: all from the first to the last of \"Jan:Mar\"."
+  [sheets text]
+  (let [[a b] (map sheet-name (str/split text #":"))
+        [i j] (map #(.indexOf ^java.util.List sheets %) [a b])]
+    (cond (nil? b) [a]
+          (or (neg? (long i)) (neg? (long j))) [b]
+          :else (subvec sheets (min (long i) (long j)) (inc (max (long i) (long j)))))))
+
 (defn formula-uses
-  "What a formula on `sheet` refers to: \"Sheet1!A1\", ranges cell by cell unless
-  they are large, and those of the defined `names` in it."
-  [sheet names formula]
+  "What a formula on `sheet`, one of the `sheets` in their order, refers to:
+  \"Sheet1!A1\", ranges cell by cell unless they are large, and those of the
+  defined `names` in it."
+  [sheets sheet names formula]
   (into #{}
         (mapcat
          (fn [[_ other c1 r1 c2 r2 ca cb ra rb name]]
-           (let [on (str (if other (sheet-name other) sheet) "!")]
-             (cond
-               c2 (let [[x1 x2] (sort [(column c1) (column c2)])
-                        [y1 y2] (sort [(parse-long r1) (parse-long r2)])]
-                    (if (> (* (inc (- x2 x1)) (inc (- y2 y1))) (long max-range-cells))
-                      [(str on (letters x1) y1 ":" (letters x2) y2)]
-                      (for [x (range x1 (inc x2)) y (range y1 (inc y2))] (str on (letters x) y))))
-               c1 [(str on c1 r1)]
-               ca [(str on ca ":" cb)]
-               ra [(str on ra ":" rb)]
-               name (when-let [defined (names (str/lower-case name))] [defined])))))
+           (for [on (map #(str % "!") (if other (sheets-named sheets other) [sheet]))
+                 use
+                 (cond
+                   c2 (let [[x1 x2] (sort [(column c1) (column c2)])
+                            [y1 y2] (sort [(parse-long r1) (parse-long r2)])]
+                        (if (> (* (inc (- x2 x1)) (inc (- y2 y1))) (long max-range-cells))
+                          [(str on (letters x1) y1 ":" (letters x2) y2)]
+                          (for [x (range x1 (inc x2)) y (range y1 (inc y2))] (str on (letters x) y))))
+                   c1 [(str on c1 r1)]
+                   ca [(str on ca ":" cb)]
+                   ra [(str on ra ":" rb)]
+                   name (when-let [defined (names (str/lower-case name))] [defined]))]
+             use)))
         (re-seq formula-token formula)))
 
 (defn shifted
@@ -91,9 +105,8 @@
   "`[sheet column row]` of a form that is a cell."
   [{:keys [kind name]}]
   (when (#{:value :formula} kind)
-    (let [i (str/last-index-of name "!")
-          [_ c r] (re-matches #"([A-Z]+)([0-9]+)" (subs name (inc (long i))))]
-      [(subs name 0 i) (column c) (parse-long r)])))
+    (when-let [[_ sheet c r] (re-matches #"(?s)(.*)!([A-Z]+)([0-9]+)" name)]
+      [sheet (column c) (parse-long r)])))
 
 (defn- sheets
   "`{sheet {[column row] shape}}`"
@@ -281,6 +294,13 @@
       none
       (let [best (better [none edits] (rows [nil nil]))]
         (first (if (few? (second best)) best (better best (rows (columns)))))))))
+
+(defn undo
+  "The moves from the new version back to the old one."
+  [moves]
+  (mapv (fn [{:keys [sheet inserted deleted]}]
+          (cond-> {:sheet sheet} inserted (assoc :deleted inserted) deleted (assoc :inserted deleted)))
+        moves))
 
 (defn- sheet-segments
   "`{sheet [columns rows]}` as `segments`."

@@ -71,7 +71,9 @@ A file at an indexed ref (`:code.file/*`) has its `:path`, `:ns`, `:forms`,
 the `:reader` that read it and its `:ref`, which leads to `:code.ref/name` and `:code.ref/commit`. A change
 (`:code.change/*`) has the `:commit`, the `:path`, and the forms the commit
 `:added` and `:removed` there; a merge has only those that differ from all its
-parents.
+parents. For files with positions, such as workbooks, it also has the `:moves`,
+and for a merge the `:parent` that the file is from, or that the change is relative
+to when it is from neither.
 
 So these are plain queries:
 
@@ -135,6 +137,20 @@ library and is only used where it is named:
 ;; => [{:path "budget.xlsx" :kind :formula :name "Budget!B5" :text "=B4*(1+Assumptions!B1)" …}]
 ```
 
+A cell may have been elsewhere before a row was inserted. With the readers,
+`history` follows it, and tells its `:name` after each commit:
+
+```clojure
+(code/history @conn "budget.xlsx#Budget!B9" {:readers readers})
+;; => [{:message "Budget"          :name "Budget!B8" :before nil  :after "20" …}
+;;     {:message "Dearer ink"      :name "Budget!B9" :before "20" :after "25" …}]
+```
+
+That is the history of what is at this place in the current branch, or at another
+`:ref`. When a merge took the file of one side, it is that of this side. Files
+that were renamed are not followed. Moves are recognised as described for `diff`
+[below](#reviewing-a-change).
+
 Its forms are cells, sections of a document (`"report.docx#Scope"`) and slides;
 the docstring of the namespace has the details. Templates and files with macros
 are read too; `.doc`, `.xls` and `.ppt` are not, convert them first. It reads
@@ -172,8 +188,6 @@ A program that inserts a row without adjusting the formulas breaks them: they
 are changes then. The moves are found by what is in the cells. They are what
 explains the difference with the fewest changes, not a record of what someone
 did, and together with the changes they are always the whole difference.
-`code/history` does not follow them: it goes by the address of a cell, so where
-a row was inserted above it shows what was at that address before.
 
 `:affected` is what stayed the same but uses what changed, through any number of
 steps. `:parts` are the parts of the document that differ in any way: when there
@@ -197,8 +211,8 @@ other:
   (d/transact conn [[:db.fn/call (fn [db] (into (repo/prepared-commit-tx db plan) index))]]))
 ```
 
-`commit-tx` reads the changed files and writes nothing. It returns nil when the
-index is not at the parent of the commit or was made with other readers; the
+`commit-tx` reads the changed files and writes nothing. It returns nil for a merge,
+and when the index is not at the parent of the commit or was made with other readers; the
 commit is then published without, and `index!` catches up. Editing a cell adds
 about 30 ms to the transaction; a new workbook of 5,000 cells two to three
 seconds, after which further edits are as quick.

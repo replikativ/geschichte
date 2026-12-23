@@ -4,6 +4,8 @@
             [datahike.api :as d]
             [geschichte.code :as code]
             [geschichte.code.office :as office]
+            [geschichte.git.command :as command]
+            [geschichte.query :as query]
             [geschichte.repo :as repo])
   (:import [java.io ByteArrayOutputStream]
            [java.util.zip ZipEntry ZipOutputStream]))
@@ -103,7 +105,15 @@
     (is (= #{"S!C:D" "S!2:5"} (uses "SUM(C:D)+SUM($2:$5)")))
     (is (= #{"Bob's Q1!A1" "Other!B2"} (uses "'Bob''s Q1'!A1+Other!B2")))
     (is (= #{"Rate"} (uses "rate*2")))
+    (is (= #{"S!B2"} (uses "['file:///x.ods'#$Other.A1:.B9]+B2")) "not what is in another file")
     (is (= #{} (uses "LOG10(5)&amp;\"A1\"&amp;TRUE+1E5+Unknown")) "neither functions, strings nor numbers")))
+
+(deftest references-to-several-sheets
+  (let [sheets (fn [f] {"Jan" {"A1" 1} "Feb 1" {} "Mar" {"A1" 3} "Sum" {"A1" (formula f)}})
+        uses #(into (sorted-set) (map (fn [use] (subs use 2))) (:uses ((by-name (read-file "x" (workbook (sheets %)))) "Sum!A1")))]
+    (is (= #{"Jan!A1" "Feb 1!A1" "Mar!A1"} (uses "SUM(Jan:Mar!A1)") (uses "SUM('Jan:Mar'!A1)") (uses "SUM('Jan':'Mar'!A1)")))
+    (is (= #{"Feb 1!A1" "Mar!A1" "Sum!B1"} (uses "SUM('Feb 1:Mar'!A1)+B1")))
+    (is (= #{"Mar!A1"} (uses "SUM(Gone:Mar!A1)")))))
 
 (deftest shared-formulas-are-those-of-each-cell
   (let [found (by-name (read-file "x" (workbook
@@ -440,13 +450,13 @@
     (fn [conn]
       (doseq [[message files] story] (commit! conn message files))
       (code/index! conn both)
-      (let [loud (assoc office/reader :version 4
+      (let [loud (assoc office/reader :version 5
                         :read (fn [path bytes] (update ((:read office/reader) path bytes) :forms
                                                        (partial mapv #(update % :text str "!")))))]
         (is (= 4 (:commits (code/index! conn {:readers [code/clojure loud]}))))
         (is (= ["0.19!" "0.21!"] (map :after (take 2 (code/history @conn "b.xlsx#Assumptions!B1")))))
         (is (= "0.21!" (:text (first (code/definitions conn "c.xlsx#Assumptions!B1")))))
-        (is (= #{"clojure/1" "office/4"} (into #{} (map second) (:readers (index @conn)))))))))
+        (is (= #{"clojure/1" "office/5"} (into #{} (map second) (:readers (index @conn)))))))))
 
 (deftest an-index-from-before-readers
   (with-repository
@@ -493,9 +503,94 @@
             (is (= ["one" "three" "five" "six" "seven"] (map :message (code/history @in-one "a/x")))))
           (testing "and with a reader the index was not made with"
             (is (nil? (publish! in-one "eight" {"a.clj" (clj "(def x 8)")}
-                                {:readers [code/clojure (assoc office/reader :version 4)]}))))
+                                {:readers [code/clojure (assoc office/reader :version 5)]}))))
           (testing "nothing to commit"
             (is (nil? (publish! in-one "none" {} both)))))))))
+
+(defn- git! [conn & args]
+  (command/execute {:conn conn :config (atom {})} (vec args)))
+
+(defn- pending-merge!
+  "What `prepare-merge!` does, for one who decides on the files."
+  [conn message]
+  (d/transact conn [{:geschichte.repo/id (:geschichte.repo/id (query/repository @conn))
+                     :geschichte.repo/merge-parent
+                     [:geschichte.commit/id (d/q '[:find ?id . :in $ ?message
+                                                   :where [?c :geschichte.commit/message ?message] [?c :geschichte.commit/id ?id]]
+                                                 @conn message)]}]))
+
+(defn- list-of
+  "A workbook with these amounts and their total."
+  [items]
+  (let [rows (vec (for [[item amount] items] [item amount]))
+        n (count rows)]
+    (workbook {"Items" (into {(str "A" (inc n)) "Total" (str "B" (inc n)) (formula (str "SUM(B1:B" n ")"))}
+                             (for [[y row] (map-indexed vector rows) [x value] (map vector ["A" "B"] row)]
+                               [(str x (inc (long y))) value]))
+               "Summary" {"A1" (formula (str "Items!B" (inc n) "*2"))}})))
+
+(deftest history-of-what-was-moved
+  (let [steps (fn [found] (mapv (juxt :message :name :before :after) found))
+        history (fn [conn cell & [ref]] (steps (code/history @conn (str "i.xlsx#Items!" cell) (assoc both :ref ref))))
+        story [["one" {"i.xlsx" (list-of [["Paper" 10] ["Ink" 20] ["Pens" 30]])}]
+               ["dearer ink" {"i.xlsx" (list-of [["Paper" 10] ["Ink" 25] ["Pens" 30]])}]
+               ["add glue" {"i.xlsx" (list-of [["Glue" 5] ["Paper" 10] ["Ink" 25] ["Pens" 30]])}]
+               ["cheap ink" {"i.xlsx" (list-of [["Glue" 5] ["Paper" 10] ["Ink" 15] ["Pens" 30]])}]
+               ["no paper" {"i.xlsx" (list-of [["Glue" 5] ["Ink" 15] ["Pens" 30]])}]]
+        ink [["one" "Items!B2" nil "20"] ["dearer ink" "Items!B2" "20" "25"] ["cheap ink" "Items!B3" "25" "15"]]
+        check (fn [conn]
+                (is (= ink (history conn "B2")))
+                (is (= [["one" "Items!B3" nil "30"]] (history conn "B3")) "moving is no change")
+                (is (= [["add glue" "Items!B1" nil "5"]] (history conn "B1")))
+                (is (= [["one" "Items!B4" nil "=SUM(B1:B3)"] ["add glue" "Items!B5" "=SUM(B2:B4)" "=SUM(B1:B4)"]]
+                       (history conn "B4")) "a range that grew")
+                (is (= ["one"] (map :message (code/history @conn "i.xlsx#Summary!A1" both))))
+                (is (= [] (history conn "Z9")))
+                (is (= [[nil "20"] ["20" "25"] ["25" "10"] ["10" "15"]]
+                       (map (juxt :before :after) (code/history @conn "i.xlsx#Items!B2")))
+                    "without readers, that of the address"))]
+    (with-repository
+      (fn [conn]
+        (doseq [[message files] story] (commit! conn message files))
+        (code/index! conn both)
+        (check conn)
+        (testing "a merge that takes over a file follows the branch it came from"
+          (git! conn "switch" "-c" "topic")
+          (commit! conn "ink on topic" {"i.xlsx" (list-of [["Tape" 1] ["Glue" 5] ["Ink" 16] ["Pens" 30]])})
+          (git! conn "switch" "main")
+          (commit! conn "elsewhere" {"README" (.getBytes "text")})
+          (is (zero? (:exit (git! conn "merge" "topic" "-m" "merge"))))
+          (code/index! conn both)
+          (is (= (conj ink ["ink on topic" "Items!B3" "15" "16"]) (history conn "B3"))))
+        (testing "and one that does not is not misled by it"
+          (git! conn "switch" "-c" "other")
+          (commit! conn "rows on other" {"i.xlsx" (list-of [["Clips" 3] ["Staples" 4] ["Tape" 1] ["Glue" 5] ["Ink" 99] ["Pens" 30]])})
+          (git! conn "switch" "main")
+          (let [ours (list-of [["Tape" 1] ["Glue" 5] ["Ink" 17] ["Pens" 30]])]
+            (commit! conn "ink on main" {"i.xlsx" ours})
+            (pending-merge! conn "rows on other")
+            (repo/commit! conn {:message "keep ours" :author "Ada"})
+            (is (= 2 (count (:geschichte.commit/parents (repo/head-commit conn))))))
+          (code/index! conn both)
+          (code/index! conn (assoc both :ref "refs/heads/other"))
+          (let [before (conj ink ["ink on topic" "Items!B3" "15" "16"])]
+            (is (= (conj before ["ink on main" "Items!B3" "16" "17"]) (history conn "B3"))
+                (is (= (conj before ["rows on other" "Items!B5" "16" "99"]) (history conn "B5" "refs/heads/other"))))))
+        (testing "and one that has something of both says what it took from the other"
+          (git! conn "switch" "-c" "third")
+          (commit! conn "pens on third" {"i.xlsx" (list-of [["Tape" 1] ["Glue" 5] ["Ink" 17] ["Pens" 33]])})
+          (git! conn "switch" "main")
+          (commit! conn "glue on main" {"i.xlsx" (list-of [["Tape" 1] ["Glue" 6] ["Ink" 17] ["Pens" 30]])})
+          (pending-merge! conn "pens on third")
+          (commit! conn "both" {"i.xlsx" (list-of [["Tape" 1] ["Glue" 6] ["Ink" 17] ["Pens" 33]])})
+          (code/index! conn both)
+          (is (= ["both" "Items!B4" "30" "33"] (peek (history conn "B4"))))
+          (is (= ["glue on main" "Items!B2" "5" "6"] (peek (history conn "B2")))))))
+    (with-repository
+      (fn [conn]
+        (code/install! conn)
+        (doseq [[message files] story] (is (some? (publish! conn message files both))))
+        (check conn)))))
 
 (deftest readers-must-not-overlap
   (is (thrown-with-msg? Exception #"Two readers for"

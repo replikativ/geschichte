@@ -253,21 +253,22 @@
 
 (defn- workbook
   "The forms of `cells`, as `[sheet address kind text]`, and of the `names` of
-  cells, as `[name formula]`."
-  [complete? path cells names]
+  cells, as `[name formula]`, in a file with these `sheets`."
+  [complete? path sheets cells names]
   (let [defined (into {} (map (fn [[name]] [(str/lower-case name) name])) names)
         qualify (fn [uses] (into #{} (map #(str path "#" %)) uses))
+        uses (partial (fn [sheets sheet formula] (cells/formula-uses sheets sheet defined formula)) (vec sheets))
         few? #(<= (count %) (long max-indexed-cells))
         shown (if (or complete? (few? cells)) cells (filterv #(not= :value (% 2)) cells))
         kept (if (or complete? (few? shown)) shown (subvec shown 0 max-indexed-cells))]
     (cond->
      {:forms (into (vec (for [[name formula] names]
                           (form path :name name (str "=" formula) (qualify [name])
-                                (qualify (cells/formula-uses "" defined formula)))))
+                                (qualify (uses "" formula)))))
                    (map (fn [[sheet address kind text]]
                           (let [name (str sheet "!" address)]
                             (form path (if (= :formula kind) :formula :value) name text (qualify [name])
-                                  (if (= :formula kind) (qualify (cells/formula-uses sheet defined text)) #{})))))
+                                  (if (= :formula kind) (qualify (uses sheet text)) #{})))))
                    kept)}
       (not= (count kept) (count cells))
       (assoc :error (str "Only " (count kept) " of " (count cells) " cells: "
@@ -298,7 +299,7 @@
                                        cells)))))
                              cells #{"row"})))
                [] (all package part "sheet"))]
-    (workbook complete? path cells
+    (workbook complete? path (map #(attribute % "name") (all package part "sheet")) cells
               (for [name (all package part "definedName")
                     :when (not (or (= "1" (attribute name "hidden"))
                                    (str/starts-with? (attribute name "name") "_xlnm.")))]
@@ -397,11 +398,13 @@
         reference (fn [whole]
                     (let [[_ s1 a1 s2 a2 :as found]
                           (re-matches (re-pattern (str "\\[" cell "(?::" cell ")?\\]")) whole)
-                          sheet (some-> s1 (str/replace #"^\$" ""))]
-                      (if-not found
-                        whole            ; of another file
-                        (str (when sheet (str (if (re-matches #"'.*'|[\p{L}_][\p{L}\p{N}_]*" sheet) sheet (str "'" sheet "'")) "!"))
-                             a1 (when a2 (str ":" a2))))))]
+                          [sheet end] (map #(some-> % (str/replace #"^\$|(?<!')'(?!')" "")) [s1 s2])
+                          sheets (if (and end (not= sheet end)) (str sheet ":" end) sheet)]
+                      (cond
+                        found (str (when sheets (str (if (re-matches #"[\p{L}_][\p{L}\p{N}_]*" sheets) sheets (str "'" sheets "'")) "!"))
+                                   a1 (when a2 (str ":" a2)))
+                        (= "[#REF!]" whole) "#REF!"
+                        :else whole)))]  ; of another file
     (str/replace (str/replace formula #"^\w+:(?==)" "")
                  #"\"(?:[^\"]|\"\")*\"|\[(?:'(?:[^']|'')*'|[^\]'])*\]|[;|]"
                  (fn [whole]
@@ -445,12 +448,13 @@
                                           state found))
                                 state (if (seq found) (range times) nil))
                         (assoc :row (+ row times)))))
-        {:keys [cells names asides]}
+        {:keys [sheets cells names asides]}
         (elements package "content.xml"
                   #{"table-row" "named-range" "named-expression" "tracked-changes"}
                   (fn [state {:keys [tag] :as element}]
                     (case tag
-                      "table" (assoc state :sheet (attribute element "name") :row 1)
+                      "table" (-> (assoc state :sheet (attribute element "name") :row 1)
+                                  (update :sheets conj (attribute element "name")))
                       "table-row" (cond-> (if (:sheet state) (add-row state element) state)
                                     (seq (descendants element "annotation")) (update :asides conj element))
                       "tracked-changes" state
@@ -460,8 +464,8 @@
                                 (excel-formula (or (attribute element "expression")
                                                    (str "[" (attribute element "cell-range-address") "]")))
                                 #"^=" "")])))
-                  {:cells [] :names [] :asides [] :row 1} #{"table"})]
-    (update (workbook complete? path cells names) :forms into
+                  {:sheets [] :cells [] :names [] :asides [] :row 1} #{"table"})]
+    (update (workbook complete? path sheets cells names) :forms into
             (filter #(= "comments" (:name %))) (odf-parts path package asides))))
 
 (defn- open-document [complete? path {:keys [^ZipFile zip left] :as package}]
@@ -494,13 +498,13 @@
   "For the index: `(code/index! conn {:readers [code/clojure office/reader]})`.
   Of a workbook with more than 5,000 cells it reads formulas and text only, up
   to that number, and says so in the `:error` of the file."
-  {:name :office :version 3
+  {:name :office :version 4
    :extensions #{"docx" "docm" "dotx" "dotm" "xlsx" "xlsm" "xltx" "xltm"
                  "pptx" "pptm" "potx" "potm" "ppsx" "ppsm"
                  "odt" "ott" "ods" "ots" "odp" "otp"}
    :max-bytes (* 25 1024 1024)
    :read (partial read-office false) :touches? cells/touches?
-   :moves cells/moves :follow cells/follow})
+   :moves cells/moves :follow cells/follow :undo cells/undo})
 
 (def complete-reader
   "For `geschichte.code/diff`: reads every cell, up to half a million."
