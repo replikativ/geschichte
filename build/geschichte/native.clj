@@ -16,8 +16,11 @@
    dependencies supplied by their own aliases."
   #{'geschichte.code.cells
     'geschichte.code.embed
+    'geschichte.code.markdown
     'geschichte.code.office
     'geschichte.code.pdf
+    'geschichte.markdown
+    'geschichte.markdown.math
     'geschichte.yggdrasil})
 
 (def ^:private preloaded-namespaces
