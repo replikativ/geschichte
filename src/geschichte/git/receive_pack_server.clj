@@ -331,7 +331,7 @@
           (d/pull @child [:geschichte.commit/id :geschichte.commit/snapshot] eid))]
     (if snapshot
       id
-      (with-open [objects (store/open child {:cache cache})]
+      (with-open [^java.io.Closeable objects (store/open child {:cache cache})]
         (:commit (checkout/materialize! child oid {:ref ref :force? true :from-head? true
                                                    :object-store objects}))))))
 

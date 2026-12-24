@@ -30,6 +30,19 @@ $ ges code definitions datahike.versioning/branch!
 $ ges code history datahike.versioning/branch!
 ```
 
+The native `ges` also reads Python, TypeScript, Go, Java, Rust, Markdown and Office
+files, by the names of `geschichte.code.lesart` below:
+
+```console
+$ ges code uses app.model.Task.run             # also in the documentation
+$ ges code uses docs/plan.md                   # links to a note
+$ ges code uses "budget.xlsx#Sheet1!B3"        # formulas over a cell
+$ ges code history docs/plan.md#property-status
+```
+
+On the JVM it reads those whose aliases are given. Files that could not be read
+completely are named on standard error.
+
 These commands look at the current branch as committed, not at uncommitted
 changes. They first bring the index up to date, which takes a moment for a new
 commit, and for the whole history the first time. They exit with 1 when they
@@ -222,17 +235,16 @@ properties of Obsidian. It needs `org.replikativ/lesart` and the libraries of th
 (code/index! conn {:readers readers})
 (code/history @conn "notes/plan.md#Costs")            ; a section
 (code/history @conn "notes/plan.md#property-status")  ; a property
-(code/uses conn "[[plan]]" {:readers readers})        ; wiki links to a note
-(code/uses conn "notes/plan.md" {:readers readers})   ; links with a path
+(code/uses conn "notes/plan.md" {:readers readers})   ; links to it, wiki links too
 (code/uses conn "geschichte.repo/commit!" {:readers readers}) ; code and what documents it
 ```
 
 A section goes up to the next heading, of whatever level. A section also has the
 names by which links go to it, `"notes/plan.md#open-questions"` or
 `"notes/plan.md#^block-id"`. Vars, keywords, and what other languages define count
-when inline code has their full names. Wiki links are stored as they are written,
-in lower case: two notes in different directories can both be `"[[plan]]"`, but
-only one is `"[[projects/plan]]"`.
+when inline code has their full names. Wiki links are names in lower case that
+stand for a note: `"[[plan]]"` for all that are called so in any directory, and
+`"[[projects/plan]]"` for one.
 
 Files that are not UTF-8, larger than 2 MB, or whose properties are no valid YAML
 are listed under `:unreadable`.

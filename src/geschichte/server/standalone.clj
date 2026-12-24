@@ -43,7 +43,7 @@
                 (.uncaughtException (.getUncaughtExceptionHandler thread) thread error))
               {:status 500}))]
       (doseq [[name value] headers] (.set (.getResponseHeaders exchange) name value))
-      (with-open [body ^InputStream (or body (InputStream/nullInputStream))]
+      (with-open [^InputStream body (or body (InputStream/nullInputStream))]
         (if (or (= 500 status) (= "HEAD" (.getRequestMethod exchange)))
           (.sendResponseHeaders exchange status -1)
           (do (.sendResponseHeaders exchange status 0)

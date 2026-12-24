@@ -71,6 +71,14 @@
         (is (= "a.cljc:5: #?(:clj ; a/z\n" (:stdout (code "uses" ":a/l"))))
         (is (= {:exit 1 :stderr "" :stdout ""} (code "uses" "a/z")))
         (is (= 129 (:exit (code "uses")))))
+      (let [conn (d/connect config)]
+        (repo/write! conn "bad.clj" (.getBytes "(ns bad)\n(def x" "UTF-8"))
+        (repo/stage-all! conn)
+        (repo/commit! conn {:message "Add bad" :author "Ada <ada@example.org>"})
+        (d/release conn))
+      (is (re-matches #"warning: bad\.clj is not read completely: .+\n"
+                      (:stderr (cli/run ["--repo" (.getPath config-file) "code" "uses" "a/x"])))
+          "an answer says what it leaves out")
       (finally
         (when (d/database-exists? config) (d/delete-database config))))))
 

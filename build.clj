@@ -79,7 +79,7 @@
                   "-R:MaxHeapSize=3221225472"
                   "-H:-UnlockExperimentalVMOptions"
                   "-o" output "-cp" (str "classes:" classpath)
-                  "geschichte.cli"]})]
+                  "geschichte.native_cli"]})]
     (when-not (zero? (:exit result))
       (throw (ex-info "native-image failed" result)))
     (println output)))

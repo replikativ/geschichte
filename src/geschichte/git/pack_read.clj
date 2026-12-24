@@ -915,8 +915,8 @@
                                       (let [ref-index (aget slots slot)
                                             oid (object/bytes->hex
                                                  (Arrays/copyOfRange
-                                                  keys (* ref-index oid-size)
-                                                  (* (inc ref-index) oid-size)))
+                                                  keys (int (* ref-index oid-size))
+                                                  (int (* (inc ref-index) oid-size))))
                                             base (when resolve-ref
                                                    (if resolve-ref-context
                                                      (resolve-ref-context oid 1)
