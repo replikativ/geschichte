@@ -550,16 +550,14 @@
                                  "   or: ges code unused [--all]\n"
                                  "   or: ges code changed REV[..REV] [PATH...]")
                             {:exit 129 :kind :usage})))
-        readers (available/readers conn)
-        {:keys [unreadable]} (code/index! conn {:readers readers})
+        {:keys [unreadable]} (available/index! conn)
         target (if (str/starts-with? (str target) ":") (keyword (subs target 1)) target)
         first-line #(first (str/split-lines (or % "")))
-        place (fn [{:keys [path line text name defines]}]
-                (let [shown (first-line text)]
-                  (str path ":" line ": " shown
-                       ;; The line of `#?(:clj` or `(do` does not say what it is.
-                       (when-not (or (empty? defines) (and name (str/includes? shown name)))
-                         (str " ; " (str/join " " defines))))))
+        place (fn [{:keys [path line name defines] shown :summary}]
+                (str path ":" line ": " shown
+                     ;; The line of `#?(:clj` or `(do` does not say what it is.
+                     (when-not (or (empty? defines) (and name (str/includes? shown name)))
+                       (str " ; " (str/join " " defines)))))
         change (fn [{:keys [commit time path message]}]
                  (str (subs commit 0 10) " " (subs (str (.toInstant ^java.util.Date time)) 0 10)
                       " " path ": " (first-line message)))
@@ -576,7 +574,7 @@
                                     [(revision/require conn target) (revision/require conn "HEAD")])
                         prefixes (map #(str/replace % #"^\./|/+$" "") paths)]
                     (code/changed conn (:geschichte.commit/git-oid from) (:geschichte.commit/git-oid to)
-                                  {:readers readers
+                                  {:readers (available/readers conn)
                                    :wanted? (fn [path]
                                               (or (empty? prefixes)
                                                   (some #(or (#{"" "." path} %) (str/starts-with? path (str % "/")))
@@ -587,13 +585,13 @@
                          (if (seq defines) (str/join " " defines) name)
                          (when from (str " ; from " from))))
         lines (case action
-                "impact" (for [{:keys [distance path] :as row} (code/impact conn target)
+                "impact" (for [{:keys [distance path] :as row} (code/impact conn target {:brief? true})
                                :when (or (not flag?) (code/test-file? path))]
                            (str distance " " (place row)))
-                "unused" (map use-of (code/unused conn {:all? flag?}))
+                "unused" (map use-of (code/unused conn {:all? flag? :brief? true}))
                 "changed" (map change-of (between))
-                "uses" (map place (code/uses conn target))
-                "definitions" (map place (code/definitions conn target))
+                "uses" (map place (code/uses conn target {:brief? true}))
+                "definitions" (map place (code/definitions conn target {:brief? true}))
                 "history" (map change (code/history @conn target)))]
     {:stdout (apply str (map #(str % "\n") lines))
      ;; What is in these may be missing from the answer.

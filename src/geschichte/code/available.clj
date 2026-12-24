@@ -27,3 +27,13 @@
    (if-let [[of-lesart formats] @lesart]
      (into [code/clojure] (of-lesart conn (assoc opts :formats formats)))
      [code/clojure])))
+
+(defn index!
+  "`geschichte.code/index!` with all of them. Reads what the repository says about
+  the names in its files only if there is something new."
+  ([conn] (index! conn nil))
+  ([conn opts]
+   (let [without-settings (into [code/clojure]
+                                (when-let [[_ formats] @lesart] ((optional 'lesart.core/readers) {:formats formats})))
+         plain (assoc opts :readers without-settings)]
+     (code/index! conn (if (code/current? conn plain) plain (assoc opts :readers (readers conn opts)))))))

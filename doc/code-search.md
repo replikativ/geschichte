@@ -82,12 +82,17 @@ find nothing.
 ;; => [{:commit "ebbd623…" :time … :author … :message … :path … :before nil :after "(defn …"} …]
 ```
 
+The first three and `unused` take `{:brief? true}`: the maps then have the first
+line as the `:summary` instead of the `:text`, which is faster for long lists. In a
+process that keeps the connection open they take some 20 to 200 ms, a new
+process has to load what it needs of the index first.
+
 `index!` adds its schema by itself, works for every branch or tag (`:ref`), and
 reads only commits it has not seen. Call it after each commit or push, for
 instance from the server that receives the pushes: the files need not be checked
 out. Nothing is loaded or evaluated.
 
-It adds about 145 MB and takes a minute for the 2,050 commits of Datahike, 1 MB
+It adds about 150 MB and takes one to two minutes for the 2,050 commits of Datahike, 1 MB
 and 4 seconds for Geschichte's own.
 
 ## What is stored
@@ -105,8 +110,12 @@ A form (`:code.form/*`) is stored once for all files and commits it is in:
   (see [Other languages](#other-languages)). `uses` and `definitions` follow them; a query of your
   own sees names as the file has them.
 
+`:listing` has the name, kind, definitions and first line of a form once more in one
+string, so that long lists need not load the texts. It is for `geschichte.code`.
+
 A file at an indexed ref (`:code.file/*`) has its `:path`, `:ns`, `:forms`,
-the `:reader` that read it and its `:ref`, which leads to `:code.ref/name` and `:code.ref/commit`. A change
+the `:lines` where these begin (packed, use `definitions`), the `:reader` that read
+it and its `:ref`, which leads to `:code.ref/name` and `:code.ref/commit`. A change
 (`:code.change/*`) has the `:commit`, the `:path`, and the forms the commit
 `:added` and `:removed` there; a merge has only those that differ from all its
 parents. For files with positions, such as workbooks, it also has the `:moves`,

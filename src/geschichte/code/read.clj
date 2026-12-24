@@ -568,17 +568,10 @@
                                    (select-keys right [:uses :keywords :defines])))))
           descriptions))
 
-(defn file
-  "The Clojure file `text`, named `path`, as `{:ns :forms :error}`.
-
-  Each form has its `:text` and `:line`, the namespace `:ns` it is in, its
-  `:kind` (the name of what it calls, `:defn`), the short `:name` it defines,
-  and the sets `:defines` and `:uses` of `namespace/name` strings and
-  `:keywords` of qualified keywords. A `ns` form defines its namespace and uses
-  the ones it requires. `:error` says why (part of) the file could not be read."
-  [path text]
-  (let [slices (slices text)
-        per-platform (mapv #(read-slices slices %) (platforms (extension path) [:clj]))
+(defn- read-all-of
+  "`file` of its `slices`."
+  [path slices]
+  (let [per-platform (mapv #(read-slices slices %) (platforms (extension path) [:clj]))
         forms (apply mapv
                      (fn [& versions]
                        (merge (select-keys (first versions) [:text :line])
@@ -593,3 +586,44 @@
                         (apply concat per-platform)))]
     (cond-> {:ns (some :ns forms) :forms forms}
       error (assoc :error error))))
+
+(defn file
+  "The Clojure file `text`, named `path`, as `{:ns :forms :error}`.
+
+  Each form has its `:text` and `:line`, the namespace `:ns` it is in, its
+  `:kind` (the name of what it calls, `:defn`), the short `:name` it defines,
+  and the sets `:defines` and `:uses` of `namespace/name` strings and
+  `:keywords` of qualified keywords. A `ns` form defines its namespace and uses
+  the ones it requires. `:error` says why (part of) the file could not be read."
+  [path text]
+  (read-all-of path (slices text)))
+
+(defn- sets-up?
+  "Whether a slice may say what the names in other forms mean, or which namespace
+  they are in. It does unless it plainly calls something else."
+  [{:keys [text]}]
+  (let [[_ head] (re-find #"^\((?:[^\s()\[\]{}\"';#^@~`,/]+/)?([^\s()\[\]{}\"';#^@~`,/]+)[\s()\[\]{},]" text)]
+    (or (nil? head) (contains? #{"ns" "in-ns" "require" "use" "import" "refer-clojure"} head))))
+
+(defn- without
+  "`slices` without the `counts` of texts, `{text n}`."
+  [slices counts]
+  (first (reduce (fn [[left counts] {:keys [text] :as slice}]
+                   (if (pos? (long (get counts text 0)))
+                     [left (update counts text dec)]
+                     [(conj left slice) counts]))
+                 [[] counts] slices)))
+
+(defn versions
+  "`file` of two versions of a file, without most forms that are the same in both.
+  The `:uses` and `:keywords` of the others may lack what only these explain."
+  [path before after]
+  (let [[old new :as both] (map slices [before after])
+        [old-setup new-setup] (map #(mapv :text (filter sets-up? %)) both)
+        ;; With one `ns` form at the top, all that follows is in there.
+        simple? (and (= old-setup new-setup)
+                     (every? #(and (seq %) (sets-up? (first %))) both)
+                     (every? #(re-find #"^\((require|use|import)\s" %) (rest new-setup)))
+        plain (fn [slices] (frequencies (map :text (remove sets-up? slices))))
+        same (when simple? (merge-with min (select-keys (plain old) (keys (plain new))) (select-keys (plain new) (keys (plain old)))))]
+    (mapv #(read-all-of path (if simple? (with-meta (without % same) (meta %)) %)) both)))

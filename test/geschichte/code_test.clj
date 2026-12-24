@@ -269,3 +269,59 @@
         (is (= #{"src/b.clj"} (set (map :path (code/changed conn from to {:wanted? #{"src/b.clj"}})))))
         (is (= 6 (count (code/changed conn nil from))))
         (is (= [] (code/changed conn to to)))))))
+
+(deftest lists-without-reading-files
+  (with-repository
+    (fn [conn]
+      (commit! conn "one" {"src/a.clj" a "src/b.clj" b "src/two.clj" ["(ns two)" "(println 1)" "" "(println 1)" "(defn f" "  [])"]})
+      (code/index! conn)
+      (let [all (fn [& [opts]]
+                  (into {} (for [name ["app.a/f" "app.a" "clojure.core/println" "two/f"], [k f] {:uses code/uses :definitions code/definitions}]
+                             [[name k] (f conn name opts)])))
+            brief (fn [found] (update-vals found (partial mapv #(-> (assoc % :summary (first (str/split-lines (:text %)))) (dissoc :text)))))
+            expected (all)
+            retract! (fn [attribute]
+                       (d/transact conn (vec (for [{:keys [e a v]} (d/datoms @conn :aevt attribute)] [:db/retract e a v]))))]
+        (is (= [["src/a.clj" 4 "g"] ["src/b.clj" 2 "h"]] (places (expected ["app.a/f" :uses]))))
+        (is (= [2] (map :line (expected ["clojure.core/println" :uses]))) "of two that are the same, the first")
+        (is (= ["(defn f\n  [])"] (map :text (expected ["two/f" :definitions]))))
+        (is (= (brief expected) (all {:brief? true})))
+        (is (every? #(some? (:code.file/lines %)) (d/q '[:find [(pull ?f [*]) ...] :where [?f :code.file/path]] @conn)))
+        (testing "Stored by a version that knew neither lines nor listings"
+          (run! retract! [:code.file/lines :code.form/listing :code.ref/layout])
+          (is (= expected (all)))
+          (is (= (brief expected) (all {:brief? true})))
+          (is (not (code/current? conn)))
+          (is (= 0 (:commits (code/index! conn))))
+          (is (code/current? conn))
+          (is (= 3 (count (d/datoms @conn :aevt :code.file/lines))))
+          (is (= (count (d/datoms @conn :aevt :code.form/text)) (count (d/datoms @conn :aevt :code.form/listing))))
+          (is (= (brief expected) (all {:brief? true}))))
+        (testing "Such a version replaced a file, and left the lines"
+          (d/transact conn [{:code.file/id "refs/heads/main:src/b.clj"
+                             :code.file/lines (str "00000000" (subs (:code.file/lines (d/entity @conn [:code.file/id "refs/heads/main:src/b.clj"])) 8))}])
+          (is (= (brief expected) (all {:brief? true}))))
+        (commit! conn "two" {"src/b.clj" (into ["; more"] b)})
+        (is (not (code/current? conn)))
+        (code/index! conn)
+        (is (= [["src/a.clj" 4 "g"] ["src/b.clj" 3 "h"]] (places (code/uses conn "app.a/f" {:brief? true}))))))))
+
+(deftest changes-without-reading-what-is-the-same
+  (let [plain [(dissoc code/clojure :versions)]
+        n ["(ns a (:require [b :as b]))" "(defn f [] 1)" "(defn f [] 1)" "(println 1)" "(def x b/y)"]]
+    (doseq [[before after] [[n (assoc n 1 "(defn f [] 2)")]
+                            [n (conj n "(defn f [] 1)" "(def z ::b/k)")]
+                            [n (assoc n 0 "(ns c)")]
+                            [n (into (subvec n 0 2) (into ["(in-ns 'other)"] (subvec n 2)))]
+                            [(into ["(def early 1)"] n) n]
+                            [n (into n ["(require '[c :as c])" "(def z c/z)"])]
+                            [n (conj n "(defn broken [")]
+                            [["#?(:clj (ns a) :cljs (ns b))" "(def x 1)"] ["#?(:clj (ns a) :cljs (ns b))" "(def x 1)" "(def y 1)"]]
+                            [["(def x 1)"] ["(def y 1)" "(def x 1)"]] [[] n] [n []]]]
+      (with-repository
+        (fn [conn]
+          (commit! conn "one" {"src/a.cljc" before "other.txt" ["1"]})
+          (commit! conn "two" {"src/a.cljc" after "other.txt" ["2"]})
+          (code/index! conn)
+          (let [[from to] (map first (sort-by second (d/q '[:find ?oid ?m :where [?c :geschichte.commit/git-oid ?oid] [?c :geschichte.commit/message ?m]] @conn)))]
+            (is (= (code/changed conn from to {:readers plain}) (code/changed conn from to)) (pr-str after))))))))
