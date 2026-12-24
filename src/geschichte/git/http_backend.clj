@@ -1,8 +1,7 @@
 (ns geschichte.git.http-backend
   "Serve a repository to Git clients over smart HTTP, after Git's
   `http-backend.c`. `git clone` and `git fetch` work, and `git push` where the
-  host allows it. Clones and fetches must use protocol v2, Git's default since
-  2.26.
+  host allows it, with all versions of Git's protocol.
 
   The handler takes and returns Ring maps, without depending on Ring. Access
   control, and choosing a repository by path, are up to the host."
@@ -11,7 +10,8 @@
             [geschichte.git.pkt-line :as pkt]
             [geschichte.git.protocol-v2 :as protocol]
             [geschichte.git.receive-pack-server :as receive-pack]
-            [geschichte.git.serve :as serve])
+            [geschichte.git.serve :as serve]
+            [geschichte.git.upload-pack :as upload-pack])
   (:import [java.io ByteArrayInputStream IOException InputStream OutputStream]
            [java.net URLDecoder]
            [java.util Arrays]
@@ -89,11 +89,11 @@
         (reset! closed? true)
         (.clear queue)))))
 
-(defn- protocol-v2? [{:keys [headers]}]
-  (some #{"version=2"} (str/split (get headers "git-protocol" "") #":")))
-
-(def ^:private needs-v2
-  "ERR this server requires Git protocol version 2 (Git 2.18 or newer)")
+(defn- protocol-version
+  "The newest version that the client offers."
+  [{:keys [headers]}]
+  (transduce (keep #(some-> (re-matches #"version=([012])" %) second parse-long)) max 0
+             (str/split (get headers "git-protocol" "") #":")))
 
 (defn- service-parameter [{:keys [query-string]}]
   (some (fn [parameter]
@@ -103,17 +103,21 @@
 
 (defn- info-refs [object-store {:keys [authorize-push]} request]
   (let [service (service-parameter request)
+        version (protocol-version request)
         advertise (fn [^bytes content]
                     (response 200 (str "application/x-" service "-advertisement")
                               (ByteArrayInputStream.
-                               (if (protocol-v2? request)
+                               (if (= 2 version)
                                  content
                                  (object/concat-bytes
-                                  (pkt/encode [(str "# service=" service "\n") :flush])
+                                  (pkt/encode (cond-> [(str "# service=" service "\n") :flush]
+                                                (= 1 version) (conj "version 1\n")))
                                   content)))))]
     (cond
       (= "git-upload-pack" service)
-      (advertise (if (protocol-v2? request) (serve/advertisement) (pkt/encode [needs-v2])))
+      (advertise (if (= 2 version)
+                   (serve/advertisement)
+                   (upload-pack/advertisement object-store)))
 
       ;; Pushes know no protocol v2, whatever the client asks for.
       (and authorize-push (= "git-receive-pack" service))
@@ -138,11 +142,12 @@
     (when (<= (alength content) max-request-bytes) content)))
 
 (defn- parse-body
-  "The request as `:parsed`, or the response to an unusable one as `:refused`."
-  [request]
+  "What `(read! input)` returns for the request body, as `:parsed`, or the
+  response to an unusable one as `:refused`."
+  [request read!]
   (try
     (if-let [content (request-bytes request)]
-      {:parsed (protocol/read-request! (ByteArrayInputStream. content))}
+      {:parsed (read! (ByteArrayInputStream. content))}
       {:refused (refuse 413 "The request is too large")})
     (catch IOException error {:refused (refuse 400 (ex-message error))})
     (catch clojure.lang.ExceptionInfo error {:refused (refuse 400 (ex-message error))})))
@@ -160,11 +165,38 @@
       (refuse 415 (str "Expected POST with Content-Type '" accepted
                        "', but received '" content-type "' instead.")))))
 
-(defn- receive-pack [object-store {:keys [authorize-push] :as opts} request]
+(def ^:private patience-ms
+  "How long a client waits for the outcome of a push without a sign of life."
+  5000)
+
+(defn- received
+  "The response body to a push. When a large one keeps us busy after it has been
+  read, the response begins before the outcome is known."
+  ^InputStream [object-store {:keys [authorize-push] :as opts} request]
+  (let [read? (promise)
+        outcome (promise)
+        receive! (bound-fn []
+                   (deliver outcome
+                            (try
+                              {:report (receive-pack/receive!
+                                        object-store (request-input request)
+                                        #(authorize-push (assoc % :request request))
+                                        (assoc opts :on-received #(deliver read? true)))}
+                              (catch Throwable error {:error error})))
+                   (deliver read? true))
+        result! (fn [{:keys [report error]}] (if error (throw error) report))]
+    (doto (Thread. ^Runnable receive! "geschichte-receive-pack") (.setDaemon true) (.start))
+    @read?
+    (if-let [outcome (deref outcome patience-ms nil)]
+      (ByteArrayInputStream. (result! outcome))
+      (produced-stream
+       (fn [^OutputStream out]
+         (pkt/keep-alive out (fn [^OutputStream out]
+                               (.write out ^bytes (result! @outcome)))))))))
+
+(defn- receive-pack [object-store opts request]
   (try
-    (ByteArrayInputStream.
-     (receive-pack/receive! object-store (request-input request)
-                            #(authorize-push (assoc % :request request)) opts))
+    (received object-store opts request)
     (catch IOException error (refuse 400 (ex-message error)))
     (catch clojure.lang.ExceptionInfo error
       (if (= ::receive-pack/malformed-request (:type (ex-data error)))
@@ -172,17 +204,17 @@
         (throw error)))))
 
 (defn- upload-pack [object-store request]
-  (if-not (protocol-v2? request)
-    (ByteArrayInputStream. (pkt/encode [needs-v2]))
-    (let [{:keys [parsed refused]} (parse-body request)]
-      (or refused
-          (let [{:keys [frames write!]} (when parsed (serve/respond object-store parsed))
-                head (pkt/encode frames)]
-            (if write!
-              (produced-stream (fn [^OutputStream out]
-                                 (.write out head)
-                                 (write! out)))
-              (ByteArrayInputStream. head)))))))
+  (let [v2? (= 2 (protocol-version request))
+        {:keys [parsed refused]} (parse-body request (if v2? protocol/read-request! upload-pack/read-request!))]
+    (or refused
+        (let [{:keys [frames write!]} (when parsed
+                                        ((if v2? serve/respond upload-pack/respond) object-store parsed))
+              head (pkt/encode frames)]
+          (if write!
+            (produced-stream (fn [^OutputStream out]
+                               (.write out head)
+                               (write! out)))
+            (ByteArrayInputStream. head))))))
 
 (defn handler
   "A Ring handler serving the repository of `object-store`, which the caller

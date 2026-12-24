@@ -38,10 +38,12 @@
     (try (f directory)
          (finally (run! io/delete-file (reverse (file-seq directory)))))))
 
+(def ^:dynamic *protocol* 2)
+
 (defn- run-git [directory & args]
   (apply shell/sh "git" "-C" (str directory) "-c" "user.name=Grace"
          "-c" "user.email=grace@example.org" "-c" "commit.gpgsign=false"
-         "-c" "protocol.version=2" "-c" "maintenance.auto=false" "-c" "gc.auto=0" args))
+         "-c" (str "protocol.version=" *protocol*) "-c" "maintenance.auto=false" "-c" "gc.auto=0" args))
 
 (defn- git [directory & args]
   (let [{:keys [exit out err]} (apply run-git directory args)]
@@ -70,6 +72,8 @@
          (fn [directory]
            (with-open [object-store (store/open conn)]
              (server/with-server (backend/handler object-store opts) #(f conn % directory)))))))))
+
+(def ^:private anyone {:authorize-push (constantly true)})
 
 (defn- body-bytes [{:keys [body]}]
   (with-open [body ^InputStream body] (.readAllBytes body)))
@@ -240,8 +244,6 @@
                      (let [{:keys [exit err]} (apply run-git directory args)]
                        (is (not (zero? exit)))
                        err))]
-       (is (str/includes? (failure "-c" "protocol.version=0" "clone" url "old")
-                          "remote error: this server requires Git protocol version 2"))
        (git directory "clone" "-q" url "clone")
        (native-commit! (io/file directory "clone") "mine")
        (is (str/includes? (failure "-C" "clone" "push" "origin" "main")
@@ -267,7 +269,7 @@
         (is (= 413 (:status (post handler (byte-array (inc (* 10 1024 1024)))))))
         (let [response (ask :get "/repo.git/info/refs" :query-string "service=git-upload-pack" :headers v2)]
           (is (= "no-cache, max-age=0, must-revalidate" (get-in response [:headers "Cache-Control"])))
-          (is (= ["version 2\n" "agent=geschichte\n" "ls-refs=unborn\n" "fetch=shallow wait-for-done\n"
+          (is (= ["version 2\n" "agent=geschichte\n" "ls-refs=unborn\n" "fetch=shallow wait-for-done filter\n"
                   "server-option\n" "object-format=sha1\n" :flush]
                  (frames response))))
         (is (nil? (:body (ask :head "/repo.git/info/refs"
@@ -287,7 +289,7 @@
         (is (= ["ERR mismatched object format: server sha1; client sha256"]
                (answer "command=ls-refs\n" "object-format=sha256\n")))
         (is (= ["ERR unexpected line: 'nonsense'"] (answer "command=ls-refs\n" :delimiter "nonsense\n")))
-        (is (= ["ERR unexpected line: 'filter blob:none'"] (answer "command=fetch\n" :delimiter "filter blob:none\n")))
+        (is (= ["ERR invalid filter-spec 'blob:some'"] (answer "command=fetch\n" :delimiter "filter blob:some\n")))
         (is (= [(str "ERR upload-pack: not our ref " unknown)]
                (answer "command=fetch\n" :delimiter (str "want " unknown "\n") "done\n")))
         (is (= [] (answer "command=fetch\n" :delimiter "done\n")) "nothing wanted")))))
@@ -487,9 +489,99 @@
         (is (= "shallow-info\n" (answer elsewhere "deepen 1")))
         (is (= "packfile\n" (answer elsewhere)) "a commit that is not stored here is ignored")))))
 
-;; Pushes
+;; Older protocols and partial clones
 
-(def ^:private anyone {:authorize-push (constantly true)})
+(deftest older-protocols-do-the-same
+  (doseq [version [0 1]]
+    (testing (str "version " version)
+      (binding [*protocol* version]
+        (native-clients-clone-and-follow-native-commits)
+        (merges-and-branches-are-served)
+        (imported-history-is-served-unchanged)
+        (annotated-tags-come-with-what-they-name)
+        (histories-are-cut-where-git-cuts-them)
+        (shallow-clones-follow-new-commits)))))
+
+(deftest negotiation-of-older-protocols-follows-git
+  (with-handler
+    (fn [conn handler]
+      (let [oids (mapv (fn [index]
+                         (commit! conn (str "f" index) "x")
+                         (main-oid handler))
+                       (range 3))
+            [old middle new] oids
+            unknown (apply str (repeat 40 "a"))
+            answer (fn [features & sections]
+                     (let [body (pkt/encode (concat [(str "want " new " " features "\n") :flush] sections))
+                           text (String. ^bytes (body-bytes (post handler body {"git-protocol" ""})) "ISO-8859-1")]
+                       ;; What precedes the pack, if one follows.
+                       (map #(if (bytes? %) (str/trim (pkt/text %)) %)
+                            (pkt/decode (.getBytes ^String (first (str/split text #"PACK|0[0-9a-f]{3}\u0002" 2)) "ISO-8859-1")))))]
+        (testing "a client that takes no sideband and no ACK but the last"
+          (is (= ["NAK"] (answer "" "done\n")))
+          (is (= [(str "ACK " old)] (answer "" (str "have " old "\n") "done\n")))
+          (is (= [(str "ACK " old)] (answer "" (str "have " old "\n") (str "have " middle "\n") :flush)))
+          (is (= ["NAK"] (answer "" (str "have " unknown "\n") :flush))))
+        (testing "detailed acknowledgments"
+          (is (= [(str "ACK " old " common") (str "ACK " old " ready") "NAK"]
+                 (answer "multi_ack_detailed" (str "have " old "\n") :flush)))
+          (is (= [(str "ACK " old " common") (str "ACK " old " ready") "NAK" (str "ACK " old)]
+                 (answer "multi_ack_detailed no-done side-band-64k" (str "have " old "\n") :flush)))
+          (is (= [(str "ACK " old " common") (str "ACK " old)]
+                 (answer "multi_ack_detailed side-band-64k" (str "have " old "\n") "done\n")))
+          (is (= ["NAK"] (answer "multi_ack_detailed" (str "have " unknown "\n") :flush))))
+        (is (= ["ERR upload-pack: expected SHA1 list, got 'nonsense'"] (answer "" "nonsense\n")))))))
+
+(def ^:private filters
+  ["blob:none" "blob:limit=0" "blob:limit=5" "blob:limit=1k" "blob:limit=1000k"
+   "tree:0" "tree:1" "tree:2" "tree:3"
+   "object:type=commit" "object:type=tree" "object:type=blob" "object:type=tag"
+   "combine:blob:none+tree:2" "combine:blob:limit=1k+tree:2"])
+
+(deftest partial-clones-lack-what-those-of-git-do
+  (with-directory
+    (fn [upstream]
+      (git upstream "init" "-q" "-b" "main")
+      (git upstream "config" "uploadpack.allowFilter" "true")
+      (git upstream "config" "uploadpack.allowAnySHA1InWant" "true")
+      (native-commit! upstream "a")
+      (native-commit! upstream "dir/longer-name")
+      (native-commit! upstream "dir/deep/er/file")
+      (spit (io/file upstream "big") (apply str (range 2000)))
+      (git upstream "add" ".")
+      (git upstream "commit" "-q" "-m" "big")
+      (spit (io/file upstream "big") (apply str (concat (range 1000) [\x] (range 1000 2000))))
+      (git upstream "commit" "-q" "-a" "-m" "a delta")
+      (git upstream "tag" "-a" "v1" "-m" "v1")
+      (git upstream "gc" "-q")
+      (serving
+       anyone
+       (fn [conn url directory]
+         (git upstream "push" "-q" "--mirror" url)
+         (doseq [version [0 2] [index spec] (map-indexed vector filters)]
+           (binding [*protocol* version]
+             (testing (str spec " in version " version)
+               (let [[git's ours] (for [[kind source] [["git" (str "file://" upstream)] ["ours" url]]]
+                                    (let [name (str kind version "-" index)]
+                                      (git directory "clone" "-q" "--bare" "--filter" spec source name)
+                                      (io/file directory name)))
+                     objects #(set (str/split-lines (git % "cat-file" "--batch-all-objects" "--batch-check" "--unordered")))]
+                 (is (= (objects git's) (objects ours)))
+                 (is (= (git upstream "show" "HEAD:dir/deep/er/file")
+                        (git ours "show" "HEAD:dir/deep/er/file"))
+                     "what is missing is fetched when it is needed")))))
+         (testing "a working clone keeps up"
+           (git directory "clone" "-q" "--filter=blob:none" url "work")
+           (let [work (io/file directory "work")]
+             (native-commit! upstream "later")
+             (git upstream "push" "-q" "--mirror" url)
+             (git work "pull" "-q")
+             (is (= "later" (slurp (io/file work "later"))))
+             (native-commit! work "mine")
+             (git work "push" "-q" "origin" "main")
+             (is (= "mine" (String. ^bytes (repo/read conn "mine") "UTF-8"))))))))))
+
+;; Pushes
 
 (defn- push
   "Push natively. Returns the status of each ref, as `git push --porcelain`
@@ -717,6 +809,16 @@
                                  (mapv deref (mapv #(future (push % "HEAD:main")) clones)))))))
        (is (empty? (workspaces conn)))))))
 
+(deftest other-transactions-do-not-keep-refs-from-moving
+  (cloned
+   (fn [conn _ clone]
+     (repo/set-config! conn "core.bare" "true")
+     (native-commit! clone "b")
+     (let [busy? (atom true)
+           other (future (while @busy? (repo/set-config! conn "user.name" (str (random-uuid)))))]
+       (try (is (zero? (:exit (push clone "main" "main:topic" "main:refs/tags/t"))))
+            (finally (reset! busy? false) @other))))))
+
 (deftest geschichte-pushes-to-geschichte
   (serving
    anyone
@@ -764,3 +866,95 @@
            (git clone "commit" "-q" "-m" "executable")
            (is (zero? (:exit (push clone "main"))))
            (is (= 0100755 (:mode (get (repo/tree-at conn (repo/head-commit conn)) "only"))))))))))
+
+(deftest an-atomic-push-moves-all-refs-or-none
+  (cloned
+   {:authorize-push #(or (not= "refs/heads/closed" (:ref %)) "closed")}
+   (fn [conn url clone]
+     (let [served #(git clone "ls-remote" url)
+           before (served)
+           packs #(count (d/datoms @conn :aevt :geschichte.git.pack/id))
+           stored (packs)]
+       (native-commit! clone "b")
+       (let [pushed (push clone "--atomic" "main" "main:topic" "main:closed" "main:refs/tags/t")]
+         (is (= 1 (:exit pushed)))
+         (is (= {"refs/heads/main" "atomic push failure" "refs/heads/topic" "atomic push failure"
+                 "refs/tags/t" "atomic push failure" "refs/heads/closed" "closed"}
+                (into {} (map (fn [ref] [ref (reason pushed ref)])) (keys (:refs pushed))))))
+       (is (= before (served)))
+       (is (= stored (packs)))
+       (testing "a checkout in the way holds back the others too"
+         (repo/write! conn "a.txt" (object/utf8 "mine"))
+         (let [pushed (push clone "--atomic" "main" "main:topic")]
+           (is (= "Working directory has uncommitted changes" (reason pushed "refs/heads/main")))
+           (is (= "atomic push failure" (reason pushed "refs/heads/topic"))))
+         (is (= before (served)))
+         (testing "but not without --atomic"
+           (is (= "*" (first (get-in (push clone "main" "main:topic") [:refs "refs/heads/topic"])))))
+         (repo/write! conn "a.txt" (object/utf8 "one")))
+       (let [transactions (:max-tx @conn)]
+         (is (zero? (:exit (push clone "--atomic" "main" "main:refs/tags/t" "main:other" ":topic"))))
+         (is (= 1 (- (:max-tx @conn) transactions))))
+       (is (= "b" (text-at conn "b")))
+       (is (= #{"refs/heads/main" "refs/heads/other" "refs/tags/t"}
+              (set (map second (re-seq #"(?m)\t(refs/\S+)$" (served))))))))))
+
+(deftest push-options-reach-the-host
+  (let [options (atom [])]
+    (cloned
+     {:authorize-push #(do (swap! options conj (:push-options %)) true)}
+     (fn [_ _ clone]
+       (native-commit! clone "b")
+       (is (zero? (:exit (push clone "-o" "title=A change" "-o" "draft" "main"))))
+       (is (zero? (:exit (push clone "main:other"))))
+       (is (= [["title=A change" "draft"] nil] @options))))))
+
+(deftest any-tree-can-be-pushed-where-nothing-is-checked-out
+  (cloned
+   (fn [conn url clone]
+     (let [link (fn [branch path]
+                  (git clone "switch" "-q" "-c" branch "origin/main")
+                  (git clone "update-index" "--add" "--cacheinfo" (str "160000," (git clone "rev-parse" "HEAD") "," path))
+                  (git clone "commit" "-q" "-m" "a submodule"))]
+       (link "linked" "sub")
+       (is (zero? (:exit (push clone "linked"))))
+       (is (str/starts-with? (reason (push clone "linked:main") "refs/heads/main") "cannot check out: "))
+       (is (= #{"a.txt"} (set (keys (repo/worktree conn)))))
+       (repo/set-config! conn "core.bare" "true")
+       (is (zero? (:exit (push clone "linked:main"))))
+       (git (.getParentFile (io/file clone)) "clone" "-q" url "again")
+       (is (= "" (git (io/file clone "../again") "fsck" "--strict" "--no-dangling")))))))
+
+(deftest a-cut-history-cannot-be-pushed
+  (cloned
+   (fn [_ url clone]
+     (native-commit! clone "b")
+     (git clone "push" "-q" "origin" "main")
+     (serving
+      anyone
+      (fn [_ other directory]
+        (git directory "clone" "-q" "--depth" "1" url "cut")
+        (let [cut (io/file directory "cut")]
+          (git cut "remote" "set-url" "origin" other)
+          (is (= "shallow update not allowed" (reason (push cut "main") "refs/heads/main")))))))))
+
+(deftest a-long-push-shows-signs-of-life
+  (with-redefs [backend/patience-ms 0]
+    (a-push-updates-the-repository-and-its-files)
+    (the-host-decides-who-may-push)
+    (unusable-pushes-change-nothing))
+  (with-redefs [pkt/keep-alive-ms 20]
+    (let [out (ByteArrayOutputStream.)
+          alive [48 48 48 53 1]]
+      (pkt/keep-alive out (fn [out]
+                            (Thread/sleep 200)
+                            (.write ^java.io.OutputStream out (byte-array [7 8]))
+                            (Thread/sleep 200)
+                            (.write ^java.io.OutputStream out (byte-array [9]))))
+      (let [written (vec (.toByteArray out))
+            [before after] (split-with #(not= 7 %) written)]
+        (is (= [7 8] (take 2 after)))
+        (is (= 9 (peek written)))
+        (is (= #{alive} (set (partition 5 before)) (set (partition 5 (butlast (drop 2 after)))))))
+      (Thread/sleep 60)
+      (is (= 9 (peek (vec (.toByteArray out)))) "nothing follows the end"))))

@@ -136,15 +136,15 @@
       (:v (first (d/datoms db :eavt eid :geschichte.commit/id))))))
 
 (defn- commit-graph
-  "Commits below `root-oid` that are not recorded yet, and the root itself."
-  [db object-store root-oid limit opts]
-  (loop [pending [root-oid] seen #{} commits {} frontier #{}]
+  "Commits below `roots` that are not recorded yet, and the roots themselves."
+  [db object-store roots limit opts]
+  (loop [pending (into clojure.lang.PersistentQueue/EMPTY roots) seen #{} commits {} frontier #{}]
     (budget/check! (:import-budget opts))
     (if-let [oid (peek pending)]
       (do
         (budget/charge! (:import-budget opts) :commit-visits 1)
         (cond
-          (or (seen oid) (and (not= root-oid oid) (known-commit db oid)))
+          (or (seen oid) (and (not (contains? roots oid)) (known-commit db oid)))
           (recur (pop pending) (conj seen oid) commits frontier)
 
           (>= (count commits) limit)
@@ -160,16 +160,16 @@
       {:commits commits :frontier frontier})))
 
 (defn- history
-  "What to transact to record the commits below `oid`, without their files, as
-  `:tx`; and the logical `:id` of `oid`."
-  [conn object-store oid limit opts]
-  (let [{:keys [commits frontier]} (commit-graph @conn object-store oid limit opts)
+  "What to transact to record the commits `oids` and those below them, without
+  their files, as `:tx`; and the logical `:ids` of `oids`."
+  [conn object-store oids limit opts]
+  (let [oids (set oids)
+        {:keys [commits frontier]} (commit-graph @conn object-store oids (max limit (count oids)) opts)
         id-by-oid (logical-ids conn (into (into (set (keys commits)) frontier)
                                           (mapcat :parents) (vals commits)))
         ;; What is recorded about a commit made here is more exact.
-        new-commits (cond-> commits (known-commit @conn oid) (dissoc oid))]
-    {:id (get id-by-oid oid)
-     :selected (get commits oid)
+        new-commits (into {} (remove (fn [[oid _]] (and (oids oid) (known-commit @conn oid)))) commits)]
+    {:ids (select-keys id-by-oid oids)
      :commits commits
      :frontier frontier
      :tx
@@ -219,8 +219,10 @@
    (store/with-store
      (or object-store conn)
      (fn [object-store]
-       (let [{:keys [id selected commits frontier tx]}
-             (history conn object-store oid history-materialization-limit opts)
+       (let [{:keys [ids commits frontier tx]}
+             (history conn object-store [oid] history-materialization-limit opts)
+             id (ids oid)
+             selected (commits oid)
              file-count (volatile! 0)
              files (map (fn [entry] (vswap! file-count inc) entry)
                         (tree-files object-store (:tree selected) object-format opts))
@@ -265,9 +267,16 @@
        (store/with-store
          (or object-store conn)
          (fn [object-store]
-           (let [{:keys [id tx]} (history conn object-store oid history-materialization-limit opts)]
+           (let [{:keys [ids tx]} (history conn object-store [oid] history-materialization-limit opts)]
              (d/transact conn (into (schema/missing-commit-identity (d/schema @conn)) tx))
-             id))))))
+             (ids oid)))))))
+
+(defn history-tx
+  "What `record-history!` would transact for the stored Git commits `oids`, as
+  `:tx`, and their Geschichte commit `:ids` by OID."
+  [conn object-store oids]
+  (let [{:keys [ids tx]} (history conn object-store oids default-history-limit nil)]
+    {:ids ids :tx (into (schema/missing-commit-identity (d/schema @conn)) tx)}))
 
 (defn load-files!
   "Make the files of the imported commit `id` available, if they are not yet.

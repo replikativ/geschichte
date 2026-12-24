@@ -217,8 +217,27 @@
     (while (not (.isEmpty pending))
       (each-entry! (:payload (require-stored object-store (.pop pending) :tree)) visit!))))
 
-(defn- list-missing [object-store wants haves shallow check-blob!]
-  (let [wants (into [] (comp (distinct) (map #(peel (partial require-stored object-store) %))) wants)
+(defn- mark-tree-above!
+  "As `mark-tree!`, but only what is less than `limit` levels below `root`,
+  which has level 0. `depths` has the least level at which a tree was visited."
+  [object-store root ^HashSet seen ^ArrayList found ^HashMap depths limit]
+  (letfn [(visit! [oid tree? depth]
+            (when (< depth limit)
+              (when (.add seen oid) (.add found oid))
+              (when (and tree? (< (inc depth) limit) (< depth (.getOrDefault depths oid limit)))
+                (.put depths oid depth)
+                (each-entry! (:payload (require-stored object-store oid :tree))
+                             #(visit! %1 %2 (inc depth))))))]
+    (visit! root true 0)))
+
+(defn- list-missing [object-store wants haves shallow {:keys [check-blob! tree-depth]}]
+  (let [named (set wants)
+        depths (HashMap.)
+        mark! (fn [tree seen found]
+                (if tree-depth
+                  (mark-tree-above! object-store tree seen found depths tree-depth)
+                  (mark-tree! object-store tree seen found check-blob!)))
+        wants (into [] (comp (distinct) (map #(peel (partial require-stored object-store) %))) wants)
         haves (into [] (comp (distinct) (keep #(peel (partial read-stored object-store) %))) haves)
         of-type (fn [type objects] (into [] (comp (filter #(= type (:type %))) (map :oid)) objects))
         {:keys [commits boundary]}
@@ -241,13 +260,15 @@
       (run! send! (mapcat :tags wants))
       (doseq [{:keys [oid tree]} commits]
         (send! oid)
-        (mark-tree! object-store tree seen found check-blob!))
+        (mark! tree seen found))
       (doseq [{:keys [oid type]} wants]
         (case type
-          :tree (mark-tree! object-store oid seen found check-blob!)
+          :tree (do (when tree-depth (send! oid)) (mark! oid seen found))
           :blob (send! oid)
           nil))
-      {:oids found :known? #(.contains known %)})))
+      {:oids found :known? #(.contains known %)
+       ;; What was asked for by name is sent whatever a filter says.
+       :named named})))
 
 (defn missing
   "What a receiver holding the complete history of `haves` lacks of `wants`.
@@ -258,18 +279,20 @@
   `wants` must be complete; missing blobs go unnoticed.
 
   The parents of commits in the set `shallow` are neither sent nor assumed to
-  be held."
+  be held. With a `:tree-depth`, trees and blobs that many levels below a
+  commit's own tree are left out. `:named` is the set of `wants`."
   ([object-store wants haves] (missing object-store wants haves #{}))
-  ([object-store wants haves shallow]
-   (list-missing object-store wants haves shallow nil)))
+  ([object-store wants haves shallow] (missing object-store wants haves shallow nil))
+  ([object-store wants haves shallow {:keys [tree-depth]}]
+   (list-missing object-store wants haves shallow {:tree-depth tree-depth})))
 
 (defn require-connected!
   "Throw `::missing-object` unless everything reachable from `tips` is stored.
   This is known for `connected`, whose history is not checked again."
   [object-store tips connected]
   (list-missing object-store tips connected #{}
-                #(let [type (store/stored-type object-store %)]
-                   (when-not (= :blob type) (incomplete! % :blob type))))
+                {:check-blob! #(let [type (store/stored-type object-store %)]
+                                 (when-not (= :blob type) (incomplete! % :blob type)))})
   nil)
 
 (defn connected? [object-store tips connected]

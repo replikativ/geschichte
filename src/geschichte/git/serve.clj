@@ -11,7 +11,7 @@
   "In the order they are advertised. Those with a `:command` can be requested."
   [{:name "agent" :value "geschichte"}
    {:name "ls-refs" :value "unborn" :command ls-refs/command}
-   {:name "fetch" :value "shallow wait-for-done" :command upload-pack/command}
+   {:name "fetch" :value "shallow wait-for-done filter" :command upload-pack/command}
    {:name "server-option"}
    {:name "object-format" :value "sha1"}])
 

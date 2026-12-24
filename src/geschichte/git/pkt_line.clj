@@ -2,7 +2,7 @@
   "Strict byte-preserving implementation of Git's pkt-line framing."
   (:refer-clojure :exclude [flush])
   (:require [geschichte.git.object :as object])
-  (:import [java.io EOFException InputStream OutputStream]
+  (:import [java.io EOFException IOException InputStream OutputStream]
            [java.util Arrays]))
 
 (def max-packet-length 65520)
@@ -22,6 +22,8 @@
 (def flush (object/utf8 "0000"))
 (def delimiter (object/utf8 "0001"))
 (def response-end (object/utf8 "0002"))
+
+(def ^:private keep-alive-packet (byte-array [48 48 48 53 1])) ; "0005", band 1
 
 (defn encode
   "Encode frames. A frame is a string/byte-array or :flush/:delimiter/:response-end."
@@ -103,6 +105,45 @@
             (when (< length 4)
               (throw (ex-info "Invalid pkt-line length" {:length length})))
             (read-exactly input (- length 4))))))))
+
+(def ^:private keep-alive-ms 5000)
+
+(defn keep-alive
+  "Call `(f out)` with an OutputStream that sends an empty packet of the
+  sideband whenever `out` was silent for five seconds, as Git does, so that no
+  one takes the connection for dead."
+  [^OutputStream out f]
+  (let [done (promise)
+        interval (long keep-alive-ms)
+        last-write (atom (System/nanoTime))
+        guarded (proxy [OutputStream] []
+                  (write
+                    ([value]
+                     (locking out
+                       (if (bytes? value) (.write out ^bytes value) (.write out (int value)))
+                       (reset! last-write (System/nanoTime))))
+                    ([value offset length]
+                     (locking out
+                       (.write out ^bytes value (int offset) (int length))
+                       (reset! last-write (System/nanoTime)))))
+                  (flush [] (locking out (.flush out))))
+        silent-ms #(quot (- (System/nanoTime) (long @last-write)) 1000000)
+        say-something! (fn []
+                         (locking out
+                           (try
+                             (when-not (or (realized? done) (< (silent-ms) interval))
+                               (.write out ^bytes keep-alive-packet)
+                               (.flush out)
+                               (reset! last-write (System/nanoTime)))
+                             true
+                             (catch IOException _ false)))) ; `f` will notice
+        watch (fn []
+                (when (and (= ::silent (deref done (max 1 (- interval (silent-ms))) ::silent))
+                           (say-something!))
+                  (recur)))]
+    (doto (Thread. ^Runnable watch "geschichte-keep-alive") (.setDaemon true) (.start))
+    (try (f guarded)
+         (finally (locking out (deliver done true))))))
 
 (defn read-through-flush!
   "Read frames through and including the next flush packet."

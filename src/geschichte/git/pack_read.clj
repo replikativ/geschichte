@@ -276,6 +276,38 @@
                          {:position position} error)))
        (finally (.end inflater))))))
 
+(defn- delta-result-size
+  "The size a delta says its result has; it follows the size of the base."
+  [pack ^long position ^long limit]
+  (let [inflater (Inflater.)
+        head (byte-array 20)]
+    (try
+      (loop [cursor position total 0]
+        (cond
+          (or (.finished inflater) (= total (alength head)))
+          (let [[_ position] (read-size-varint head 0 total)]
+            (first (read-size-varint head position total)))
+
+          (and (.needsInput inflater) (< cursor limit))
+          (let [{:keys [bytes offset length]} (source/read-window pack cursor (min 64 (- limit cursor)))]
+            (.setInput inflater ^bytes bytes (int offset) (int length))
+            (recur (+ cursor (long length)) total))
+
+          :else
+          (let [n (.inflate inflater head (int total) (int (- (alength head) total)))]
+            (when (and (zero? n) (>= cursor limit) (not (.finished inflater)))
+              (throw (ex-info "Truncated Git pack zlib stream" {:position position})))
+            (recur cursor (+ total n)))))
+      (catch DataFormatException error
+        (throw (ex-info "Invalid Git pack zlib stream" {:position position} error)))
+      (finally (.end inflater)))))
+
+(defn object-size
+  "Size of the object at `offset`, without resolving its deltas."
+  [pack offset limit object-format]
+  (let [{:keys [size base data-offset]} (entry-prefix pack offset limit object-format)]
+    (if base (delta-result-size pack data-offset limit) size)))
+
 (defn- object-digest [object-format type size]
   (doto (MessageDigest/getInstance (digest-name object-format))
     (.update ^bytes (object/utf8 (str (name type) " " size "\u0000")))))

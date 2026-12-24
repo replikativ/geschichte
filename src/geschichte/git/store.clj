@@ -232,6 +232,14 @@
          :object-format object-format
          :limit (- (long size) (case object-format :sha1 20 :sha256 32))))
 
+(defn stored-size
+  "Size of an object found by `locate`, read from its header."
+  [store {:geschichte.git.object/keys [offset pack]}]
+  (let [{:geschichte.git.pack/keys [object-format size]} pack]
+    (pack-read/object-size (opened-source store pack) offset
+                           (- (long size) (case object-format :sha1 20 :sha256 32))
+                           object-format)))
+
 (declare read-object*)
 
 (defn- read-object*
