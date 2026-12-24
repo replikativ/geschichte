@@ -129,7 +129,7 @@ Pushes are refused unless the host passes `:authorize-push`:
  objects
  {:max-pack-bytes (* 256 1024 1024)
   :authorize-push
-  (fn [{:keys [request ref kind old new fast-forward? push-options]}]
+  (fn [{:keys [request ref kind old new fast-forward? push-options object-store]}]
     (cond
       (not (may-write? (user-of request))) "you may not write here"
       (and (= ref "refs/heads/main") (or (= kind :delete) (not fast-forward?)))
@@ -137,11 +137,31 @@ Pushes are refused unless the host passes `:authorize-push`:
       :else true))})
 ```
 
-It is called for every ref, before anything of the push is stored. `:kind` is
+It is called for every ref, before anything of the push is published. `:kind` is
 `:create`, `:update` or `:delete`. Only `true` allows the update; a string is
 the reason shown to the client. `:push-options` are the strings given with `git
 push -o`, for example a title for a proposal. The host also has to authenticate the request:
 Git asks for credentials when it gets a 401 response with `WWW-Authenticate`.
+
+To decide by what is in the files, read them from the `:object-store`. It has the
+pushed objects while the function runs, and they are gone if nothing is allowed:
+
+```clojure
+(defn too-large [objects old new]
+  (let [tree #(when % (:tree (reachable/commit objects %)))]
+    (some (fn [[path [_ blob]]]
+            (when (and blob (< 1000000 (alength (store/read-payload objects blob))))
+              (str path " is too large")))
+          (code/changed-files objects (constantly true) (tree old) (tree new)))))
+```
+
+`:on-push` is called with the `:updates` that were made. What it returns, a string
+or several, is shown to whoever pushed, for example where to go on:
+
+```console
+$ git push origin plan
+remote: Proposal opened: https://example.org/proposals/12
+```
 
 A pushed branch appears as an ordinary Geschichte branch, and its files are
 loaded when they are first read, which only the JVM can do. All refs of a push

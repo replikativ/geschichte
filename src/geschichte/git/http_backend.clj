@@ -228,12 +228,14 @@
   the web server has to close, also when the client goes away.
 
   Pushes are refused unless `:authorize-push` is given. It is called for every
-  ref update, before anything is stored, with a map of the Ring `:request`, the
-  `:ref`, `:kind` (`:create`, `:update` or `:delete`), `:old` and `:new` OIDs
-  and `:fast-forward?`. Only the result `true` allows the update; a string is
+  ref update, before anything is published, with a map of the Ring `:request`, the
+  `:ref`, `:kind` (`:create`, `:update` or `:delete`), `:old` and `:new` OIDs,
+  `:fast-forward?`, and an `:object-store` that has the pushed objects, too, until
+  the function returns. Only the result `true` allows the update; a string is
   the reason given to the client. `:max-pack-bytes` limits a push. `:on-push`
   is called after a push with the `:request`, the `:updates` that were made and the
-  `:push-options`, for example to build something. The client waits for it."
+  `:push-options`, for example to build something. The client waits for it, and
+  shows a string that it returns, or several."
   ([object-store] (handler object-store nil))
   ([object-store {:keys [authorize-push] :as opts}]
    (fn [{:keys [uri request-method] :as request}]

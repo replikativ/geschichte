@@ -99,10 +99,13 @@
                 where `:op` is :read, for clones and questions, or :write. It is
                 also asked about names without a repository
     :may-update?  asked for each ref of a push, also with the `:ref`, `:kind`,
-                `:old`, `:new`, `:fast-forward?` and `:push-options`: true, or a
-                reason why not. All are allowed to those who may write, if not given
+                `:old`, `:new`, `:fast-forward?`, `:push-options` and an
+                `:object-store` that has the pushed objects, too, while it is
+                asked: true, or a reason why not. All are allowed to those who may
+                write, if not given
     :on-push    called after a push with the `:principal`, `:repository`, `:updates`
-                and `:push-options`. The client waits for it
+                and `:push-options`. The client waits for it, and shows a string
+                that it returns, or several
     :readers    for questions about the code: a function of a connection, a ref and
                 an object store that returns the readers for `geschichte.code`
     :indexer    from `queries/indexer`, needed with `:readers`. The current branch

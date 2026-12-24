@@ -26,6 +26,10 @@
       (reset! sources {})
       (when owner? (cache/close! cache)))))
 
+;; Hosts get one with every push and may log it: its caches are large.
+(defmethod print-method ObjectStore [{:keys [store-id]} ^java.io.Writer writer]
+  (.write writer (str "#<ObjectStore " store-id ">")))
+
 (defn- elapsed-ms [started]
   (/ (double (- (System/nanoTime) started)) 1000000.0))
 
