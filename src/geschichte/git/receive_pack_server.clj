@@ -107,7 +107,7 @@
             (refuse! "invalid new value provided"))
         kind (cond (nil? new) :delete old :update :else :create)
         verdict (authorize
-                 (assoc update :kind kind
+                 (assoc update :kind kind :object-store object-store
                         :fast-forward?
                         (boolean (and branch? (= :update kind)
                                       (= :commit (store/stored-type object-store old))
@@ -375,9 +375,18 @@
                              (assoc :error "the repository is being changed by others; try again"))
                     updates)))))
 
+(defn- lines
+  "What the host says to the client, a string or several, without characters
+  that would control the terminal of whoever pushes."
+  [message]
+  (into []
+        (comp (filter string?) (mapcat str/split-lines) (map #(str/replace % #"[\p{Cntrl}\u0080-\u009f]" " ")))
+        (if (sequential? message) message [message])))
+
 (defn- report
-  "What became of the push, in the form the client asked for."
-  ^bytes [capabilities unpack-error updates]
+  "What became of the push, in the form the client asked for. Git shows each
+  line of `message` after \"remote: \"."
+  ^bytes [capabilities unpack-error updates message]
   (let [content (pkt/encode
                  (concat [(str "unpack " (or (some-> unpack-error (str/replace #"\s+" " ")) "ok") "\n")]
                          (map (fn [{:keys [ref error]}]
@@ -387,7 +396,11 @@
         out (ByteArrayOutputStream.)
         report? (some capabilities ["report-status" "report-status-v2"])]
     (if (capabilities "side-band-64k")
-      (do (when report?
+      (do (doseq [line (lines message)]
+            (doto (pkt/sideband out 2)
+              (.write (.getBytes (str line "\n") "UTF-8"))
+              (.flush)))
+          (when report?
             (doto (pkt/sideband out 1) (.write content) (.flush)))
           (.write out ^bytes pkt/flush))
       (when report? (.write out content)))
@@ -420,27 +433,32 @@
          {:updates (mapv (comp results :ref) checked)})))))
 
 (defn- tell!
-  "Tell the host what was pushed. What it makes of it cannot fail the push."
+  "Tell the host what was pushed, and return what it says to the client. What it
+  makes of it cannot fail the push."
   [on-push updates push-options]
   (when-let [made (seq (remove :error updates))]
     (try (on-push (cond-> {:updates (vec made)} (seq push-options) (assoc :push-options push-options)))
          (catch Throwable error
            (let [thread (Thread/currentThread)]
-             (.uncaughtException (.getUncaughtExceptionHandler thread) thread error))))))
+             (.uncaughtException (.getUncaughtExceptionHandler thread) thread error)
+             nil)))))
 
 (defn receive!
   "Carry out the push that `input` holds, and return the bytes to answer with.
 
-  `authorize` is called for every ref update, before anything is stored, with
+  `authorize` is called for every ref update, before anything is published, with
   its `:ref`, `:kind` (`:create`, `:update` or `:delete`), `:old` and `:new`
   OIDs, whether a branch update is a `:fast-forward?`, and `:push-options`, the
-  strings given with `git push -o`, if there are any. Only the result
-  `true` allows it; a string is the reason given to the client.
+  strings given with `git push -o`, if there are any. The `:object-store` it gets
+  has the pushed objects, too, so that it can look at the files, but only until it
+  returns. Only the result `true` allows the update; a string is the reason given
+  to the client.
   `:max-pack-bytes` limits the size of the pack. `:on-received` is called once
   all of `input` has been read, if there is a pack in it, and if the client
   understands `pkt-line/keep-alive`. `:on-push` is called with the `:updates`
   that were made and the `:push-options`, after them and before the client hears of
-  it: it should not take long."
+  it: it should not take long. A string that it returns, or several, are shown to
+  whoever pushes."
   ^bytes [object-store input authorize {:keys [on-push] :as opts}]
   (let [{:keys [updates capabilities push-options shallow?]} (read-commands! input)]
     (if (empty? updates)
@@ -451,5 +469,5 @@
                                                       :pack input :shallow? shallow?
                                                       :atomic? (contains? capabilities "atomic")
                                                       :authorize #(authorize (cond-> % (seq push-options) (assoc :push-options push-options)))))]
-        (when on-push (tell! on-push updates push-options))
-        (report capabilities unpack-error updates)))))
+        (report capabilities unpack-error updates
+                (when on-push (tell! on-push updates push-options)))))))

@@ -85,7 +85,7 @@ with `Retry-After`.
  {:open      (fn [name] (object-store-of name))      ; or nil
   :principal (fn [request] (user-of (server/credentials request)))
   :may?      (fn [{:keys [principal repository op]}] …)   ; :read or :write
-  :may-update? (fn [{:keys [principal repository ref kind fast-forward? push-options]}]
+  :may-update? (fn [{:keys [principal repository ref kind fast-forward? push-options object-store]}]
                  (or (not= ref "refs/heads/main") fast-forward? "main cannot be rewritten"))
   :on-push   (fn [{:keys [principal repository updates push-options]}] …)
   :prefix    "/git"})

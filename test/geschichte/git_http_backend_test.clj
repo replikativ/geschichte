@@ -5,6 +5,7 @@
             [clojure.string :as str]
             [clojure.test :refer [are deftest is testing]]
             [datahike.api :as d]
+            [geschichte.code :as code]
             [geschichte.git-http-server :as server]
             [geschichte.git.http :as http]
             [geschichte.git.http-backend :as backend]
@@ -13,6 +14,7 @@
             [geschichte.git.pack-write :as pack-write]
             [geschichte.git.pkt-line :as pkt]
             [geschichte.git.protocol-v2 :as protocol]
+            [geschichte.git.reachable :as reachable]
             [geschichte.git.receive-pack :as receive]
             [geschichte.git.ssh :as ssh]
             [geschichte.git.store :as store]
@@ -711,7 +713,7 @@
         answer (atom nil)]
     (cloned
      {:authorize-push (fn [update]
-                        (swap! asked conj (assoc (dissoc update :request :old :new)
+                        (swap! asked conj (assoc (dissoc update :request :old :new :object-store)
                                                  :uri (get-in update [:request :uri])))
                         (if (= "refs/heads/open" (:ref update)) true @answer))}
      (fn [conn _ clone]
@@ -908,6 +910,58 @@
        (is (zero? (:exit (push clone "-o" "title=A change" "-o" "draft" "main"))))
        (is (zero? (:exit (push clone "main:other"))))
        (is (= [["title=A change" "draft"] nil] @options))))))
+
+(deftest the-host-can-look-at-pushed-files
+  (let [seen (atom [])]
+    (cloned
+     {:authorize-push
+      (fn [{:keys [object-store old new]}]
+        (let [tree #(when % (:tree (reachable/commit object-store %)))
+              files (into {} (map (fn [[path [_ blob]]] [path (when blob
+                                                                (String. (store/read-payload object-store blob) "UTF-8"))]))
+                          (code/changed-files object-store (constantly true) (tree old) (tree new)))]
+          (swap! seen conj files)
+          (or (not-any? #{"secret"} (vals files)) "no secrets, please")))}
+     (fn [conn _ clone]
+       (let [packs #(count (d/datoms @conn :aevt :geschichte.git.pack/id))
+             before (packs)]
+         (native-commit! clone "secret")
+         (is (= "no secrets, please" (reason (push clone "main") "refs/heads/main")))
+         (is (= before (packs)) "nothing was kept")
+         (native-commit! clone "b")
+         (git clone "rm" "-q" "secret")
+         (git clone "commit" "-q" "-m" "better")
+         (is (zero? (:exit (push clone "main"))))
+         (is (= [{"secret" "secret"} {"b" "b"}] @seen)))))))
+
+(deftest the-host-can-say-something-to-whoever-pushes
+  (let [message (atom nil)
+        said (fn [{:keys [err]}] (mapv str/trimr (re-seq #"(?m)(?<=^remote: ).*$" err)))]
+    (cloned
+     {:authorize-push #(not= "refs/heads/closed" (:ref %))
+      :on-push (fn [_] (let [message @message] (if (fn? message) (message) message)))}
+     (fn [_ _ clone]
+       (native-commit! clone "b")
+       (are [value lines] (do (reset! message value)
+                              (= lines (said (push clone (str "main:" (random-uuid))))))
+         "Proposal opened" ["Proposal opened"]
+         ["Opened:" "https://example.org/ä\nsoon"] ["Opened:" "https://example.org/ä" "soon"]
+         "\u001b[31mred\u009b1m" [" [31mred 1m"]
+         {:some "value"} []
+         nil [])
+       (testing "not when nothing was pushed"
+         (reset! message "Opened")
+         (is (= [] (said (push clone "main:closed")))))
+       (testing "and a failure is no failure of the push"
+         (reset! message #(throw (Exception. "broken")))
+         (let [handler (Thread/getDefaultUncaughtExceptionHandler)
+               failure (promise)]
+           (try
+             (Thread/setDefaultUncaughtExceptionHandler
+              (reify Thread$UncaughtExceptionHandler (uncaughtException [_ _ error] (deliver failure error))))
+             (is (zero? (:exit (push clone "main:fine"))))
+             (is (= "broken" (ex-message (deref failure 5000 nil))))
+             (finally (Thread/setDefaultUncaughtExceptionHandler handler)))))))))
 
 (deftest any-tree-can-be-pushed-where-nothing-is-checked-out
   (cloned
