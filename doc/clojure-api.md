@@ -114,9 +114,11 @@ remote.
 Packs are streamed from an `InputStream` body, which the web server must close
 when the client goes away. An error while a pack is being written reaches the
 client as a failed transfer, and the host through the thread's uncaught
-exception handler. Clients need protocol v2, Git's default since 2.26. Shallow
-clones work with all of Git's options (`--depth`, `--deepen`, `--shallow-since`,
-`--shallow-exclude`, `--unshallow`). Partial clones are not supported yet.
+exception handler. All versions of Git's protocol are spoken, so that libraries
+such as go-git and libgit2 work too. Shallow clones have all of Git's options
+(`--depth`, `--deepen`, `--shallow-since`, `--shallow-exclude`, `--unshallow`),
+and partial clones all its filters (`--filter=blob:none`, `blob:limit=1m`,
+`tree:0`) except `sparse:oid`.
 
 ### Accepting pushes
 
@@ -127,7 +129,7 @@ Pushes are refused unless the host passes `:authorize-push`:
  objects
  {:max-pack-bytes (* 256 1024 1024)
   :authorize-push
-  (fn [{:keys [request ref kind old new fast-forward?]}]
+  (fn [{:keys [request ref kind old new fast-forward? push-options]}]
     (cond
       (not (may-write? (user-of request))) "you may not write here"
       (and (= ref "refs/heads/main") (or (= kind :delete) (not fast-forward?)))
@@ -137,14 +139,21 @@ Pushes are refused unless the host passes `:authorize-push`:
 
 It is called for every ref, before anything of the push is stored. `:kind` is
 `:create`, `:update` or `:delete`. Only `true` allows the update; a string is
-the reason shown to the client. The host also has to authenticate the request:
+the reason shown to the client. `:push-options` are the strings given with `git
+push -o`, for example a title for a proposal. The host also has to authenticate the request:
 Git asks for credentials when it gets a 401 response with `WWW-Authenticate`.
 
-A pushed branch appears as an ordinary Geschichte branch. If it is the one
-checked out on the serving connection, its files are updated with it, or the
-push is refused when that would lose uncommitted work. The rules are those of
+A pushed branch appears as an ordinary Geschichte branch, and its files are
+loaded when they are first read, which only the JVM can do. All refs of a push
+move in one transaction. With `git push --atomic` a ref that is refused keeps
+the others from moving, too.
+
+If the branch is the one checked out on the serving connection, its files are
+updated with it, or the push is refused when that would lose uncommitted work.
+The rules are those of
 [publishing](workspaces.md#publishing-into-a-checked-out-ref), including
-`core.bare`. Pushed tags are kept like fetched ones, outside `repo/refs`.
+`core.bare`, which is what a repository that is only pushed to should have.
+Pushed tags are kept like fetched ones, outside `repo/refs`.
 
 ### Exchanging commits without a Git transport
 
@@ -169,6 +178,7 @@ send, and receive it under the same rules:
 
 `:old` is the OID the ref must have. `:authorize` works as `:authorize-push`
 above. Without it every update is allowed, also one that is no fast-forward.
+With `:atomic? true` all updates are made or none.
 
 ## Incoming synchronization
 

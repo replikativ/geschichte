@@ -91,15 +91,20 @@ path ambiguity diagnostics matching Git.
   checkout. Detached worktrees are rejected before mutation.
 - Reflog, archive, bundle, and parts of the low-level object/index plumbing remain
   incomplete.
-- The HTTP server (`geschichte.git.http-backend`) serves clones and fetches only
-  over protocol v2. It does not offer `filter`, so Git turns `clone --filter` into a
-  full clone. It sends no keep-alive packets while it lists the objects of a
-  clone.
-- Pushes to it can update branches and tags, each on its own: `--atomic`,
-  signed pushes and push options are not offered. A branch whose tree contains
-  submodules or names that a checkout does not support is refused. Pushed
-  objects are checked for completeness, not with `git fsck`; Git's server does
-  not do that by default either.
+- The HTTP server (`geschichte.git.http-backend`) serves clones and fetches over
+  Git's protocol versions 0, 1 and 2, shallow and partial ones included; of the
+  filters only `sparse:oid` is missing. It is tried with Git, and has worked with
+  go-git, libgit2 and JGit. There are no reachability bitmaps: a full clone reads
+  all trees, which takes about a minute for the history of Git itself.
+- Pushes to it can update branches and tags, also with `--atomic` and `-o`.
+  Signed pushes, pushes from shallow clones and other refs, such as notes, are
+  refused. Pushed objects are checked for completeness, not with `git fsck`; Git's
+  server does not do that by default either. Where a branch is checked out, trees
+  with submodules or names that a checkout does not support are refused; other
+  branches, and repositories with `core.bare`, take them, but their files cannot be
+  read natively.
+- Of a history longer than 2,048 new commits, a push records the newest ones as
+  native commits; Git clients see all of it.
 - Outbound packs copy stored entries as they are, including deltas whose base is
   also sent. No new deltas are computed, so native commits and the bounded push
   still send whole objects.

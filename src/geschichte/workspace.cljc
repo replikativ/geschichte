@@ -469,13 +469,16 @@
   canonical branch nobody edits should set `core.bare` to \"true\"; then only the
   ref moves. See `headless?`.
 
+  `:tx-data` is transacted along with the publication, so that other changes
+  happen together with it or not at all.
+
   Only reachable immutable commit metadata and the selected ref are copied to
   the canonical current DB. The workspace's worktree, index, config, and other
   refs are excluded. Its current Datahike commit becomes merge ancestry, which
   keeps every published Geschichte snapshot and store-ref blob reachable after
   the physical workspace branch is removed."
   ([canonical workspace] (publish! canonical workspace {}))
-  ([canonical workspace {:keys [ref commit force? create? create-only? expected-checkpoint]
+  ([canonical workspace {:keys [ref commit force? create? create-only? expected-checkpoint tx-data]
                          :or {force? false create? false create-only? false} :as options}]
    (platform-async
     (let [_ (when (and (contains? options :expected-checkpoint) (not (uuid? expected-checkpoint)))
@@ -531,7 +534,7 @@
                        :else
                        [:db.fn/call update-publication-ref-tx ref ref-entity canonical-ref tip])
           workspace-head (d/commit-id source-db)
-          tx-data (conj (into (:tx-data transfer) checkout) ref-update)
+          tx-data (into (conj (into (:tx-data transfer) checkout) ref-update) tx-data)
           guard (or expected-checkpoint (when checked-out? (d/commit-id canonical-db)))
           tx-data (if guard
                     [[:db.fn/call guarded-publication-tx guard tx-data]]
