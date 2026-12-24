@@ -139,6 +139,24 @@
       (some (fn [datom] (when (str/starts-with? (:v datom) prefix) (:v datom)))
             (d/index-range db {:attrid attrid :start prefix :end (str path "0")})))))
 
+(defn worktree-entry
+  "The worktree file at the normalized `path` as `{:content :size :mode}`, as
+  `worktree` gives it, or nil. Looks up this one path."
+  [db path]
+  (when-let [{:geschichte.work/keys [content size mode]} (work-row db path)]
+    {:content (:geschichte.content/id content) :size size :mode mode}))
+
+(defn directory?
+  "Whether the normalized `path` is a recorded directory or one that a deeper
+  file or directory implies. Looks up this one path."
+  [db path]
+  (boolean
+   (or (descendant db :geschichte.work/path path)
+       (when (contains? (d/schema db) :geschichte.work-dir/path)
+         (or (d/q '[:find ?e . :in $ ?path
+                    :where [?e :geschichte.work-dir/path ?path]] db path)
+             (descendant db :geschichte.work-dir/path path))))))
+
 (defn- validate-write-path! [db path]
   (path-tree/assert-path! path)
   (when-let [ancestor (some #(when (work-row db %) %) (path-tree/parent-paths path))]
