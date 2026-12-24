@@ -127,12 +127,15 @@ So these are plain queries:
 `geschichte.code.read` reads each form without evaluating it and resolves names
 with the aliases and refers of the file's `ns` form, leaving out local names. A
 `.cljc` file is read for Clojure and for ClojureScript, whose core functions
-both count as `clojure.core`. Compared with clj-kondo, it finds more than 99% of
-the references in Datahike and Simmis.
+both count as `clojure.core`. A type or protocol is found by its name,
+`my.ns/Point`, also where it is imported as a class, called as `(Point. 1 2)` or
+is a type hint. Compared with clj-kondo, it finds more than 99% of the references
+in Datahike and Simmis; `clojure -M:check-reader ~/project src test` lists the
+differences for a project.
 
 It does not expand macros, so it misses references that a macro creates, and may
-take a name bound by an unknown macro for a var. Methods, fields and classes are
-not vars and are left out. A form that cannot be read keeps its text, and the file
+take a name bound by an unknown macro for a var. Methods, fields and the classes
+of Java are left out. A form that cannot be read keeps its text, and the file
 is listed under `:unreadable`.
 
 This is close to Datomic's [codeq](https://github.com/Datomic/codeq) (2012),

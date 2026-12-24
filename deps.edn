@@ -66,6 +66,12 @@
   :bench-memory {:extra-paths ["dev"]
                  :main-opts ["-m" "geschichte.bench-memory"]}
 
+  ;; What the reader of Clojure finds, compared with clj-kondo:
+  ;; clojure -M:check-reader ~/project src test
+  :check-reader {:extra-paths ["dev"]
+                 :extra-deps {clj-kondo/clj-kondo {:mvn/version "2026.04.15"}}
+                 :main-opts ["-m" "geschichte.check-reader"]}
+
   ;; Serve a directory of repositories: see doc/server.md
   :server {:extra-deps {org.replikativ/lesart {:mvn/version "0.1.6"}
                         ;; For Markdown files

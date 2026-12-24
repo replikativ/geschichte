@@ -85,15 +85,39 @@
   (let [defines (fn [source] (:defines (last (forms "a.clj" "(ns app)" source))))]
     (are [source expected] (= expected (defines source))
       "(defn- ^:x f [] 1)" #{"app/f"}
-      "(defrecord R [a])" #{"app/->R" "app/map->R"}
+      "(defrecord R [a])" #{"app/R" "app/->R" "app/map->R"}
+      "(deftype T [a])" #{"app/T" "app/->T"}
       "(defprotocol P (open [this]) (close [this]))" #{"app/P" "app/open" "app/close"}
       "(do (def a 1) (when b (def c 1)))" #{"app/a" "app/c"}
+      "(with-options {:a 1} (defn f [] (def g 1)) (deferred x))" #{"app/f"}
+      "(comment (def a 1))" #{}
       "(defmethod f :x [] 1)" #{}
       "(declare f)" #{}
       "(default-value x)" #{}))
   (is (= {:kind :ns :name "app" :defines #{"app"} :uses #{"lib.a" "lib.b"}}
          (select-keys (first (forms "a.clj" "(ns app \"Doc\" (:require lib.a [lib.b :as b] [lib.c :as-alias c]))"))
                       [:kind :name :defines :uses]))))
+
+(deftest types-are-followed
+  (let [uses (fn [source]
+               (disj (:uses (last (forms "a.clj"
+                                         "(ns app.my-core (:require [lib.my-types :as t :refer [Referred]])"
+                                         "  (:import [lib.my_types T P] lib.my_types.Q (java.util UUID) [lib.unknown Z]))"
+                                         "(deftype Own [])"
+                                         source)))
+                     "clojure.core/defn" "clojure.core/fn" "clojure.core/instance?"))]
+    (are [source expected] (= expected (uses source))
+      "(Own. 1)" #{"app.my-core/Own"}
+      "(new Own 1)" #{"app.my-core/Own"}
+      "(instance? T (Q. 1))" #{"lib.my-types/T" "lib.my-types/Q"}
+      "(t/T. (Referred. 1))" #{"lib.my-types/T" "lib.my-types/Referred"}
+      "(lib.my_types.T. app.my_core.Own)" #{"lib.my-types/T" "app.my-core/Own"}
+      "(fn ^P [^Own x ^T [y]] (.close ^Q (x)))"
+      #{"app.my-core/Own" "lib.my-types/T" "lib.my-types/P" "lib.my-types/Q"}
+      "(defn ^Own f [])" #{"app.my-core/Own"}
+      "(extend-type Own P (close [_]))" #{"clojure.core/extend-type" "app.my-core/Own" "lib.my-types/P"}
+      ;; Java's
+      "(UUID. (Z. 1) ^String x ^long y ^java.util.Date z (java.util.Date.) (.. x y))" #{"clojure.core/.."})))
 
 (deftest keywords-are-resolved
   (let [keywords (fn [source]
