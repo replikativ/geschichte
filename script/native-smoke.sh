@@ -71,6 +71,36 @@ test "$("$ges" -C "$local_clone" show HEAD~1:native.txt)" = "earlier"
 test "$("$ges" -C "$local_clone" code uses smoke/used | cut -d: -f1,2)" = "smoke.clj:3"
 test "$("$ges" -C "$local_clone" code uses clojure.core/map | cut -d: -f1,2)" = "smoke.clj:3"
 
+# Other languages and documents. Each of these readers is tried, since what works
+# on the JVM may still miss something in the image.
+mkdir -p "$native_source/app" "$native_source/web" "$native_source/docs" "$native_source/src"
+printf 'def helper(x):\n    return x\n' > "$native_source/app/model.py"
+printf 'from app.model import helper\n\ndef main():\n    helper(2)\n' > "$native_source/main.py"
+printf 'export function add(a: number) { return a }\n' > "$native_source/web/a.ts"
+printf 'import { add } from "./a"\nexport const two = () => add(1)\n' > "$native_source/web/b.ts"
+printf 'package q;\nclass A { void f() { g(); }\n void g() {} }\n' > "$native_source/A.java"
+printf 'module ex.com/m\n' > "$native_source/go.mod"
+printf 'package m\nfunc Foo() int { return Bar() }\nfunc Bar() int { return 1 }\n' > "$native_source/m.go"
+printf '[package]\nname = "k"\n' > "$native_source/Cargo.toml"
+printf 'pub fn one() {}\npub fn two() { one() }\n' > "$native_source/src/lib.rs"
+printf '# Guide\n\nSee [[Plan#Costs]] and [main](../main.py), it calls `app.model.helper`.\n' > "$native_source/docs/guide.md"
+printf -- '---\nstatus: draft\n---\n# Costs\n' > "$native_source/docs/Plan.md"
+git -C "$native_source" add -A
+git -C "$native_source" commit -q -m languages
+polyglot="$local_clone/polyglot"
+"$ges" clone -q "$native_source" "$polyglot"
+uses() { "$ges" -C "$polyglot" code uses "$1" | cut -d: -f1,2 | tr '\n' ' '; }
+test "$(uses app.model.helper)" = "docs/guide.md:1 main.py:1 main.py:3 "
+test "$(uses web/a.add)" = "web/b.ts:1 web/b.ts:2 "
+test "$(uses q.A.g)" = "A.java:2 "
+test "$(uses ex.com/m.Bar)" = "m.go:2 "
+test "$(uses k.one)" = "src/lib.rs:2 "
+test "$(uses main.py)" = "docs/guide.md:1 "
+test "$(uses docs/Plan.md#costs)" = "docs/guide.md:1 "
+"$ges" -C "$polyglot" code history docs/Plan.md#property-status | grep -q "languages"
+test -z "$("$ges" -C "$polyglot" code uses main.py 2>&1 >/dev/null)"
+"$ges" -C "$polyglot" log -1 --format=%aI | grep -Eq '^20[0-9]{2}-'
+
 before="$("$ges" rev-parse HEAD)"
 if "$ges" reset --merge HEAD >/dev/null 2>&1; then
   echo "unsupported reset unexpectedly succeeded" >&2

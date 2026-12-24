@@ -124,7 +124,7 @@
 
                      (and ofs-delta? base-position (not (neg? (long base-position))))
                      (do (.write stream (pack/entry-header :ofs-delta size))
-                         (.write stream (ofs-distance (- start (long base-position))))
+                         (.write stream ^bytes (ofs-distance (- start (long base-position))))
                          (copy!))
 
                      (if base-position (not (neg? (long base-position))) (known base-oid))

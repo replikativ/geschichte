@@ -98,7 +98,7 @@
 (defn- service-parameter [{:keys [query-string]}]
   (some (fn [parameter]
           (let [[name value] (str/split parameter #"=" 2)]
-            (when (= "service" name) (URLDecoder/decode (or value "") "UTF-8"))))
+            (when (= "service" name) (URLDecoder/decode (str value) "UTF-8"))))
         (str/split (or query-string "") #"&")))
 
 (defn- info-refs [object-store {:keys [authorize-push]} request]

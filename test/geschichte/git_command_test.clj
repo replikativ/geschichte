@@ -188,6 +188,8 @@
       (is (= "## main\n" (:stdout (run ["status" "-sb"]))))
       (repo/write! conn "old.txt" (.getBytes "two\n" "UTF-8"))
       (is (zero? (:exit (run ["commit" "-am" "tracked update"]))))
+      (is (= "tracked update\n" (:stdout (run ["log" "-1" "--format=%s"]))))
+      (is (= "" (:stdout (run ["commit" "--amend" "-qm" "tracked update"]))))
       (is (zero? (:exit (run ["mv" "old.txt" "new.txt"]))))
       (is (= "A  new.txt\nD  old.txt\n"
              (:stdout (run ["status" "--short"]))))

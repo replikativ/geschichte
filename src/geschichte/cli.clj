@@ -7,6 +7,7 @@
             [datahike.api :as d]
             [datahike.query.execute]
             [geschichte.code :as code]
+            [geschichte.code.available :as available]
             [geschichte.git.command :as git-command]
             [geschichte.git.local :as git-local]
             [geschichte.git.no-index :as git-no-index]
@@ -128,13 +129,13 @@
    {:path ["repo" "log"] :category :native :synopsis "repo log"
     :summary "Print reachable commit metadata as EDN."}
    {:path ["code"] :category :native :synopsis "code (uses|definitions|history) NAME"
-    :summary "Find Clojure code by the vars and keywords it refers to."
+    :summary "Find code and documents by the names they define and refer to."
     :children [["code" "uses"] ["code" "definitions"] ["code" "history"]]}
    {:path ["code" "uses"] :category :native :synopsis "code uses NAME"
-    :summary "List the committed forms that refer to a NAMESPACE/VAR, NAMESPACE or :qualified/keyword."}
+    :summary "List what refers to a name, like ns/var, :qualified/keyword, app.model.Task.run or docs/plan.md."}
    {:path ["code" "definitions"] :category :native :synopsis "code definitions NAME"
-    :summary "List where a NAMESPACE/VAR or NAMESPACE is defined."}
-   {:path ["code" "history"] :category :native :synopsis "code history NAMESPACE/VAR"
+    :summary "List where a name is defined."}
+   {:path ["code" "history"] :category :native :synopsis "code history NAME"
     :summary "List the commits that changed a definition, ancestors first."}
    {:path ["workspace"] :category :native :synopsis "workspace (list|publish|advance)"
     :summary "Inspect and coordinate isolated physical workspaces."
@@ -524,8 +525,8 @@
   (when (or (nil? target) more (not (#{"uses" "definitions" "history"} action)))
     (throw (ex-info "usage: ges code uses|definitions|history NAME"
                     {:exit 129 :kind :usage})))
-  (code/index! conn)
-  (let [target (if (str/starts-with? target ":") (keyword (subs target 1)) target)
+  (let [{:keys [unreadable]} (code/index! conn {:readers (available/readers conn)})
+        target (if (str/starts-with? target ":") (keyword (subs target 1)) target)
         first-line #(first (str/split-lines (or % "")))
         place (fn [{:keys [path line text name defines]}]
                 (let [shown (first-line text)]
@@ -540,7 +541,13 @@
                 "uses" (map place (code/uses conn target))
                 "definitions" (map place (code/definitions conn target))
                 "history" (map change (code/history @conn target)))]
-    {:stdout (apply str (map #(str % "\n") lines)) :stderr "" :exit (if (seq lines) 0 1)}))
+    {:stdout (apply str (map #(str % "\n") lines))
+     ;; What is in these may be missing from the answer.
+     :stderr (apply str (concat (for [[path reason] (take 5 (sort-by key unreadable))]
+                                  (str "warning: " path " is not read completely: " (first-line reason) "\n"))
+                                (when (< 5 (count unreadable))
+                                  [(str "warning: nor are " (- (count unreadable) 5) " other files\n")])))
+     :exit (if (seq lines) 0 1)}))
 
 (defn- run-native [conn locator command args]
   (case command
@@ -658,7 +665,8 @@
         {:stdout ""
          :stderr (str "fatal: " (or (ex-message error) error) "\n"
                       (when (seq details)
-                        (str "fatal: details " (pr-str details) "\n")))
+                        ;; An error may hold a whole database.
+                        (str "fatal: details " (binding [*print-level* 4 *print-length* 20] (pr-str details)) "\n")))
          :exit (or exit 128)}))))
 
 (defn -main [& argv]

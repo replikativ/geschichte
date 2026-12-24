@@ -33,10 +33,9 @@
 (defn- commit-time
   "The commit's timestamp as a ZonedDateTime in UTC (Geschichte stores an
    instant, without the author's offset)."
-  [commit]
-  (some-> (:geschichte.commit/time commit)
-          .toInstant
-          (.atZone java.time.ZoneOffset/UTC)))
+  ^java.time.ZonedDateTime [commit]
+  (when-let [^java.util.Date time (:geschichte.commit/time commit)]
+    (.atZone (.toInstant time) java.time.ZoneOffset/UTC)))
 
 (defn- commit-date-string [commit code]
   (if-let [t (commit-time commit)]
@@ -475,16 +474,21 @@
 
 (declare short-option-char?)
 
+(defn- separate-message-option
+  "`-qm` and `-am` as Git reads them: `-q -m` and `-a -m`."
+  [args]
+  (mapcat #(if (re-matches #"-[aq]+m" %) (map (partial str "-") (rest %)) [%]) args))
+
 (defn- git-commit [conn global-config read-message args]
   (validate-options! "commit" args
                      {"-m" :value "--message" :value "--author" :value
                       "-F" :value "--file" :value
                       "-F-" :flag
                       "-a" :flag "--all" :flag "-q" :flag "--quiet" :flag
-                      "-am" :value "--no-verify" :flag
+                      "--no-verify" :flag
                       "--amend" :flag "--no-edit" :flag}
                      [#(boolean (re-matches #"-[aq]*F-?" %))])
-  (let [stage-tracked? (or (boolean (some #{"-a" "--all" "-am"} args))
+  (let [stage-tracked? (or (boolean (some #{"-a" "--all"} args))
                            (short-option-char? args \a))
         quiet? (or (boolean (some #{"-q" "--quiet"} args))
                    (short-option-char? args \q))
@@ -494,7 +498,6 @@
                                                 (keys (repo/unmerged conn))))))
         unresolved (unresolved-conflict conn "Committing" true)
         message (or (option-value args "-m" "--message")
-                    (option-value args "-am" "--message")
                     (when-let [path (or (option-value args "-F" "--file")
                                         (some (fn [[arg value]]
                                                 (when (re-matches #"-[aq]*F" arg)
@@ -2389,7 +2392,7 @@
                                         (str "geschichte.stash." key ".paths"))
                                    (str/split #"\n") set)
                     :refs (mapv :ref entries)}))))
-       (sort-by #(some-> % :work :geschichte.commit/time .getTime) >)
+       (sort-by #(some-> % :work :geschichte.commit/time inst-ms) >)
        vec))
 
 (defn- select-stash [conn operand]
@@ -3013,7 +3016,7 @@
             "config" (git-config conn config args)
             "status" (git-status conn args)
             "add" (git-add conn repo-relative args)
-            "commit" (git-commit conn config read-message args)
+            "commit" (git-commit conn config read-message (separate-message-option args))
             "diff" (git-diff conn repo-relative args)
             "log" (git-log conn args)
             "show" (git-show conn args)

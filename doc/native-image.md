@@ -63,3 +63,14 @@ The next useful experiments therefore belong mostly upstream in Datahike:
 
 Compression can be evaluated for release artifacts afterward, but it does not
 reduce reachable code, runtime RSS, or image-heap initialization.
+
+## Other languages and documents
+
+`ges code` in the image reads all formats of lesart but PDF. The parsers are
+WebAssembly, which the lesart jar has compiled to JVM classes, since a native
+image cannot compile them when it runs. They, lesart and flexmark add 18 MB, from
+96 to 114 MB.
+
+A native image also has no methods for calls by reflection, and fails only when
+one is made. So the build stops if anything in `geschichte` or `lesart` would be
+called that way, and the smoke test asks something of each language.
