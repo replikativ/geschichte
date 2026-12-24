@@ -31,7 +31,8 @@
             [geschichte.query :as query]
             [geschichte.repo :as repo])
   (:import [java.math MathContext]
-           [java.util HashMap HashSet]))
+           [java.util HashMap HashSet LinkedHashMap]
+           [java.util.concurrent Callable ExecutionException Executors ExecutorService Future ThreadFactory]))
 
 (defn- attribute [ident type & more]
   (into {:db/ident ident :db/valueType type :db/cardinality :db.cardinality/one} more))
@@ -169,16 +170,54 @@
                                                   (= 2 (count keywords))
                                                   (conj (first keywords)))))))
 
+(def ^:private max-ahead-bytes
+  "Of files that are read before their turn: they wait in memory."
+  (* 16 1024 1024))
+
+(defn- reading-threads
+  "Reads what is asked for on all processors. The threads have as much stack as the
+  main thread usually has, for code that is deeply nested."
+  ^ExecutorService []
+  (Executors/newFixedThreadPool
+   (.availableProcessors (Runtime/getRuntime))
+   (reify ThreadFactory
+     (newThread [_ task]
+       (doto (Thread. nil task "geschichte-index" (* 8 1024 1024)) (.setDaemon true))))))
+
 (defn- file-reader
-  "Three functions: `:read!`, of a path and a blob, returns `{:ns :error :hashes}`.
+  "Functions of the files in the object store. `:ahead!` takes a lazy sequence of
+  `[path blob]`, the files that `:read!` will be asked for, in about that order:
+  `threads` read some of them before. Only the caller's thread uses the store.
+
+  `:read!`, of a path and a blob, returns `{:ns :error :hashes}`.
   `:new-forms!` returns the forms that it has read for the first time since it was
   called last. `:moves!`, of a path and two blobs, returns what moved between
   them."
-  [object-store readers]
+  [object-store readers ^ExecutorService threads]
   (let [new (volatile! [])
         known (HashMap.)
         seen (HashSet.)
         read-blob (fn [reader path oid] (read-file reader path (store/read-payload object-store oid)))
+        with-entities (fn [{:keys [forms] :as file}] (assoc file :entities (mapv form-entity forms)))
+        ;; Clojure forms do not depend on the path. Others are named by it.
+        id-of (fn [reader path oid] [oid (if (= :clojure (:name reader)) (read/extension path) path)])
+        upcoming (volatile! nil)
+        ;; What is read ahead: `[future size]` by id, the oldest first.
+        ahead (LinkedHashMap.)
+        ahead-bytes (volatile! 0)
+        drop! (fn [id] (when-let [[_ size :as found] (.remove ahead id)] (vswap! ahead-bytes - size) found))
+        read-ahead! (fn []
+                      (loop []
+                        (when (and (< (long @ahead-bytes) (long max-ahead-bytes)) (< (.size ahead) 256))
+                          (when-let [[[path oid]] (seq @upcoming)]
+                            (vswap! upcoming rest)
+                            (let [reader (reader-for readers path) id (id-of reader path oid)]
+                              (when-not (or (.containsKey known id) (.containsKey ahead id))
+                                (let [^bytes payload (store/read-payload object-store oid)
+                                      ^Callable task #(with-entities (read-file reader path payload))]
+                                  (.put ahead id [(.submit threads task) (alength payload)])
+                                  (vswap! ahead-bytes + (alength payload)))))
+                            (recur)))))
         ;; The version before is mostly the one read last.
         recent (volatile! ())
         remember! (fn [id forms] (vswap! recent #(take 3 (cons [id forms] %))) forms)
@@ -186,6 +225,11 @@
                  (or (some (fn [[id forms]] (when (= id [oid path]) forms)) @recent)
                      (remember! [oid path] (:forms (read-blob reader path oid)))))]
     {:new-forms! (fn [] (let [forms @new] (vreset! new []) forms))
+     :ahead!
+     (fn [files]
+       ;; What was not asked for would stay forever.
+       (doseq [id (vec (.keySet ahead))] (drop! id))
+       (vreset! upcoming files))
      :moves!
      (fn [path old new]
        (when-let [{:keys [moves] :as reader} (reader-for readers path)]
@@ -193,12 +237,15 @@
            (moves (forms! reader path old) (forms! reader path new)))))
      :read!
      (fn [path oid]
-      ;; Clojure forms do not depend on the path. Others are named by it.
        (let [reader (reader-for readers path)
-             id [oid (if (= :clojure (:name reader)) (read/extension path) path)]]
+             id (id-of reader path oid)]
          (or (.get known id)
-             (let [{:keys [forms] :as file} (read-blob reader path oid)
-                   entities (mapv form-entity forms)
+             (let [_ (read-ahead!)
+                   [^Future task] (drop! id)
+                   {:keys [forms entities] :as file}
+                   (if task
+                     (try (.get task) (catch ExecutionException e (throw (ex-cause e))))
+                     (with-entities (read-blob reader path oid)))
                    result (assoc (select-keys file [:ns :error])
                                  :hashes (into #{} (map :code.form/hash) entities))]
                (doseq [{:code.form/keys [hash] :as entity} entities]
@@ -282,15 +329,27 @@
                    found)))
         found))))
 
+(defn- parent-changes
+  "The `changed-files` between each parent of a commit and the commit itself."
+  [object-store wanted? {:keys [tree parents]}]
+  (mapv #(changed-files object-store wanted? (when % (:tree (reachable/commit object-store %))) tree)
+        (or (seq parents) [nil])))
+
+(defn- files-to-read
+  "The files that `commit-changes` reads for these changes, `[path blob]`, in about
+  that order. Those that a merge took from one side were read before."
+  [[change & others]]
+  (for [[path [old new]] (sort-by key change)
+        :when (every? #(contains? % path) others)
+        oid [new old] :when oid]
+    [path oid]))
+
 (defn- commit-changes
-  "What `commit` did, as `[path added removed more]` with form hashes. `more` has
-  what `moved?` paths need for their history: the `:moves`, and the `:parent` of
-  a merge."
-  [object-store wanted? moved? {:keys [read! moves!]} {:keys [tree parents]}]
-  (let [changes (mapv #(changed-files object-store wanted?
-                                      (:tree (reachable/commit object-store %)) tree)
-                      parents)
-        [change & others] (if (seq changes) changes [(changed-files object-store wanted? nil tree)])
+  "What `commit` did, by the `changes` from its parents, as
+  `[path added removed more]` with form hashes. `more` has what `moved?` paths
+  need for their history: the `:moves`, and the `:parent` of a merge."
+  [moved? {:keys [read! moves!]} {:keys [parents]} changes]
+  (let [[change & others] changes
         hashes (fn [path oid] (if oid (:hashes (read! path oid)) #{}))
         merge? (seq others)]
     (for [path (sort (into (set (keys change)) (when merge? (filter moved? (mapcat keys others)))))
@@ -331,19 +390,29 @@
              :when (reader-for readers (:code.change/path (d/entity db e)))]
          [:db/retractEntity e])))))
 
-(defn- index-history! [conn object-store readers {:keys [new-forms!] :as reading} commits]
+(defn- one-by-one
+  "A sequence that is realized one item at a time, not in chunks."
+  [items]
+  (lazy-seq (when-let [[item & more] (seq items)] (cons item (one-by-one more)))))
+
+(defn- index-history! [conn object-store readers {:keys [new-forms! ahead!] :as reading} commits]
   (let [db @conn
+        ;; Lazy, for the files to be read ahead of the commit that is written.
+        plans (map (fn [{:keys [oid] :as commit}]
+                     (let [entity (:e (first (d/datoms db :avet :geschichte.commit/git-oid oid)))
+                           done (commit-readers db entity)
+                           readers (into {} (remove (comp done tag val)) readers)]
+                       {:commit commit :entity entity :readers readers
+                        :changes (parent-changes object-store #(reader-for readers %) commit)}))
+                   (one-by-one commits))
         write! (fn [tx] (when (seq tx) (d/transact conn tx)))
         size #(+ 1 (count (:code.change/added %)) (count (:code.change/removed %)))]
-    (loop [commits commits forms [] tx [] pending 0]
-      (if-let [{:keys [oid] :as commit} (first commits)]
-        (let [entity (:e (first (d/datoms db :avet :geschichte.commit/git-oid oid)))
-              done (commit-readers db entity)
-              readers (into {} (remove (comp done tag val)) readers)
-              changes (mapv (fn [[path :as change]]
+    (ahead! (mapcat (comp files-to-read :changes) plans))
+    (loop [plans plans forms [] tx [] pending 0]
+      (if-let [{:keys [entity readers changes] {:keys [oid] :as commit} :commit} (first plans)]
+        (let [changes (mapv (fn [[path :as change]]
                               (change-entity (str oid ":" path) [:geschichte.commit/git-oid oid] change))
-                            (commit-changes object-store #(reader-for readers %)
-                                            #(:moves (reader-for readers %)) reading commit))
+                            (commit-changes #(:moves (reader-for readers %)) reading commit changes))
               tx (-> tx
                      (into (outdated-changes db readers entity))
                      (into changes)
@@ -352,8 +421,8 @@
               pending (+ pending 1 (reduce + (map size changes)))]
           (if (> (+ pending (* 10 (count forms))) 20000)
             ;; Forms come first, for the changes to refer to them.
-            (do (write! forms) (write! tx) (recur (rest commits) [] [] 0))
-            (recur (rest commits) forms tx pending)))
+            (do (write! forms) (write! tx) (recur (rest plans) [] [] 0))
+            (recur (rest plans) forms tx pending)))
         (do (write! forms) (write! tx))))))
 
 ;; ---------------------------------------------------------------------------
@@ -411,23 +480,25 @@
 
 (defn- index-files!
   "Make the files stored for `ref-name` those of the commit `tip`, at once."
-  [conn object-store readers {:keys [read! new-forms!]} ref-name tip]
+  [conn object-store readers {:keys [read! new-forms! ahead!]} ref-name tip]
   (let [db @conn
         stored (files-at db ref-name)
         current (into {} (map (fn [[path [_ oid]]] [path oid]))
                       (changed-files object-store #(or (reader-for readers %) (stored %)) nil
                                      (:tree (reachable/commit object-store tip))))
+        to-read (for [[path oid] current
+                      :let [reader (reader-for readers path)]
+                      :when (and reader (not= {:blob oid :reader (tag reader)} (stored path)))]
+                  [path oid])
+        _ (ahead! to-read)
         tx (into (vec (for [[path {:keys [blob]}] stored
                             ;; A file without its reader stays while it is true.
                             :when (if (reader-for readers path)
                                     (not (current path))
                                     (not= blob (current path)))]
                         [:db/retractEntity [:code.file/id (file-id ref-name path)]]))
-                 (mapcat (fn [[path oid]]
-                           (let [reader (reader-for readers path)]
-                             (when (and reader (not= {:blob oid :reader (tag reader)} (stored path)))
-                               (replace-file db ref-name reader path oid (read! path oid))))))
-                 current)]
+                 (mapcat (fn [[path oid]] (replace-file db ref-name (reader-for readers path) path oid (read! path oid))))
+                 to-read)]
     (d/transact conn (conj (new-forms!) {:code.ref/name ref-name}))
     (d/transact conn (into tx (move-ref db ref-name [:geschichte.commit/git-oid tip] readers)))))
 
@@ -472,18 +543,21 @@
                                        (keys (files-at db ref)))))
               {:ref ref :commit nil :commits 0 :unreadable {}})
             (let [commits (commits-to-index @conn object-store readers tip)
-                  reading (file-reader object-store readers)]
-              ;; The newest first: they record their ancestors with them.
-              (doseq [{:keys [oid]} (rseq commits)]
-                (checkout/record-history! conn oid {:object-store object-store
-                                                    :history-materialization-limit
-                                                    Long/MAX_VALUE}))
-              (index-history! conn object-store readers reading commits)
-              (when-not (and (= tip (indexed-commit @conn ref))
-                             (every? (ref-readers @conn ref) (tags readers)))
-                (index-files! conn object-store readers reading ref tip))
-              {:ref ref :commit tip :commits (count commits)
-               :unreadable (unreadable @conn ref)})))))))
+                  threads (reading-threads)
+                  reading (file-reader object-store readers threads)]
+              (try
+                ;; The newest first: they record their ancestors with them.
+                (doseq [{:keys [oid]} (rseq commits)]
+                  (checkout/record-history! conn oid {:object-store object-store
+                                                      :history-materialization-limit
+                                                      Long/MAX_VALUE}))
+                (index-history! conn object-store readers reading commits)
+                (when-not (and (= tip (indexed-commit @conn ref))
+                               (every? (ref-readers @conn ref) (tags readers)))
+                  (index-files! conn object-store readers reading ref tip))
+                {:ref ref :commit tip :commits (count commits)
+                 :unreadable (unreadable @conn ref)}
+                (finally (.shutdownNow threads))))))))))
 
 (defn index!
   "Index the Clojure code at a ref of the repository `conn` and in its history,

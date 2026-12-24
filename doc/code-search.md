@@ -160,8 +160,8 @@ Things to know:
 - Only files that change are read again. After a module or package gets another
   name, the other files are still in the index by the old one: index again in a
   new repository, or give the readers a higher `:version`.
-- The first time takes a while: about 10 seconds for the 677 commits of
-  itsdangerous (Python) and a minute for the 533 of BurntSushi/toml (Go), whose
+- The first time takes a while: on 12 threads 8 seconds for the 677 commits of
+  itsdangerous (Python) and 15 for the 533 of BurntSushi/toml (Go), whose
   files are larger. Later commits take what their own files do.
 
 ## Office documents
