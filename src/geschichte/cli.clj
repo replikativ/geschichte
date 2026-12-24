@@ -11,6 +11,7 @@
             [geschichte.git.command :as git-command]
             [geschichte.git.local :as git-local]
             [geschichte.git.no-index :as git-no-index]
+            [geschichte.git.revision :as revision]
             [geschichte.git.transport :as git-transport]
             [geschichte.projection :as projection]
             [geschichte.query :as query]
@@ -128,15 +129,22 @@
     :summary "Print logical Geschichte refs as EDN."}
    {:path ["repo" "log"] :category :native :synopsis "repo log"
     :summary "Print reachable commit metadata as EDN."}
-   {:path ["code"] :category :native :synopsis "code (uses|definitions|history) NAME"
+   {:path ["code"] :category :native :synopsis "code (uses|definitions|history|impact|unused|changed) ..."
     :summary "Find code and documents by the names they define and refer to."
-    :children [["code" "uses"] ["code" "definitions"] ["code" "history"]]}
+    :children [["code" "uses"] ["code" "definitions"] ["code" "history"]
+               ["code" "impact"] ["code" "unused"] ["code" "changed"]]}
    {:path ["code" "uses"] :category :native :synopsis "code uses NAME"
     :summary "List what refers to a name, like ns/var, :qualified/keyword, app.model.Task.run or docs/plan.md."}
    {:path ["code" "definitions"] :category :native :synopsis "code definitions NAME"
     :summary "List where a name is defined."}
    {:path ["code" "history"] :category :native :synopsis "code history NAME"
     :summary "List the commits that changed a definition, ancestors first."}
+   {:path ["code" "impact"] :category :native :synopsis "code impact [--tests] NAME"
+    :summary "List what a change of a name may affect, directly (1) or through others (2, 3, ...); with --tests, only the tests."}
+   {:path ["code" "unused"] :category :native :synopsis "code unused [--all]"
+    :summary "List private Clojure definitions that nothing uses, and since which commit; with --all, public ones too."}
+   {:path ["code" "changed"] :category :native :synopsis "code changed REV[..REV] [PATH...]"
+    :summary "List the definitions added (A), edited (M), moved (R) or removed (D) since a revision."}
    {:path ["workspace"] :category :native :synopsis "workspace (list|publish|advance)"
     :summary "Inspect and coordinate isolated physical workspaces."
     :children [["workspace" "list"] ["workspace" "publish"]
@@ -521,12 +529,30 @@
            :stderr "" :exit 0})
         (finally (d/release conn))))))
 
-(defn- run-code [conn [action target & more]]
-  (when (or (nil? target) more (not (#{"uses" "definitions" "history"} action)))
-    (throw (ex-info "usage: ges code uses|definitions|history NAME"
-                    {:exit 129 :kind :usage})))
-  (let [{:keys [unreadable]} (code/index! conn {:readers (available/readers conn)})
-        target (if (str/starts-with? target ":") (keyword (subs target 1)) target)
+(defn- code-arguments
+  "The arguments of `ges code` as `{:target :flag? :paths}`, nil if they are wrong."
+  [action arguments]
+  (let [flag ({"impact" "--tests" "unused" "--all"} action)
+        [flags [target & more :as names]] (split-with #(str/starts-with? % "--") arguments)]
+    (when (and (every? #{flag} flags)
+               (case action
+                 ("uses" "definitions" "history" "impact") (and target (nil? more))
+                 "unused" (empty? names)
+                 "changed" target
+                 false))
+      {:target target :flag? (boolean (seq flags)) :paths more})))
+
+(defn- run-code [conn [action & arguments]]
+  (let [{:keys [target flag? paths]}
+        (or (code-arguments action arguments)
+            (throw (ex-info (str "usage: ges code uses|definitions|history NAME\n"
+                                 "   or: ges code impact [--tests] NAME\n"
+                                 "   or: ges code unused [--all]\n"
+                                 "   or: ges code changed REV[..REV] [PATH...]")
+                            {:exit 129 :kind :usage})))
+        readers (available/readers conn)
+        {:keys [unreadable]} (code/index! conn {:readers readers})
+        target (if (str/starts-with? (str target) ":") (keyword (subs target 1)) target)
         first-line #(first (str/split-lines (or % "")))
         place (fn [{:keys [path line text name defines]}]
                 (let [shown (first-line text)]
@@ -537,7 +563,35 @@
         change (fn [{:keys [commit time path message]}]
                  (str (subs commit 0 10) " " (subs (str (.toInstant ^java.util.Date time)) 0 10)
                       " " path ": " (first-line message)))
+        day #(subs (str (.toInstant ^java.util.Date %)) 0 10)
+        use-of (fn [{:keys [tests? since] :as row}]
+                 (str (place row)
+                      (cond tests? " ; only tests use it"
+                            since (str " ; unused since " (subs (:commit since) 0 10) " " (day (:time since))
+                                       " " (first-line (:message since)))
+                            :else " ; never used")))
+        between (fn []
+                  (let [[from to] (if (str/includes? target "..")
+                                    (revision/diff-pair conn target)
+                                    [(revision/require conn target) (revision/require conn "HEAD")])
+                        prefixes (map #(str/replace % #"^\./|/+$" "") paths)]
+                    (code/changed conn (:geschichte.commit/git-oid from) (:geschichte.commit/git-oid to)
+                                  {:readers readers
+                                   :wanted? (fn [path]
+                                              (or (empty? prefixes)
+                                                  (some #(or (#{"" "." path} %) (str/starts-with? path (str % "/")))
+                                                        prefixes)))})))
+        change-of (fn [{:keys [change path line from name defines]}]
+                    (str ({:added "A" :edited "M" :moved "R" :removed "D"} change) " "
+                         path (when line (str ":" line)) ": "
+                         (if (seq defines) (str/join " " defines) name)
+                         (when from (str " ; from " from))))
         lines (case action
+                "impact" (for [{:keys [distance path] :as row} (code/impact conn target)
+                               :when (or (not flag?) (code/test-file? path))]
+                           (str distance " " (place row)))
+                "unused" (map use-of (code/unused conn {:all? flag?}))
+                "changed" (map change-of (between))
                 "uses" (map place (code/uses conn target))
                 "definitions" (map place (code/definitions conn target))
                 "history" (map change (code/history @conn target)))]

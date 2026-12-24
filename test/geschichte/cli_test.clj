@@ -70,7 +70,13 @@
                         (:stdout (code "history" "a/x"))))
         (is (= "a.cljc:5: #?(:clj ; a/z\n" (:stdout (code "uses" ":a/l"))))
         (is (= {:exit 1 :stderr "" :stdout ""} (code "uses" "a/z")))
-        (is (= 129 (:exit (code "uses")))))
+        (is (= "1 a.cljc:4: (def y [x ::k])\n" (:stdout (code "impact" "a/x"))))
+        (is (= {:exit 1 :stderr "" :stdout ""} (code "impact" "--tests" "a/x")))
+        (is (= {:exit 1 :stderr "" :stdout ""} (code "unused")))
+        (is (= "a.cljc:4: (def y [x ::k]) ; never used\na.cljc:5: #?(:clj ; a/z ; never used\n" (:stdout (code "unused" "--all"))))
+        (is (= {:exit 1 :stderr "" :stdout ""} (code "changed" "HEAD")))
+        (doseq [arguments [["uses"] ["impact" "--all" "a/x"] ["unused" "a/x"] ["changed"] ["other" "a/x"]]]
+          (is (= 129 (:exit (apply code arguments))) arguments)))
       (let [conn (d/connect config)]
         (repo/write! conn "bad.clj" (.getBytes "(ns bad)\n(def x" "UTF-8"))
         (repo/stage-all! conn)
@@ -79,6 +85,10 @@
       (is (re-matches #"warning: bad\.clj is not read completely: .+\n"
                       (:stderr (cli/run ["--repo" (.getPath config-file) "code" "uses" "a/x"])))
           "an answer says what it leaves out")
+      (let [changed (fn [& args] (:stdout (cli/run (into ["--repo" (.getPath config-file) "code" "changed"] args))))]
+        (is (= "A bad.clj:1: bad\n" (changed "HEAD~1") (changed "HEAD~1..HEAD" "bad.clj") (changed "HEAD~1" ".")))
+        (is (= "" (changed "HEAD~1" "bad") (changed "HEAD~1" "a.cljc")))
+        (is (= "D bad.clj: bad\n" (changed "HEAD..HEAD~1"))))
       (finally
         (when (d/database-exists? config) (d/delete-database config))))))
 

@@ -207,3 +207,65 @@
           (is (= 1 (:commits (code/index! conn {:readers [slow]})))))
         (doseq [^Thread thread @threads] (.join thread 5000))
         (is (not-any? #(.isAlive ^Thread %) @threads) "The threads end with the index")))))
+
+(deftest impact-goes-through-users
+  (with-repository
+    (fn [conn]
+      (commit! conn "one"
+               {"src/a.clj" ["(ns a)" "(defn f [])" "(defn g [] (f))" "(defrecord R [x])" "(defn r [] (->R 1))"
+                             "(defmulti m :k)" "(defmethod m 1 [_] (f))" "(defn call [] (m {}) ::k)"
+                             "(defn loop-a [] (declare loop-b) (loop-b))" "(defn loop-b [] (loop-a))"
+                             "(deftype T [] P (p [_] (r)))" "(defn hint [^T x])" "(defn make [] (T.))" "(defn make-2 [] (->T))"]
+                "test/b_test.clj" ["(ns b-test (:require [a :as a]))" "(deftest t (a/g))" "(deftest other)"]})
+      (code/index! conn)
+      (let [impact (fn [var] (mapv (juxt :distance :path :line) (code/impact conn var)))]
+        (is (= [[1 "src/a.clj" 3] [1 "src/a.clj" 7] [2 "src/a.clj" 8] [2 "test/b_test.clj" 2]] (impact "a/f")))
+        (is (= [[1 "src/a.clj" 5] [2 "src/a.clj" 11] [3 "src/a.clj" 14]] (impact "a/R")))
+        (is (= [[1 "src/a.clj" 8]] (impact :a/k)))
+        (is (= [[1 "src/a.clj" 9]] (impact "a/loop-b")))
+        (is (= [[1 "src/a.clj" 11] [2 "src/a.clj" 14]] (impact "a/r")))
+        (is (= [[1 "src/a.clj" 12] [1 "src/a.clj" 13] [1 "src/a.clj" 14]] (impact "a/T")))
+        (is (= [] (impact "none/x")))))))
+
+(deftest unused-definitions
+  (with-repository
+    (fn [conn]
+      (commit! conn "one"
+               {"src/a.clj" ["(ns a)" "(defn- once [])" "(def ^:private never 1)" "(defn- self [] (self))"
+                             "(defn- tested [])" "(defn- used [])" "(defn public [] (once) (used))" "(defrecord R [])"
+                             "(defn -main [])" "(defn ^:export start [])" "(def r (->R))"]
+                "test/a_test.clj" ["(ns a-test)" "(deftest t (#'a/tested) r)"]})
+      (commit! conn "two" {"src/b.clj" ["(ns b)" "(defn also [] (#'a/once))"]})
+      (commit! conn "three" {"src/a.clj" ["(ns a)" "(defn- once [])" "(def ^:private never 1)" "(defn- self [] (self))"
+                                          "(defn- tested [])" "(defn- used [])" "(defn public [] (used))" "(defrecord R [])"
+                                          "(defn -main [])" "(defn ^:export start [])" "(def r (->R))"]})
+      (code/index! conn)
+      (let [unused (fn [& [opts]] (mapv (juxt :name (comp :message :since) :tests?) (code/unused conn opts)))]
+        (is (= [["never" nil nil] ["self" nil nil] ["tested" nil true]] (unused)))
+        (commit! conn "four" {"src/b.clj" nil})
+        (code/index! conn)
+        (is (= [["once" "four" nil] ["never" nil nil] ["self" nil nil] ["tested" nil true]] (unused)))
+        (is (= [["once" "four" nil] ["never" nil nil] ["self" nil nil] ["tested" nil true] ["public" nil nil] ["r" nil nil]]
+               (unused {:all? true})))))))
+
+(deftest changed-definitions
+  (with-repository
+    (fn [conn]
+      (commit! conn "one" {"src/a.clj" ["(ns a)" "(defn same [])" "(defn edited [] 1)" "(defn gone [])" "(defn moved [])"
+                                        "(defn both [] 1)"]
+                           "src/b.clj" ["(in-ns 'a)"]})
+      (commit! conn "two" {"src/a.clj" ["(ns a)" "(defn new [])" "" "(defn edited [] 2)" "(defn same [])"]
+                           "src/b.clj" ["(in-ns 'a)" "(defn moved [])" "(defn both [] 2)"]
+                           "src/c.txt" ["no code"]})
+      (code/index! conn)
+      (let [[from to] (map :commit (concat (code/history @conn "a/gone")))
+            rows (code/changed conn from to)]
+        (is (= [["src/a.clj" 2 "new" :added nil] ["src/a.clj" 4 "edited" :edited nil]
+                ["src/b.clj" 2 "moved" :moved "src/a.clj"] ["src/b.clj" 3 "both" :edited "src/a.clj"]
+                ["src/a.clj" nil "gone" :removed nil]]
+               (sort-by (juxt #(nil? (second %)) first second) (map (juxt :path :line :name :change :from) rows))))
+        (is (= ["(defn edited [] 1)" "(defn edited [] 2)"]
+               ((juxt :before :after) (first (filter (comp #{"edited"} :name) rows)))))
+        (is (= #{"src/b.clj"} (set (map :path (code/changed conn from to {:wanted? #{"src/b.clj"}})))))
+        (is (= 6 (count (code/changed conn nil from))))
+        (is (= [] (code/changed conn to to)))))))
