@@ -3,7 +3,7 @@
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [geschichte.code :as code]
-            [geschichte.code.office :as office]
+            [lesart.office :as office]
             [geschichte.git.command :as command]
             [geschichte.query :as query]
             [geschichte.repo :as repo])
@@ -69,7 +69,7 @@
                         "B5" (formula "ROUND(B4,2)")}}
             options))
 
-(defn- read-file [path bytes] ((:read office/reader) path bytes))
+(defn- read-file [path bytes] ((:read (office/reader)) path bytes))
 (defn- by-name [{:keys [forms]}] (into {} (map (juxt :name identity)) forms))
 
 ;; ---------------------------------------------------------------------------
@@ -79,13 +79,13 @@
         bytes (workbook {"S" cells})]
     (is (= {:names ["S!B1" "S!C1"] :error "Only 2 of 6002 cells: formulas and text"}
            (let [{:keys [forms error]} (read-file "x" bytes)] {:names (sort (map :name forms)) :error error})))
-    (is (= 6002 (count (:forms ((:read office/complete-reader) "x" bytes)))))
+    (is (= 6002 (count (:forms ((:read (office/reader {:every-cell? true})) "x" bytes)))))
     (testing "but compared in full, also what uses an edited cell by a large range"
       (is (= {:changes [{:kind :value :name "S!A7" :defines ["x.xlsx#S!A7"] :before "6" :after "7"}]
               :affected [{:kind :formula :name "S!C1" :defines ["x.xlsx#S!C1"] :text "=SUM(A1:A6000)"}]
               :parts ["xl/worksheets/s0.xml"]}
              (code/diff "x.xlsx" bytes (workbook {"S" (assoc cells "A7" 7)})
-                        {:readers [office/complete-reader]}))))))
+                        {:readers [(office/reader {:every-cell? true})]}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; LibreOffice
@@ -95,7 +95,7 @@
         result (fn [text value & [type]] [(str "<f>" text "</f>" (when value (str "<v>" value "</v>"))) type])
         results (fn [before after]
                   (mapv (juxt :name :was :before :after)
-                        (:results (code/diff "b.xlsx" before after {:readers [office/reader]}))))]
+                        (:results (code/diff "b.xlsx" before after {:readers [(office/reader)]}))))]
     (testing "of an edited formula, and of one that only uses what changed"
       (is (= [["S!A2" nil "2" "4"] ["S!A3" nil "3" "5"]]
              (results (sheet {"A1" 1 "A2" (result "A1*2" 2) "A3" (result "A2+1" 3) "A4" (result "7" 7)})
@@ -120,11 +120,11 @@
     (is (= {:changes [{:kind :value :name "Assumptions!B1" :defines ["b.xlsx#Assumptions!B1"] :before "0.19" :after "0.21"}]
             :affected ["Q1 2026!B4" "Q1 2026!B5"]
             :parts ["xl/worksheets/s0.xml"]}
-           (update (code/diff "b.xlsx" (budget 0.19) (budget 0.21) {:readers [office/complete-reader]})
+           (update (code/diff "b.xlsx" (budget 0.19) (budget 0.21) {:readers [(office/reader {:every-cell? true})]})
                    :affected #(mapv :name %)))))
   (testing "what is not read is at least named"
     (is (= {:changes [] :affected [] :parts ["xl/vbaProject.bin"]}
-           (code/diff "b.xlsx" (budget 1) (budget 1 {:parts {"xl/vbaProject.bin" "macro"}}) {:readers [office/reader]}))))
+           (code/diff "b.xlsx" (budget 1) (budget 1 {:parts {"xl/vbaProject.bin" "macro"}}) {:readers [(office/reader)]}))))
   (testing "Clojure code"
     (let [bytes #(.getBytes ^String %)]
       (is (= {:changes [{:kind :def :name "x" :defines ["a/x"] :before nil :after "(def x 1)"}
@@ -134,8 +134,8 @@
              (code/diff "a.clj" (bytes "(ns a) (defn f [] 1) (defn g [] (f)) (def y 1)")
                         (bytes "(ns a) (def x 1) (defn f [] 2) (defn g [] (f))"))))))
   (testing "new and deleted files, and those nobody reads"
-    (is (= 8 (count (:changes (code/diff "b.xlsx" nil (budget 1) {:readers [office/reader]})))))
-    (is (every? (comp nil? :after) (:changes (code/diff "b.xlsx" (budget 1) nil {:readers [office/reader]}))))
+    (is (= 8 (count (:changes (code/diff "b.xlsx" nil (budget 1) {:readers [(office/reader)]})))))
+    (is (every? (comp nil? :after) (:changes (code/diff "b.xlsx" (budget 1) nil {:readers [(office/reader)]}))))
     (is (nil? (code/diff "b.xlsx" nil (budget 1))))))
 
 ;; ---------------------------------------------------------------------------
@@ -158,7 +158,7 @@
   (write! conn files)
   (repo/commit! conn {:message message :author "Ada"}))
 
-(def ^:private both {:readers [code/clojure office/reader]})
+(def ^:private both {:readers [code/clojure (office/reader)]})
 (defn- clj [text] (.getBytes (str "(ns a)\n" text)))
 
 (defn- index
@@ -185,7 +185,7 @@
                                              [(str (char (+ 65 (long x))) (inc (long y))) value]))
                           "Summary" {"A1" (formula (:total options "Items!B5*1.19"))}}
                          {:names {"Total" (:name options "Items!$B$5")}}))
-        diff (fn [before after] (code/diff "i.xlsx" before after {:readers [office/reader]}))
+        diff (fn [before after] (code/diff "i.xlsx" before after {:readers [(office/reader)]}))
         change (fn [name before after & [was]]
                  (cond-> {:kind (if (str/starts-with? (str (or after before)) "=") :formula :value)
                           :name name :defines [(str "i.xlsx#" name)] :before before :after after}
@@ -245,7 +245,7 @@
         rows (vec (for [y (range 2000)] [(str "Item " y) (mod (* 7919 (long y)) 1000) "9"]))
         after (-> (subvec rows 0 1000) (conj ["New" 1 "9"] ["Newer" 2 "9"]) (into (subvec rows 1000)) (assoc 1500 ["Edited" 3 "9"]))
         {:keys [moves changes]} (code/diff "l.xlsx" (workbook {"S" (cells rows)}) (workbook {"S" (cells after)})
-                                           {:readers [office/complete-reader]})]
+                                           {:readers [(office/reader {:every-cell? true})]})]
     (is (= [{:sheet "S" :inserted "1001:1002"}] moves))
     (is (= 8 (count changes)))))
 
@@ -280,8 +280,8 @@
     (fn [conn]
       (doseq [[message files] story] (commit! conn message files))
       (code/index! conn both)
-      (let [loud (assoc office/reader :version 0
-                        :read (fn [path bytes] (update ((:read office/reader) path bytes) :forms
+      (let [loud (assoc (office/reader) :version 0
+                        :read (fn [path bytes] (update ((:read (office/reader)) path bytes) :forms
                                                        (partial mapv #(update % :text str "!")))))]
         (is (= 4 (:commits (code/index! conn {:readers [code/clojure loud]}))))
         (is (= ["0.19!" "0.21!"] (map :after (take 2 (code/history @conn "b.xlsx#Assumptions!B1")))))
@@ -333,7 +333,7 @@
             (is (= ["one" "three" "five" "six" "seven"] (map :message (code/history @in-one "a/x")))))
           (testing "and with a reader the index was not made with"
             (is (nil? (publish! in-one "eight" {"a.clj" (clj "(def x 8)")}
-                                {:readers [code/clojure (assoc office/reader :version 0)]}))))
+                                {:readers [code/clojure (assoc (office/reader) :version 0)]}))))
           (testing "nothing to commit"
             (is (nil? (publish! in-one "none" {} both)))))))))
 
@@ -424,4 +424,4 @@
 
 (deftest readers-must-not-overlap
   (is (thrown-with-msg? Exception #"Two readers for"
-                        (code/diff "x.xlsx" nil nil {:readers [office/reader office/complete-reader]}))))
+                        (code/diff "x.xlsx" nil nil {:readers [(office/reader) (office/reader {:every-cell? true})]}))))

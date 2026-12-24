@@ -81,14 +81,14 @@
   ;; Deep structural (syntactic) queries (geschichte.code.ast) via tools.analyzer.
   :ast {:extra-deps {org.clojure/tools.analyzer.jvm {:mvn/version "1.3.2"}}}
 
-  ;; Programming languages and Office files (geschichte.code.languages,
-  ;; geschichte.code.office). With :pdf and :markdown, also those files.
+  ;; Other languages and Office files (geschichte.code.lesart). With :pdf and
+  ;; :markdown, also those files.
   :lesart {:extra-deps {org.replikativ/lesart {:mvn/version "0.1.4"}}}
 
-  ;; PDF files (geschichte.code.pdf), with :lesart.
+  ;; What lesart needs for PDF files.
   :pdf {:extra-deps {org.apache.pdfbox/pdfbox {:mvn/version "3.0.8"}}}
 
-  ;; Markdown (geschichte.markdown, geschichte.code.markdown), with :lesart.
+  ;; What lesart needs for Markdown.
   :markdown {:extra-deps {com.vladsch.flexmark/flexmark {:mvn/version "0.64.8"}
                           com.vladsch.flexmark/flexmark-ext-tables {:mvn/version "0.64.8"}
                           com.vladsch.flexmark/flexmark-ext-gfm-tasklist {:mvn/version "0.64.8"}

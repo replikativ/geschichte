@@ -1,6 +1,6 @@
-(ns geschichte.code.languages
-  "Python, TypeScript and JavaScript, Go, Java and Rust for `geschichte.code`, read
-  by lesart, see `lesart.core` for the forms and their names.
+(ns geschichte.code.lesart
+  "Other files than Clojure ones for `geschichte.code`: the readers of lesart, set
+  up by what the repository says. See `lesart.core` for the forms and their names.
 
   Optional. Requires `org.replikativ/lesart` (the `:lesart` alias)."
   (:require [geschichte.git.ls-refs :as ls-refs]
@@ -40,8 +40,9 @@
   "The readers of the `:formats`, those of `lesart.core/source` if not given, with
   the `settings` of a branch:
 
-    (code/index! conn {:readers (into [code/clojure] (languages/readers conn))})
+    (code/index! conn {:readers (into [code/clojure] (files/readers conn))})
 
+  For documents, `{:formats (into lesart.core/source [:markdown :office])}`.
   Takes `:settings` to correct these, merged by format, and what `settings` does.
   Files that are in the index are not read again when the settings change."
   ([conn] (readers conn nil))

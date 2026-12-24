@@ -1,10 +1,10 @@
-(ns geschichte.code-languages-test
+(ns geschichte.code-lesart-test
   (:require [clojure.test :refer [deftest is]]
             [datahike.api :as d]
             [geschichte.code :as code]
             [geschichte.code.alias :as alias]
-            [geschichte.code.languages :as languages]
-            [geschichte.code.markdown :as markdown]
+            [geschichte.code.lesart :as files]
+            [lesart.markdown :as markdown]
             [geschichte.repo :as repo]))
 
 (defn- ->bytes ^bytes [text] (.getBytes ^String text "UTF-8"))
@@ -39,7 +39,7 @@
 (deftest python-in-the-index
   (with-repository
     (fn [conn commit-files!]
-      (let [opts {:readers (into [code/clojure] (languages/readers conn {:formats [:python]}))}
+      (let [opts {:readers (into [code/clojure] (files/readers conn {:formats [:python]}))}
             commit! (fn [message files]
                       (commit-files! message files)
                       (is (= {} (:unreadable (code/index! conn opts)))))
@@ -66,16 +66,16 @@
 (deftest names-by-the-files-of-the-latest-commit
   (with-repository
     (fn [conn commit!]
-      (is (= {} (:modules (:go (languages/settings conn)))) "before the first commit")
+      (is (= {} (:modules (:go (files/settings conn)))) "before the first commit")
       (commit! "One" {"go.mod" "module example.org/app\n" "model/task.go" "package model\n\ntype Task struct{}\n\nfunc (t *Task) Run() {}\n"
                       "cmd/main.go" "package main\n\nimport \"example.org/app/model\"\n\nfunc main() {\n\tt := model.Task{}\n\tt.Run()\n}\n"
                       "web/tsconfig.json" "{\"compilerOptions\": {\"paths\": {\"@/*\": [\"./src/*\"]}}}"
                       "web/src/a.ts" "export * from './b';\n" "web/src/b.ts" "export function load() {}\n"
                       "web/src/main.ts" "import { load } from '@/a';\nload();\n"
                       "README.md" "# App\n`model.Task`, [a](web/src/a.ts) and `example.org/app/model.Task.Run()`.\n"})
-      (is (= {"" "example.org/app"} (get-in (languages/settings conn) [:go :modules])))
-      (is (= {} (get-in (languages/settings conn {:ref "refs/heads/none"}) [:go :modules])))
-      (let [opts {:readers (conj (languages/readers conn) markdown/reader)}
+      (is (= {"" "example.org/app"} (get-in (files/settings conn) [:go :modules])))
+      (is (= {} (get-in (files/settings conn {:ref "refs/heads/none"}) [:go :modules])))
+      (let [opts {:readers (conj (files/readers conn) (markdown/reader))}
             found (fn [f name] (mapv (juxt :path :name) (f conn name opts)))]
         (is (= {:commits 1 :unreadable {}} (select-keys (code/index! conn opts) [:commits :unreadable])))
         (is (= [["README.md" "App"] ["cmd/main.go" "main"]] (found code/uses "example.org/app/model.Task.Run")))
@@ -85,5 +85,5 @@
         (is (= [["README.md" "App"]] (found code/uses "web/src/a.ts")) "the file, not a name in its module")
         (is (= [] (found code/uses "web/src/b.ts"))))
       (is (= ["app.Task"] (map #(first (:defines (second (:forms ((:read (first %)) "lib/app.py" (->bytes "class Task: ...\n"))))))
-                               [(languages/readers conn {:formats [:python] :settings {:python {:roots ["lib"]}}})]))
+                               [(files/readers conn {:formats [:python] :settings {:python {:roots ["lib"]}}})]))
           "settings can be given"))))

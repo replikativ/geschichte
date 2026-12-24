@@ -2,14 +2,14 @@
   (:require [clojure.test :refer [deftest is]]
             [datahike.api :as d]
             [geschichte.code :as code]
-            [geschichte.code.markdown :as markdown]
+            [lesart.markdown :as markdown]
             [geschichte.repo :as repo]))
 
 (defn- ->bytes ^bytes [text] (.getBytes ^String text "UTF-8"))
 (deftest changes-between-versions
   (let [old "---\nstatus: draft\nowner: Ada\n---\n# Scope\nOne.\n\n# Costs\n100, see [[#Scope]].\n"
         new "---\nstatus: final\nowner:   Ada\n---\n# Scope\nTwo.\n\n# New\n\n# Costs\n100, see [[#Scope]].\n"
-        {:keys [changes affected]} (code/diff "a.md" (->bytes old) (->bytes new) {:readers [markdown/reader]})]
+        {:keys [changes affected]} (code/diff "a.md" (->bytes old) (->bytes new) {:readers [(markdown/reader)]})]
     (is (= #{["status" "status: draft" "status: final"] ["Scope" "# Scope\nOne." "# Scope\nTwo."] ["New" nil "# New"]}
            (set (map (juxt :name :before :after) changes))))
     (is (= ["Costs"] (map :name affected)))))
@@ -18,7 +18,7 @@
   (let [config {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write :keep-history? true}
         _ (d/create-database config)
         conn (d/connect config)
-        opts {:readers [code/clojure markdown/reader]}
+        opts {:readers [code/clojure (markdown/reader)]}
         commit! (fn [message files]
                   (doseq [[path text] files] (repo/write! conn path (->bytes text)))
                   (repo/stage! conn (keys files))

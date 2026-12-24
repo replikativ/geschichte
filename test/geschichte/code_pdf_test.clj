@@ -3,7 +3,7 @@
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [geschichte.code :as code]
-            [geschichte.code.pdf :as pdf]
+            [lesart.pdf :as pdf]
             [geschichte.repo :as repo])
   (:import [java.io ByteArrayOutputStream]
            [org.apache.pdfbox.pdmodel PDDocument PDPage PDPageContentStream]
@@ -63,7 +63,7 @@
 
 (deftest text-that-only-moved-is-the-same
   (let [diff (fn [before after]
-               (code/diff "x.pdf" before after {:readers [pdf/reader]}))
+               (code/diff "x.pdf" before after {:readers [(pdf/reader)]}))
         options {:header "Confidential"}
         before (pdf (contract) options)]
     (testing "to other lines and pages"
@@ -80,7 +80,7 @@
 (deftest history-of-a-section
   (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write :keep-history? true :commit-graph? true}]
     (d/create-database cfg)
-    (let [conn (d/connect cfg) readers [code/clojure pdf/reader]
+    (let [conn (d/connect cfg) readers [code/clojure (pdf/reader)]
           commit! (fn [message bytes]
                     (repo/write! conn "contract.pdf" bytes)
                     (repo/stage-all! conn)

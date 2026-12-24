@@ -15,11 +15,7 @@
   "Integrations that are not part of the standalone native CLI. Most require
    dependencies supplied by their own aliases."
   #{'geschichte.code.embed
-    'geschichte.code.languages
-    'geschichte.code.markdown
-    'geschichte.code.office
-    'geschichte.code.pdf
-    'geschichte.markdown
+    'geschichte.code.lesart
     'geschichte.yggdrasil})
 
 (def ^:private preloaded-namespaces
