@@ -21,6 +21,17 @@
 (defn- next-boundary [^String name i]
   (loop [i (inc (long i))] (if (or (>= i (.length name)) (boundary? name i)) (min i (.length name)) (recur (inc i)))))
 
+(defn- outside
+  "The `targets` of `part*` without those in the part itself, like \"app.Kind*\"
+  for \"app*\", when the name goes on with one of these: \"app.Kind.A\" is not
+  \"app.Kind.Kind.A\", and so on forever."
+  [part more targets]
+  (let [inside #(when (and (str/starts-with? % part) (< (inc (count part)) (count %)) (boundary? % (count part)))
+                  (subs % (count part) (dec (count %))))]
+    (cond->> targets
+      (some #(when-let [own (inside %)] (and (str/starts-with? more own) (boundary? more (count own)))) targets)
+      (remove inside))))
+
 (defn- step
   "The names that `name` stands for by its longest part that is an alias."
   [aliases defined? ^String name]
@@ -29,7 +40,7 @@
       (or (when (boundary? name i)
             (let [part (subs name 0 i) more (subs name i)]
               (or (seq (map #(str % more) (aliases part)))
-                  (when-let [targets (and (seq more) (seq (aliases (str part "*"))))]
+                  (when-let [targets (and (seq more) (seq (outside part more (aliases (str part "*")))))]
                     ;; A part of its own hides that of the other.
                     (when-not (let [end (next-boundary name i)]
                                 (and (< end (.length name)) (defined? (subs name 0 end))))

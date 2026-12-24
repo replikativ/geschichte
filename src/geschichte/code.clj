@@ -12,8 +12,8 @@
   computed symbol refers to a var goes unnoticed.
 
   Other files than Clojure ones are indexed the same way when a reader for them
-  is given, such as `geschichte.code.office/reader` (see `clojure` for what a
-  reader is). `diff` compares two versions of a file and needs no index.
+  is given, such as `geschichte.code.office/reader` or those of
+  `geschichte.code.languages` (see `clojure` for what a reader is). `diff` compares two versions of a file and needs no index.
 
   Two optional namespaces build on this: `geschichte.code.embed` finds forms by
   meaning and `geschichte.code.ast` by structure."
@@ -766,7 +766,9 @@
       (let [here? (fn [form]
                     (some (fn [{:keys [e]}] (seq (d/datoms db :eavt e :code.file/ref ref)))
                           (d/datoms db :avet :code.file/forms form)))
-            defined? (memoize (fn [name] (boolean (some #(here? (:e %)) (d/datoms db :avet :code.form/defines name)))))
+            defined? (memoize (fn [name] (boolean (or (some #(here? (:e %)) (d/datoms db :avet :code.form/defines name))
+                                                    ;; A link to a file, or to a place in it.
+                                                      (d/entity db [:code.file/id (file-id ref-name (first (str/split name #"#" 2)))])))))
             pairs (into []
                         (comp (partition-by :e) (filter #(here? (:e (first %)))) cat (map (comp alias/->pair :v)))
                         (d/datoms db :aevt :code.form/aliases))

@@ -14,15 +14,12 @@
 (def ^:private optional-namespaces
   "Integrations that are not part of the standalone native CLI. Most require
    dependencies supplied by their own aliases."
-  #{'geschichte.code.cells
-    'geschichte.code.embed
+  #{'geschichte.code.embed
+    'geschichte.code.languages
     'geschichte.code.markdown
     'geschichte.code.office
     'geschichte.code.pdf
-    'geschichte.code.python
-    'geschichte.code.tree-sitter
     'geschichte.markdown
-    'geschichte.markdown.math
     'geschichte.yggdrasil})
 
 (def ^:private preloaded-namespaces
