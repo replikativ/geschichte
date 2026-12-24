@@ -87,3 +87,20 @@
       (is (= ["app.Task"] (map #(first (:defines (second (:forms ((:read (first %)) "lib/app.py" (->bytes "class Task: ...\n"))))))
                                [(files/readers conn {:formats [:python] :settings {:python {:roots ["lib"]}}})]))
           "settings can be given"))))
+
+(deftest names-without-end
+  (with-repository
+    (fn [conn commit!]
+      (let [steps ["add" "drop" "start" "wait"]]
+        (commit! "Jobs"
+                 {"app/job.py" (apply str "class Job:\n    def run(self):\n        pass\n"
+                                      (for [step steps] (str "    def " step "(self) -> \"Job\":\n        return self\n")))
+                  "app/main.py" "from app.job import Job\n\ndef near():\n    Job().run()\n\ndef far():\n    Job().add().drop().start().run()\n\ndef other():\n    print(1)\n"}))
+      (code/index! conn {:readers (files/readers conn {:formats [:python]})})
+      (let [using #(set (map :name (code/uses conn %)))
+            meanings (#'code/meanings @conn (repo/current-ref conn))]
+        (is (= #{"near" "far"} (using "app.job.Job.run")))
+        (is (= #{"far"} (using "app.job.Job.drop")))
+        (is (= #{"near" "far"} (into #{} (map :name) (code/impact conn "app.job.Job.run"))))
+        (is (realized? (:used (doto meanings (#'code/names-for ["app.job.Job.run"]))))
+            "There are too many names to try all")))))
