@@ -23,6 +23,7 @@
             [datahike.api :as d]
             [geschichte.code.alias :as alias]
             [geschichte.code.read :as read]
+            [geschichte.content :as content]
             [geschichte.git.checkout :as checkout]
             [geschichte.git.ls-refs :as ls-refs]
             [geschichte.git.object :as object]
@@ -510,6 +511,11 @@
          [?commit :geschichte.commit/git-oid ?oid]]
        db ref-name))
 
+(defn- indexed-commit-id
+  "The Geschichte id of the commit whose files are stored for `ref-name`."
+  [db ref-name]
+  (get-in (d/entity db [:code.ref/name ref-name]) [:code.ref/commit :geschichte.commit/id]))
+
 (defn unreadable
   "`{path reason}` of the files at `ref-name` that could not be read in full."
   [db ref-name]
@@ -788,32 +794,43 @@
                        at (if (str/blank? begin) -1 (let [at (.indexOf file text)] (if (neg? at) (.indexOf file ^String begin) at)))]]
              [text (when-not (neg? at) (inc (count (filter #(= \newline %) (subs file 0 at)))))])))
 
+(defn- indexed-contents
+  "A function of the paths at an indexed ref that returns their bytes, also when
+  their commit has not become a Git object yet, as after `commit-tx`."
+  [conn ref]
+  (let [db @conn
+        view (delay (repo/source-view (atom db) (indexed-commit-id db (or ref (query/current-ref db)))))]
+    (fn [path]
+      (let [{:keys [db tree]} @view]
+        (content/read-by-id (atom db) (:content (tree path)))))))
+
 (defn- locate
   "Add the `:line` of each form to `rows` with a `:path`, `:blob` and `:text`,
   where the file is text."
-  [conn object-store rows]
-  (store/with-store
-    (or object-store conn)
-    (fn [object-store]
-      (into []
-            (mapcat (fn [[[path blob] rows]]
-                      (let [file (String. ^bytes (store/read-payload object-store blob) "UTF-8")
-                            lines (cond
-                                    (read/clojure-file? path)
-                                    (reduce (fn [lines {:keys [text line]}]
-                                              (update lines text #(or % line)))
-                                            {} (read/slices file))
+  [conn {:keys [ref object-store]} rows]
+  (let [contents (indexed-contents conn ref)]
+    (store/with-store
+      (or object-store conn)
+      (fn [object-store]
+        (into []
+              (mapcat (fn [[[path blob] rows]]
+                        (let [file (String. ^bytes (or (store/read-payload object-store blob) (contents path)) "UTF-8")
+                              lines (cond
+                                      (read/clojure-file? path)
+                                      (reduce (fn [lines {:keys [text line]}]
+                                                (update lines text #(or % line)))
+                                              {} (read/slices file))
                                     ;; Like Office documents.
-                                    (str/includes? file "\u0000") {}
-                                    :else (text-lines file (map :text rows)))]
-                        (map (fn [row]
-                               (let [line (lines (:text row))]
-                                 (cond-> (dissoc row :blob)
-                                   (or line (read/clojure-file? path)) (assoc :line line))))
-                             rows))))
-            (group-by (juxt :path :blob) rows)))))
+                                      (str/includes? file "\u0000") {}
+                                      :else (text-lines file (map :text rows)))]
+                          (map (fn [row]
+                                 (let [line (lines (:text row))]
+                                   (cond-> (dissoc row :blob)
+                                     (or line (read/clojure-file? path)) (assoc :line line))))
+                               rows))))
+              (group-by (juxt :path :blob) rows))))))
 
-(defn- forms-with [conn attribute values {:keys [ref object-store]}]
+(defn- forms-with [conn attribute values {:keys [ref] :as opts}]
   (->> (d/q '[:find ?path ?blob (pull ?form [:code.form/kind :code.form/name :code.form/ns
                                              :code.form/text
                                              [:code.form/defines :limit nil]])
@@ -826,7 +843,7 @@
        (map (fn [[path blob {:code.form/keys [kind name ns text defines]}]]
               {:path path :blob blob :kind kind :name name :ns ns :text text
                :defines (vec (sort defines))}))
-       (locate conn object-store)
+       (locate conn opts)
        (sort-by (juxt :path :line))
        vec))
 
@@ -1082,7 +1099,7 @@
                      (d/pull-many @conn [:db/id :code.form/text :code.form/kind :code.form/name :code.form/ns
                                          [:code.form/defines :limit nil]]
                                   (distinct (map :form rows))))]
-    (locate conn (:object-store opts)
+    (locate conn opts
             (for [{:keys [form] :as row} rows
                   :let [{:code.form/keys [text kind name ns defines]} (stored form)]
                   place (places form)]
@@ -1217,5 +1234,5 @@
                         :else (assoc row :change :edited)))
                [there removed] ((juxt filter remove) :after rows)]
            (vec (sort-by (juxt :path :line)
-                         (concat (map #(dissoc % :text) (locate conn object-store (map #(assoc % :text (:after %)) there)))
+                         (concat (map #(dissoc % :text) (locate conn {:object-store object-store} (map #(assoc % :text (:after %)) there)))
                                  (map #(dissoc % :blob) removed))))))))))

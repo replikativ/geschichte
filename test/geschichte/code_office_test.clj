@@ -325,7 +325,10 @@
             (is (seq (publish! in-one message files both)))
             (commit! after message files)
             (code/index! after both)
-            (is (= (index @after) (index @in-one)) message))
+            (is (= (index @after) (index @in-one)) message)
+            (testing "answers before there are Git objects"
+              (is (= (code/definitions after "a/x") (code/definitions in-one "a/x")))
+              (is (every? :line (code/definitions in-one "a/x")))))
           (testing "leaves nothing for index!"
             (is (= 0 (:commits (code/index! in-one both))))
             (is (= (index @after) (index @in-one))))
