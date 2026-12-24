@@ -809,6 +809,16 @@
                                  (mapv deref (mapv #(future (push % "HEAD:main")) clones)))))))
        (is (empty? (workspaces conn)))))))
 
+(deftest other-transactions-do-not-keep-refs-from-moving
+  (cloned
+   (fn [conn _ clone]
+     (repo/set-config! conn "core.bare" "true")
+     (native-commit! clone "b")
+     (let [busy? (atom true)
+           other (future (while @busy? (repo/set-config! conn "user.name" (str (random-uuid)))))]
+       (try (is (zero? (:exit (push clone "main" "main:topic" "main:refs/tags/t"))))
+            (finally (reset! busy? false) @other))))))
+
 (deftest geschichte-pushes-to-geschichte
   (serving
    anyone

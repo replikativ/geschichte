@@ -17,6 +17,7 @@
             [geschichte.git.pkt-line :as pkt]
             [geschichte.git.reachable :as reachable]
             [geschichte.git.store :as store]
+            [geschichte.query :as query]
             [geschichte.repo :as repo]
             [geschichte.schema :as schema]
             [geschichte.workspace :as workspace])
@@ -180,15 +181,24 @@
           :else {:unpack-error (ex-message error)}))
       (catch IOException error {:unpack-error (or (ex-message error) "the pack ends early")}))))
 
-;; Moving refs. Each attempt reads the repository and changes it only if no
-;; other transaction came in between.
+;; Moving refs. Each attempt reads the repository and changes it only if nothing
+;; of what it depends on has changed in between.
 
 (def ^:private attempts 20)
 
 (def ^:private atomic-failure "atomic push failure")
 
-(defn- guarded-tx [db checkpoint tx-data]
-  (when-not (= checkpoint (d/commit-id db))
+(defn- refs-state
+  "What moving refs depends on. Other transactions, such as those of an index
+  being built, do not get in the way."
+  [db]
+  [(query/current-ref db) (workspace/headless? db) (query/refs db)
+   (into {} (map (fn [{:keys [e v]}]
+                   [v (:v (first (d/datoms db :eavt e :geschichte.git.ref/oid)))]))
+         (d/datoms db :aevt :geschichte.git.ref/name))])
+
+(defn- guarded-tx [db state tx-data]
+  (when-not (= state (refs-state db))
     (throw (ex-info "Repository changed while updating a ref" {:type ::stale})))
   tx-data)
 
@@ -268,6 +278,7 @@
   [{:keys [conn] :as object-store} updates atomic? checkout]
   (locking object-store ; pushes to one server need not race
     (let [checkpoint (d/commit-id @conn)
+          state (refs-state @conn)
           updates (against-refs object-store updates)
           due (if (and atomic? (some :error updates))
                 []
@@ -289,7 +300,7 @@
                                         :force? true :create? true
                                         :expected-checkpoint checkpoint :tx-data tx})
                    updates)
-          (seq tx) (do (d/transact conn [[:db.fn/call guarded-tx checkpoint tx]]) updates)
+          (seq tx) (do (d/transact conn [[:db.fn/call guarded-tx state tx]]) updates)
           :else updates)
         (catch clojure.lang.ExceptionInfo error
           (cond
