@@ -9,8 +9,10 @@ refers to, and which commits changed it.
 |---|---|---|
 | who uses or defines this, and how did it change? | `geschichte.code` | |
 | what is *like* this? | `geschichte.code.embed` | `:embed` alias |
-| the same for Python | `geschichte.code.python` | `:tree-sitter` alias |
-| what does this PDF say? | `geschichte.code.pdf` | `:pdf` alias |
+| the same for Python, TypeScript, Go, Java and Rust | `geschichte.code.lesart` | `:lesart` alias |
+| … for Word, Excel, PowerPoint and LibreOffice | the same | `:lesart` alias |
+| … for Markdown | the same | `:lesart` and `:markdown` aliases |
+| … for PDF files | the same | `:lesart` and `:pdf` aliases |
 | what has this *structure*? | `geschichte.code.ast` | `:ast` alias |
 
 The answers combine with each other and with the commits in one Datalog query.
@@ -69,7 +71,7 @@ A form (`:code.form/*`) is stored once for all files and commits it is in:
   An `ns` form uses the namespaces it requires.
 - `:keywords`: the qualified keywords in it, with aliases resolved.
 - `:aliases`: what names stand for that other files may use, `"app.Task -> app.model.Task"`
-  (see [Python](#python)). `uses` and `definitions` follow them; a query of your
+  (see [Other languages](#other-languages)). `uses` and `definitions` follow them; a query of your
   own sees names as the file has them.
 
 A file at an indexed ref (`:code.file/*`) has its `:path`, `:ns`, `:forms`,
@@ -123,59 +125,54 @@ is listed under `:unreadable`.
 This is close to Datomic's [codeq](https://github.com/Datomic/codeq) (2012),
 which imported Git history and followed definitions through it.
 
-## Python
+## Other languages
 
-`geschichte.code.python` reads Python. It needs the libraries of the
-`:tree-sitter` alias, `run.endive/runtime` and `run.endive/compiler`, which are
-plain Java: the parser is [tree-sitter](https://tree-sitter.github.io) as
-WebAssembly, so there is nothing native to install.
+`geschichte.code.lesart` reads Python, TypeScript and JavaScript, Go, Java and
+Rust with [lesart](https://github.com/replikativ/lesart), which finds definitions
+and references by reading the source. It is a library of its own that you add,
+`org.replikativ/lesart`, plain Java and Clojure with nothing native in it:
 
 ```clojure
-(require '[geschichte.code.python :as python])
-(def readers [code/clojure (python/reader)])
+(require '[geschichte.code.lesart :as files])
+(def readers (into [code/clojure] (files/readers conn)))
 
 (code/index! conn {:readers readers})
-(code/uses conn "app.model.Task.run")         ; who calls the method
-(code/definitions conn "app.Task")            ; where a package has it from
-(code/history @conn "app.model.Task.run")
+(code/uses conn "app.model.Task.run")                    ; who calls the method
+(code/definitions conn "app.Task")                       ; where a package has it from
+(code/history @conn "github.com/BurntSushi/toml.Decode")
 ```
 
-A name is that by which one imports it. Modules are looked for from a directory
-called `src` or else from the top of the repository; for others say
-`(python/reader {:roots ["backend"]})`. Forms are functions, classes without
-their methods, methods, variables, and the rest of the module.
+A name is that by which others import it; lesart's
+[README](https://github.com/replikativ/lesart#what-things-are-called) has them for
+each language. They depend on files like `go.mod`, `Cargo.toml` and
+`tsconfig.json`, which `readers` takes from the latest commit of the current
+branch, or of another `:ref`. `:formats [:python :go]` reads only these languages,
+and `:settings {:python {:roots ["services/api"]}}` corrects what it found.
+Documents are formats, too: `:markdown`, `:office` and `:pdf`. Their readers need
+nothing from the repository, so the sections below take them from lesart directly.
 
-This is a static analysis of names, not a type checker. It parses each file, and
-follows scopes, imports, base classes, annotations, assignments, loops and what
-functions return. When that is told in another file, the form has the use as
-`"app.store.load().run"` and that file the alias `"app.store.load()* -> app.model.Task*"`,
-and `uses` puts the two together. Compared with [Jedi](https://jedi.readthedocs.io)
-on five projects, for references to what a project defines itself:
+`task.run()` counts as a use when the source says what `task` is, also in another
+file. What it does not say is missing: this is no type checker. For how much that
+is, see [Accuracy](https://github.com/replikativ/lesart/blob/main/doc/accuracy.md).
 
-| | the same |
-|---|---|
-| functions, classes, variables and modules | more than 99% |
-| methods and attributes | 89% to 97% |
+Things to know:
 
-What to expect:
-
-- `task.run()` is found when the source says what `task` is. Nothing is known of
-  a parameter without an annotation, and it does not guess: such uses are missing.
-- When a variable gets several values, the one assigned last before it counts.
-- `getattr`, monkey patching and names built at run time go unnoticed.
-- A call of a method counts for the class that defines it, not for those that
-  override it.
-- It takes about 20 ms per file and thread for the first time.
+- Only files that change are read again. After a module or package gets another
+  name, the other files are still in the index by the old one: index again in a
+  new repository, or give the readers a higher `:version`.
+- The first time takes a while: about 10 seconds for the 677 commits of
+  itsdangerous (Python) and a minute for the 533 of BurntSushi/toml (Go), whose
+  files are larger. Later commits take what their own files do.
 
 ## Office documents
 
-`geschichte.code.office` reads the files of Word, Excel and PowerPoint, and of
-LibreOffice (`.odt`, `.ods`, `.odp`), into the same index. It needs no other
-library and is only used where it is named:
+`lesart.office` reads the files of Word, Excel and PowerPoint, and of
+LibreOffice (`.odt`, `.ods`, `.odp`), into the same index. It needs
+`org.replikativ/lesart` and is only used where it is named:
 
 ```clojure
-(require '[geschichte.code.office :as office])
-(def readers [code/clojure office/reader])
+(require '[lesart.office :as office])
+(def readers [code/clojure (office/reader)])
 
 (code/index! conn {:readers readers})
 
@@ -201,7 +198,7 @@ that were renamed are not followed. Moves are recognised as described for `diff`
 [below](#reviewing-a-change).
 
 Its forms are cells, sections of a document (`"report.docx#Scope"`) and slides;
-the docstring of the namespace has the details. Templates and files with macros
+the docstring of `lesart.office` has the details. Templates and files with macros
 are read too; `.doc`, `.xls` and `.ppt` are not, convert them first. It reads
 formulas but does not compute them, and does not tell what looks different. Files
 may have 25 MB. Of a workbook with more than 5,000 cells the index has formulas and text only, and no
@@ -214,12 +211,13 @@ all of history, and only those.
 
 ## Markdown
 
-`geschichte.code.markdown` reads Markdown with the wiki links, block anchors and
-properties of Obsidian. It needs the libraries of the `:markdown` alias:
+`lesart.markdown` reads Markdown with the wiki links, block anchors and
+properties of Obsidian. It needs `org.replikativ/lesart` and the libraries of the
+`:markdown` alias:
 
 ```clojure
-(require '[geschichte.code.markdown :as markdown])
-(def readers [code/clojure markdown/reader])
+(require '[lesart.markdown :as markdown])
+(def readers [code/clojure (markdown/reader)])
 
 (code/index! conn {:readers readers})
 (code/history @conn "notes/plan.md#Costs")            ; a section
@@ -231,29 +229,29 @@ properties of Obsidian. It needs the libraries of the `:markdown` alias:
 
 A section goes up to the next heading, of whatever level. A section also has the
 names by which links go to it, `"notes/plan.md#open-questions"` or
-`"notes/plan.md#^block-id"`. Vars and keywords count when inline code names them
-with their namespace. Wiki links are stored as they are written, in lower case:
-two notes in different directories can both be `"[[plan]]"`, but only one is
-`"[[projects/plan]]"`.
+`"notes/plan.md#^block-id"`. Vars, keywords, and what other languages define count
+when inline code has their full names. Wiki links are stored as they are written,
+in lower case: two notes in different directories can both be `"[[plan]]"`, but
+only one is `"[[projects/plan]]"`.
 
 Files that are not UTF-8, larger than 2 MB, or whose properties are no valid YAML
 are listed under `:unreadable`.
 
-The parser below it, `geschichte.markdown`, can be used by itself. `parse` returns
-the syntax with its places in the source, and `patch` edits the source without
-changing anything else in it. It comes from Simmis.
+The parser below it, `lesart.markdown.syntax`, can be used by itself: see
+[Documents](https://github.com/replikativ/lesart/blob/main/doc/documents.md) in
+lesart.
 
 ## PDF files
 
-`geschichte.code.pdf` reads the text of PDF files. It needs PDFBox, so add
-`org.apache.pdfbox/pdfbox` or use the `:pdf` alias:
+`lesart.pdf` reads the text of PDF files. It needs
+`org.replikativ/lesart` and `org.apache.pdfbox/pdfbox`:
 
 ```clojure
-(require '[geschichte.code.pdf :as pdf])
+(require '[lesart.pdf :as pdf])
 
-(code/index! conn {:readers [code/clojure office/reader pdf/reader]})
+(code/index! conn {:readers [code/clojure (office/reader) (pdf/reader)]})
 (code/history @conn "contract.pdf#4. Payment")
-(code/diff "contract.pdf" old-bytes new-bytes {:readers [pdf/reader]})
+(code/diff "contract.pdf" old-bytes new-bytes {:readers [(pdf/reader)]})
 ```
 
 A PDF only says where each letter is. The reader puts lines together to
@@ -279,7 +277,7 @@ What to expect:
 `diff` compares two versions of a file. It needs neither index nor repository:
 
 ```clojure
-(code/diff "budget.xlsx" old-bytes new-bytes {:readers [office/complete-reader]})
+(code/diff "budget.xlsx" old-bytes new-bytes {:readers [(office/reader {:every-cell? true})]})
 ;; => {:changes  [{:kind :value :name "Assumptions!B1" :before "0.19" :after "0.21" …}]
 ;;     :affected [{:kind :formula :name "Budget!B5" :text "=B4*(1+Assumptions!B1)" …}]
 ;;     :parts    ["xl/worksheets/sheet1.xml"]}
@@ -318,7 +316,7 @@ contain results.
 steps. `:parts` are the parts of the document that differ in any way: when there
 are other ones than the changes explain, something changed that is not read, such
 as a style, a picture or a macro. If there are `:errors`, a version could not be
-read in full. `complete-reader` reads every cell, up to half a million; 100,000
+read in full. With `:every-cell?` it reads all of them, up to half a million; 100,000
 take one to two seconds.
 
 ## Publishing a commit with its index
