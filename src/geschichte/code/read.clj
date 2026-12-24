@@ -387,6 +387,15 @@
           (if (and (seq? part) (symbol? (first part)))
             (walk-function locals (rest part))
             (walk locals part))))
+      ;; A step of `->` has its first argument from the step before.
+      (walk-step [locals step]
+        (walk locals (if (and (seq? step) (symbol? (first step)))
+                       (list* (first step) nil (rest step))
+                       step)))
+      ;; The metadata of the name that a form defines.
+      (walk-metadata [locals name]
+        (some->> (dissoc (meta name) :tag :line :column :end-line :end-column :file :source)
+                 (walk locals)))
       (walk-call [locals [head & args :as form]]
         (let [n (name head)
               local? (and (nil? (namespace head)) (contains? locals n))
@@ -394,6 +403,13 @@
           (when-not (or local? (syntax-quote-functions head)) (use! head))
           (cond
             local? (walk-all locals args)
+            (#{"->" "some->" "doto"} n)
+            (do (walk locals target) (run! #(walk-step locals %) more))
+            (= "cond->" n)
+            (do (walk locals target)
+                (doseq [[test step] (partition-all 2 more)]
+                  (walk locals test)
+                  (walk-step locals step)))
             (= "quote" n) (walk-data target)
             (= "var" n) (when (symbol? target) (use! target))
             (#{"fn" "fn*"} n)
@@ -427,12 +443,14 @@
             (#{"extend-type" "extend-protocol"} n) (walk-methods locals args)
             (#{"defrecord" "deftype"} n)
             (walk-methods (bind locals (first more)) (rest more))
-            (#{"def" "defonce"} n) (walk-all locals more)
+            (#{"def" "defonce"} n)
+            (do (walk-metadata locals target) (walk-all locals more))
             (= "defmethod" n)
             (do (walk locals target)
                 (walk locals (first more))
                 (walk-function locals (cond-> (rest more) (symbol? (second more)) rest)))
-            (and (defining? n) (symbol? target)) (walk-function locals more)
+            (and (defining? n) (symbol? target))
+            (do (walk-metadata locals target) (walk-function locals more))
             :else (walk-all locals args))))
       (walk [locals form]
         (cond

@@ -49,6 +49,9 @@
     "'(a/f map lib.x/g)" #{"lib.a/f" "lib.x/g"}
     "#'own" #{"app.core/own"}
     "`(one ~b/g own x#)" #{"lib.a/one" "lib.b/g" "app.core/own"}
+    ;; In the metadata of a defined name
+    "(defn ^{:cost one :own/cost 1} own [x] x)" #{"clojure.core/defn" "lib.a/one"}
+    "(def ^{:tag String :cost b/g} own 1)" #{"lib.b/g"}
     "unknown" #{}))
 
 (deftest local-names-are-left-out
@@ -69,6 +72,10 @@
     "(defrecord R [one] a/P (own [this deux] (deux one b/g)))"
     #{"clojure.core/defrecord" "lib.a/P" "lib.b/g"}
     "(defmethod one :k [own] (deux own))" #{"clojure.core/defmethod" "lib.a/one" "lib.a/two"}
+    ;; What is threaded comes first in each step.
+    "(cond-> x own (as-> deux (one deux)))" #{"clojure.core/cond->" "clojure.core/as->" "app.core/own" "lib.a/one"}
+    "(-> x (as-> own (one own)) (as-> [own] (own)))" #{"clojure.core/->" "clojure.core/as->" "lib.a/one"}
+    "(some-> x (case one 1 (own)))" #{"clojure.core/some->" "clojure.core/case" "app.core/own"}
     ;; Macros nobody told us about
     "(a/when-let [one 1] one)" #{"lib.a/when-let"}
     "(a/go-loop [one 1] (recur one))" #{"lib.a/go-loop"}
