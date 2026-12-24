@@ -1130,18 +1130,20 @@
     {:index index-after :work work-after}))
 
 (defn- write-files!
-  "Write `[path entry]` pairs to the worktree in bounded batches."
+  "Write `[path entry]` pairs to the worktree in bounded batches. An entry has
+  `:bytes`, a `:mode`, and `:git` for `content/transact-content-batch!`."
   [conn files]
   (platform-async
    #?(:clj
       (doseq [batch (partition-all 256 files)]
         (content/transact-content-batch!
          conn
-         (mapv (fn [[path {:keys [bytes mode]}]]
+         (mapv (fn [[path {:keys [bytes mode git]}]]
                  (let [path (normalize-path path)
                        mode (or mode default-mode)]
                    {:value bytes
                     :base-id nil
+                    :git git
                     :tx-fn
                     (fn [id]
                       [[:db.fn/call write-work-tx path id (long (bytes/length bytes)) (long mode)]])}))

@@ -1,13 +1,21 @@
 (ns geschichte.git-checkout-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.core.async :as async]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
             [datahike.api :as d]
+            [geschichte.budget :as budget]
+            [geschichte.content :as content]
             [geschichte.git.client :as client]
             [geschichte.git.checkout :as checkout]
             [geschichte.git.object :as object]
             [geschichte.git.pack :as pack]
             [geschichte.git.project :as project]
             [geschichte.git.store :as store]
-            [geschichte.repo :as repo]))
+            [geschichte.query :as query]
+            [geschichte.repo :as repo]
+            [geschichte.schema :as schema]
+            [geschichte.workspace :as workspace])
+  (:import [java.util Arrays]))
 
 (defn- config []
   {:store {:backend :memory :id (random-uuid)}
@@ -185,4 +193,88 @@
           (is (= 1 @reads))
           (is (= requested @calls))
           (is (= (set requested) (set (keys result)))))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(defn- commit-files
+  "A Git graph of one commit of `files`, from names to bytes."
+  [files]
+  (let [blobs (into {} (map (fn [[name payload]] [name [(object/object-id :blob payload) payload]])) files)]
+    (graph-for-root (object/tree-payload (mapv (fn [[name [oid]]] {:mode "100644" :name name :oid oid})
+                                               (sort-by key blobs)))
+                    (into {} (map (fn [[oid payload]] [oid {:type :blob :payload payload}])) (vals blobs)))))
+
+(defn- content [conn path]
+  (content/info conn (get-in (repo/worktree conn) [path :content])))
+
+(deftest checked-out-files-stay-in-their-pack
+  (let [cfg (config)
+        text (str/join (map #(str "line " % "\n") (range 100)))
+        binary (byte-array (map unchecked-byte (range -128 128)))
+        large (byte-array (* 5 1024 1024) (byte 7))]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)
+          graph (commit-files {"a.txt" (utf8 text) "b.bin" binary "empty" (byte-array 0) "large" large})]
+      (try
+        (repo/init! conn)
+        (store/persist-graph! conn graph)
+        (checkout/materialize! conn (:oid graph))
+        (is (= {"a.txt" :git "b.bin" :git "empty" :git "large" :chunks}
+               (into {} (map #(vector % (:geschichte.content/kind (content conn %)))) ["a.txt" "b.bin" "empty" "large"])))
+        (is (nil? (:geschichte.content/payload (content conn "a.txt"))))
+        (is (= text (String. ^bytes (repo/read conn "a.txt") "UTF-8")))
+        (is (Arrays/equals binary ^bytes (repo/read conn "b.bin")))
+        (is (zero? (alength ^bytes (repo/read conn "empty"))))
+        (is (Arrays/equals large ^bytes (repo/read conn "large")))
+        (is (:clean? (repo/status conn)))
+        (let [slice (atom nil)]
+          (content/consume-range-by-id! conn (:geschichte.content/id (content conn "a.txt")) 5 3 #(reset! slice (String. ^bytes %)))
+          (is (= (subs text 5 8) @slice)))
+        (is (= text (String. ^bytes (content/read-by-id conn (:geschichte.content/id (content conn "a.txt"))
+                                                        {:merge-budget (budget/create {:limits {:object-bytes 100000} :timeout-ms 10000})})
+                             "UTF-8")))
+        (is (thrown-with-msg? Exception #"resource bound"
+                              (content/read-by-id conn (:geschichte.content/id (content conn "a.txt"))
+                                                  {:merge-budget (budget/create {:limits {:object-bytes 10} :timeout-ms 10000})})))
+        ;; An edit is stored as a change of the file in the pack.
+        (repo/write! conn "a.txt" (utf8 (str text "one more\n")))
+        (is (= :line-delta (:geschichte.content/kind (content conn "a.txt"))))
+        (is (= (str text "one more\n") (String. ^bytes (repo/read conn "a.txt") "UTF-8")))
+        (async/<!! (d/gc-storage conn (java.util.Date.)))
+        (is (= (str text "one more\n") (String. ^bytes (repo/read conn "a.txt") "UTF-8")))
+        (is (Arrays/equals binary ^bytes (repo/read conn "b.bin")))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest contents-are-copied-on-request
+  (let [cfg (config)]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)
+          graph (commit-files {"a.txt" (utf8 "text")})]
+      (try
+        (repo/init! conn)
+        (store/persist-graph! conn graph)
+        (checkout/materialize! conn (:oid graph) {:copy-contents? true})
+        (is (= :full (:geschichte.content/kind (content conn "a.txt"))))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest publishing-brings-the-packs-of-its-files
+  (let [cfg (config)]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (try
+        (repo/init! conn)
+        ;; A repository from before contents could be in packs
+        (d/transact conn (mapv (fn [{:db/keys [ident]}] [:db/retractEntity ident]) schema/git-content))
+        (workspace/fork! conn "worker")
+        (let [worker (d/connect (assoc cfg :branch (workspace/branch-key "worker")))
+              graph (commit-files {"a.txt" (utf8 "from Git")})]
+          (try
+            (store/persist-graph! worker graph)
+            (checkout/materialize! worker (:oid graph) {:ref "refs/heads/main" :force? true})
+            (is (empty? (query/git-packs @conn)))
+            (workspace/publish! conn worker)
+            (finally (d/release worker))))
+        (workspace/remove! conn "worker")
+        (is (= 1 (count (query/git-packs @conn))))
+        (is (= "from Git" (String. ^bytes (repo/read conn "a.txt") "UTF-8")))
+        (is (= :git (:geschichte.content/kind (content conn "a.txt"))))
         (finally (d/release conn) (d/delete-database cfg))))))

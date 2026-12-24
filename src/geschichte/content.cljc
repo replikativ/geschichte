@@ -12,11 +12,13 @@
             [geschichte.merge.delta :as merge-delta]
             [geschichte.chunk :as chunk]
             [geschichte.diff :as diff]
+            [geschichte.schema :as schema]
             [geschichte.store.blob :as payload]
             [is.simm.partial-cps.async :refer [await]]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
-            #?@(:clj [[hasch.platform :as hasch-platform]]))
+            #?@(:clj [[geschichte.git.store :as git-store]
+                      [hasch.platform :as hasch-platform]]))
   #?(:cljs (:require-macros [geschichte.macros :refer [async+sync]]
                             [is.simm.partial-cps.async :refer [async]]))
   #?(:clj (:require [geschichte.macros :refer [async+sync]]
@@ -40,31 +42,35 @@
   "Consumer return value that stops `consume-by-id!` after the current chunk."
   ::stop-consumption)
 
+(def ^:private content-pattern
+  [:db/id :geschichte.content/id
+   :geschichte.content/kind :geschichte.content/payload
+   :geschichte.content/depth :geschichte.content/size
+   :geschichte.content/chunking-algorithm
+   :geschichte.content/chunking-version
+   :geschichte.content/chunk-min-size
+   :geschichte.content/chunk-size
+   :geschichte.content/chunk-max-size
+   {:geschichte.content/chunks
+    [:geschichte.chunk/index :geschichte.chunk/offset
+     :geschichte.chunk/payload
+     :geschichte.chunk/size]}
+   {:geschichte.content/base [:geschichte.content/id]}])
+
 (defn- content-entity
   ([db id] (content-entity db id nil))
   ([db id opts]
-   (query/view '[:find (pull ?e [:db/id :geschichte.content/id
-                                 :geschichte.content/kind :geschichte.content/payload
-                                 :geschichte.content/depth :geschichte.content/size
-                                 :geschichte.content/chunking-algorithm
-                                 :geschichte.content/chunking-version
-                                 :geschichte.content/chunk-min-size
-                                 :geschichte.content/chunk-size
-                                 :geschichte.content/chunk-max-size
-                                 {:geschichte.content/chunks
-                                  [:geschichte.chunk/index :geschichte.chunk/offset
-                                   :geschichte.chunk/payload
-                                   :geschichte.chunk/size]}
-                                 {:geschichte.content/base [:geschichte.content/id]}]) .
-                 :in $ ?id
+   (query/view '[:find (pull ?e pattern) .
+                 :in $ ?id pattern
                  :where [?e :geschichte.content/id ?id]]
-               [db id] opts)))
+               [db id (query/with-git-content db content-pattern)] opts)))
 
 (defn- bounded-content-entity [db id operation]
-  (when-let [entity (d/pull db [:db/id :geschichte.content/id
-                                :geschichte.content/kind :geschichte.content/payload
-                                :geschichte.content/depth :geschichte.content/size
-                                {:geschichte.content/base [:geschichte.content/id]}]
+  (when-let [entity (d/pull db (query/with-git-content
+                                 db [:db/id :geschichte.content/id
+                                     :geschichte.content/kind :geschichte.content/payload
+                                     :geschichte.content/depth :geschichte.content/size
+                                     {:geschichte.content/base [:geschichte.content/id]}])
                             [:geschichte.content/id id])]
     (let [chunks
           (reduce (fn [out datom]
@@ -128,6 +134,16 @@
     (str (str/join "\n" target-lines)
          (when final-newline? "\n"))))
 
+(defn- git-blob
+  "The bytes of content that is a blob in a Git pack."
+  [conn {:geschichte.content/keys [id git-oid git-pack]} opts]
+  #?(:clj (or (git-store/read-packed (or (some-> (:read-db opts) atom) conn)
+                                     (:geschichte.git.pack/id git-pack) git-oid
+                                     {:import-budget (:merge-budget opts)})
+              (throw (ex-info "Missing Git object of content" {:content id :oid git-oid})))
+     :cljs (throw (ex-info "This content is in a Git pack, which only the JVM can read; check it out there with :copy-contents? true"
+                           {:type ::git-pack :content id :oid git-oid :pack git-pack}))))
+
 (declare read-by-id)
 
 (defn- decode [conn entity opts]
@@ -137,6 +153,9 @@
                      (when-let [payload-id (:geschichte.content/payload entity)]
                        (await (payload/get-bytes conn payload-id opts)))]
                  (case (:geschichte.content/kind entity)
+                   :git (let [value (git-blob conn entity opts)]
+                          (budget/charge! (:merge-budget opts) :content-decoded-bytes (bytes/length value))
+                          value)
                    :full (do (budget/charge! (:merge-budget opts) :content-decoded-bytes (bytes/length stored)) stored)
                    :chunks
                    (loop [remaining (seq (ordered-chunks entity))
@@ -278,7 +297,7 @@
    Chunked content fetches only overlapping payloads, validating the entire
    manifest and each selected chunk's hash/size. It does not recompute the
    complete logical content hash; the DB manifest is the trusted index.
-   Full/delta content reconstructs and verifies the whole value before slicing,
+   Other content reconstructs and verifies the whole value before slicing,
    which can be large for historical or custom-threshold representations.
 
    Uses one immutable DB snapshot. Empty ranges validate metadata but fetch no
@@ -302,7 +321,7 @@
                             (throw (ex-info "Logical content range is outside the file"
                                             {:content id :offset offset :length length :size size})))
                         kind (:geschichte.content/kind entity)
-                        _ (when-not (#{:chunks :full :line-delta} kind)
+                        _ (when-not (#{:chunks :full :line-delta :git} kind)
                             (throw (ex-info "Unknown content representation" {:content id :kind kind})))
                         chunks (when (= :chunks kind) (range-chunks entity size))
                         end (+ offset length)]
@@ -462,11 +481,26 @@
            opts))))))
 
 #?(:clj
+   (defn- git-representation
+     "How to refer to a value that is the Git object `oid` of `pack`, or nil if
+     the pack isn't published in `db`."
+     [db {:keys [oid pack]}]
+     (when (and oid (:db/id (d/entity db [:geschichte.git.pack/id pack])))
+       {:geschichte.content/kind :git
+        :geschichte.content/git-oid oid
+        :geschichte.content/git-pack [:geschichte.git.pack/id pack]
+        :geschichte.content/depth 0})))
+
+#?(:clj
    (defn transact-content-batch!
      "Ensure multiple logical byte values exist and publish all metadata in one
      Datahike transaction. Each item is `{:value bytes :base-id uuid :tx-fn f}`;
      `tx-fn` receives its content UUID. Blob writes remain protected by one
      store-ref GC guard until the combined transaction commits.
+
+     An item whose value is a blob in a stored Git pack says so with
+     `:git {:oid oid :pack pack-id}`. It is then not stored again, unless it is
+     large enough for chunks, which can be read by range.
 
      This JVM bulk boundary is intended for imports and checkouts. The portable
      single-content API remains the reference path for asynchronous CLJS hosts."
@@ -482,7 +516,7 @@
             (let [{:keys [entities publications ids]}
                   (reduce
                    (fn [{:keys [prepared] :as result}
-                        {:keys [value base-id tx-fn]}]
+                        {:keys [value base-id tx-fn git]}]
                      (let [id (blob/blob-id value)
                            known? (or (contains? prepared id)
                                       (content-entity @conn id))
@@ -498,8 +532,10 @@
                                    chunks (when chunked?
                                             (store-byte-chunks!
                                              conn value compiled opts))
+                                   git-content (when-not chunked?
+                                                 (git-representation @conn git))
                                    representation
-                                   (when-not chunked?
+                                   (when-not (or chunked? git-content)
                                      (choose-representation
                                       conn value base-id opts))
                                    {kind :kind stored-value :bytes
@@ -508,13 +544,19 @@
                                                 (payload/put!
                                                  conn stored-value opts))
                                    entity
-                                   (if chunked?
+                                   (cond
+                                     chunked?
                                      (merge
                                       {:geschichte.content/id id
                                        :geschichte.content/depth 0
                                        :geschichte.content/size
                                        (long logical-size)}
                                       (chunk-metadata compiled chunks))
+                                     git-content
+                                     (assoc git-content
+                                            :geschichte.content/id id
+                                            :geschichte.content/size (long logical-size))
+                                     :else
                                      (cond->
                                       {:geschichte.content/id id
                                        :geschichte.content/kind kind
@@ -533,7 +575,11 @@
                          entity (update :entities conj entity))))
                    {:prepared {} :entities [] :publications [] :ids []}
                    items)
-                  tx-data (into entities publications)]
+                  tx-data (-> (if (some :geschichte.content/git-oid entities)
+                                (schema/missing-git-content (d/schema @conn))
+                                [])
+                              (into entities)
+                              (into publications))]
               (when (seq tx-data) (d/transact conn tx-data))
               ids)
             (finally (guard/done! sid token))))))))

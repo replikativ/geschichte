@@ -10,14 +10,17 @@
             [geschichte.workspace :as workspace])
   (:import [java.util Arrays Date UUID]))
 
-(defn- stored-object [object-store oid expected-type opts]
+(defn- stored-metadata [object-store oid expected-type opts]
   (let [metadata (or (store/read-object object-store oid opts)
                      (throw (ex-info "Missing imported Git object" {:oid oid})))
         type (:geschichte.git.object/type metadata)]
     (when-not (= expected-type type)
       (throw (ex-info "Unexpected imported Git object type"
                       {:oid oid :expected expected-type :actual type})))
-    (:payload metadata)))
+    metadata))
+
+(defn- stored-object [object-store oid expected-type opts]
+  (:payload (stored-metadata object-store oid expected-type opts)))
 
 (defn- mode-long [mode]
   (Long/parseLong mode 8))
@@ -45,9 +48,11 @@
       ("40000" "040000") (tree-files object-store path oid object-format opts (inc depth))
       "160000" (throw (ex-info "Gitlinks require submodule policy" {:path path :oid oid}))
       (let [_ (budget/charge! (:import-budget opts) :checkout-files 1)
-            bytes (stored-object object-store oid :blob opts)]
+            {bytes :payload pack :geschichte.git.object/pack} (stored-metadata object-store oid :blob opts)]
         (budget/charge! (:import-budget opts) :checkout-bytes (alength ^bytes bytes))
-        [[path {:bytes bytes :mode (mode-long mode)}]]))))
+        [[path (cond-> {:bytes bytes :mode (mode-long mode)}
+                 (not (:copy-contents? opts))
+                 (assoc :git {:oid oid :pack (:geschichte.git.pack/id pack)}))]]))))
 
 (defn- tree-files
   ([object-store tree-oid object-format opts]
@@ -206,6 +211,9 @@
   "Materialize one imported Git commit and switch a Geschichte logical ref to it.
   Ancestors become lightweight commit metadata; their files are loaded when
   they are first read, see `load-files!`.
+
+  Files stay in the Git pack they came in, except for large ones. ClojureScript
+  can't read packs: use `:copy-contents? true` for files it will read.
 
   With `:from-head? true`, for private workspaces, only the files that differ
   from the current commit are written. Uncommitted changes to tracked files are

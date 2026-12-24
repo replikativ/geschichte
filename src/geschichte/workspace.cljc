@@ -263,7 +263,7 @@
      :geschichte.chunk/payload :geschichte.chunk/size]}])
 
 (defn- content-entity [db id]
-  (d/pull db content-pattern [:geschichte.content/id id]))
+  (d/pull db (query/with-git-content db content-pattern) [:geschichte.content/id id]))
 
 (defn- content-closure [db ids]
   (loop [pending (vec ids), seen #{}, result []]
@@ -283,6 +283,7 @@
 (defn- content-tx [entity]
   (let [base-id (get-in entity [:geschichte.content/base
                                 :geschichte.content/id])
+        pack-id (get-in entity [:geschichte.content/git-pack :geschichte.git.pack/id])
         chunks (mapv #(select-keys % [:geschichte.chunk/index
                                       :geschichte.chunk/offset
                                       :geschichte.chunk/payload
@@ -298,10 +299,24 @@
                           :geschichte.content/chunking-version
                           :geschichte.content/chunk-min-size
                           :geschichte.content/chunk-size
-                          :geschichte.content/chunk-max-size])
+                          :geschichte.content/chunk-max-size
+                          :geschichte.content/git-oid])
+      pack-id (assoc :geschichte.content/git-pack [:geschichte.git.pack/id pack-id])
       base-id (assoc :geschichte.content/base
                      [:geschichte.content/id base-id])
       (seq chunks) (assoc :geschichte.content/chunks chunks))))
+
+(defn- missing-packs
+  "The Git packs of `source` that `target` lacks, to be transacted. All of them,
+  as an object may be stored as a delta of one in another pack, and oldest first,
+  as `geschichte.git.store` reads them."
+  [source target]
+  (let [packs #(d/q '[:find ?id ?e :where [?e :geschichte.git.pack/id ?id]] %)
+        known (into #{} (map first) (packs target))]
+    (into []
+          (comp (clojure.core/remove (comp known first))
+                (map (fn [[_ eid]] (d/pull source query/git-pack-pattern eid))))
+          (sort-by second (packs source)))))
 
 (defn- transfer-data [content-source target commits tip tree]
   (let [reachable (reachable-ids commits tip)
@@ -321,7 +336,8 @@
                             (clojure.core/remove
                              #(contains? target-content
                                          (:geschichte.content/id %)))
-                            vec)]
+                            vec)
+        git-content? (some :geschichte.content/git-oid copied-content)]
     {:reachable reachable
      :copied-commits copied-commits
      :copied-content copied-content
@@ -333,6 +349,9 @@
                         (:geschichte.commit/first-parent %))
                    copied-commits)
          (schema/missing-commit-identity (d/schema target)))
+       (when git-content?
+         (concat (schema/missing-git-content (d/schema target))
+                 (missing-packs content-source target)))
        ;; Establish identities before any base/parent lookup refs resolve.
        (map (fn [entity]
               {:geschichte.content/id (:geschichte.content/id entity)})
