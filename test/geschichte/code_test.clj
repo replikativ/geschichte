@@ -183,3 +183,27 @@
                 (is (= [["a.clj" 4 "g"] ["b.clj" 2 "h"]]
                        (places (code/uses theirs "app.a/f" {:ref "refs/heads/topic"})))))
               (is (= ["one"] (messages @theirs "app.a/f"))))))))))
+
+(deftest files-are-read-ahead
+  (let [asked (atom []) threads (atom #{})
+        text (fn [i] (str "(ns a)\n(def x " i ")"))
+        slow {:name :clojure :version 1 :extensions #{"clj"}
+              :read (fn [path payload]
+                      (swap! threads conj (Thread/currentThread))
+                      (swap! asked conj (String. ^bytes payload "UTF-8"))
+                      (Thread/sleep (long (rand-int 5)))
+                      ((:read code/clojure) path payload))}]
+    (with-repository
+      (fn [conn]
+        (doseq [i (range 40)] (commit! conn (str i) {"a.clj" [(text i)]}))
+        (is (= 40 (:commits (code/index! conn {:readers [slow]}))))
+        (is (= (map text (range 40)) (sort-by #(parse-long (re-find #"\d+" %)) @asked)) "each once")
+        (is (or (< 1 (count @threads)) (= 1 (.availableProcessors (Runtime/getRuntime)))))
+        (is (= (map str (range 40)) (map :message (code/history @conn "a/x"))) "in the order of the commits")
+        (testing "and what a reader throws is what the index does"
+          (commit! conn "bad" {"a.clj" [(text 41)]})
+          (is (thrown? OutOfMemoryError
+                       (code/index! conn {:readers [(assoc slow :read (fn [_ _] (throw (OutOfMemoryError. "test"))))]})))
+          (is (= 1 (:commits (code/index! conn {:readers [slow]})))))
+        (doseq [^Thread thread @threads] (.join thread 5000))
+        (is (not-any? #(.isAlive ^Thread %) @threads) "The threads end with the index")))))
