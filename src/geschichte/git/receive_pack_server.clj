@@ -419,6 +419,15 @@
              results (into {} (map (juxt :ref identity)) (execute! object-store order atomic?))]
          {:updates (mapv (comp results :ref) checked)})))))
 
+(defn- tell!
+  "Tell the host what was pushed. What it makes of it cannot fail the push."
+  [on-push updates push-options]
+  (when-let [made (seq (remove :error updates))]
+    (try (on-push (cond-> {:updates (vec made)} (seq push-options) (assoc :push-options push-options)))
+         (catch Throwable error
+           (let [thread (Thread/currentThread)]
+             (.uncaughtException (.getUncaughtExceptionHandler thread) thread error))))))
+
 (defn receive!
   "Carry out the push that `input` holds, and return the bytes to answer with.
 
@@ -429,8 +438,10 @@
   `true` allows it; a string is the reason given to the client.
   `:max-pack-bytes` limits the size of the pack. `:on-received` is called once
   all of `input` has been read, if there is a pack in it, and if the client
-  understands `pkt-line/keep-alive`."
-  ^bytes [object-store input authorize opts]
+  understands `pkt-line/keep-alive`. `:on-push` is called with the `:updates`
+  that were made and the `:push-options`, after them and before the client hears of
+  it: it should not take long."
+  ^bytes [object-store input authorize {:keys [on-push] :as opts}]
   (let [{:keys [updates capabilities push-options shallow?]} (read-commands! input)]
     (if (empty? updates)
       (byte-array 0)
@@ -440,4 +451,5 @@
                                                       :pack input :shallow? shallow?
                                                       :atomic? (contains? capabilities "atomic")
                                                       :authorize #(authorize (cond-> % (seq push-options) (assoc :push-options push-options)))))]
+        (when on-push (tell! on-push updates push-options))
         (report capabilities unpack-error updates)))))

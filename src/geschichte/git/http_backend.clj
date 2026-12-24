@@ -172,7 +172,7 @@
 (defn- received
   "The response body to a push. When a large one keeps us busy after it has been
   read, the response begins before the outcome is known."
-  ^InputStream [object-store {:keys [authorize-push] :as opts} request]
+  ^InputStream [object-store {:keys [authorize-push on-push] :as opts} request]
   (let [read? (promise)
         outcome (promise)
         receive! (bound-fn []
@@ -181,7 +181,8 @@
                               {:report (receive-pack/receive!
                                         object-store (request-input request)
                                         #(authorize-push (assoc % :request request))
-                                        (assoc opts :on-received #(deliver read? true)))}
+                                        (cond-> (assoc opts :on-received #(deliver read? true))
+                                          on-push (assoc :on-push #(on-push (assoc % :request request)))))}
                               (catch Throwable error {:error error})))
                    (deliver read? true))
         result! (fn [{:keys [report error]}] (if error (throw error) report))]
@@ -230,7 +231,9 @@
   ref update, before anything is stored, with a map of the Ring `:request`, the
   `:ref`, `:kind` (`:create`, `:update` or `:delete`), `:old` and `:new` OIDs
   and `:fast-forward?`. Only the result `true` allows the update; a string is
-  the reason given to the client. `:max-pack-bytes` limits a push."
+  the reason given to the client. `:max-pack-bytes` limits a push. `:on-push`
+  is called after a push with the `:request`, the `:updates` that were made and the
+  `:push-options`, for example to build something. The client waits for it."
   ([object-store] (handler object-store nil))
   ([object-store {:keys [authorize-push] :as opts}]
    (fn [{:keys [uri request-method] :as request}]

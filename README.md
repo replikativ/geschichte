@@ -157,6 +157,7 @@ Deeper: [Architecture](doc/architecture.md) (the two branch systems),
 - [Muschel and dvergr integration](doc/integration.md)
 - [Architecture](doc/architecture.md)
 - [Git compatibility matrix](doc/git-compatibility.md)
+- [Serving repositories](doc/server.md)
 - [Performance](doc/performance.md)
 - [Native image](doc/native-image.md)
 - [Prior art and positioning](doc/prior-art.md)

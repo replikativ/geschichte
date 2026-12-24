@@ -1,0 +1,102 @@
+# Serving repositories
+
+`geschichte.server` makes repositories available at one address, to every Git
+client and to programs that ask about their history and code. It comes as a
+server of its own for a directory of repositories, and as a Ring handler for
+applications with their own accounts.
+
+Experimental: names and answers may still change.
+
+## A server of its own
+
+From a checkout of Geschichte:
+
+```console
+$ clojure -M:server --dir /srv/geschichte --token ada
+2mXn…                                     # ada's token, shown only once
+$ clojure -M:server --dir /srv/geschichte --port 8080
+Serving /srv/geschichte at http://127.0.0.1:8080/
+```
+
+Any Git client can use it. Git asks for a user name and a password, which is the
+token, and `git config credential.helper` decides where it is kept:
+
+```console
+$ git remote add origin http://127.0.0.1:8080/ada/notes.git
+$ git push origin main                    # makes the repository
+```
+
+A user may write to the repositories below their own name. More is said in
+`users.edn` in the directory, which can be changed while the server runs:
+
+```clojure
+{"ada" {:token "9f86d0…" :write ["team"]}               ; also team, team/site, …
+ "bob" {:token "2c26b4…" :read ["ada/notes" "team"]}}   ; all may be read if not said
+```
+
+It has only the hashes of the tokens. With `--public` everyone may read
+everything without an account. `--no-index` leaves out the questions about code.
+
+The server speaks plain HTTP and listens only to its own machine. Put a proxy
+with TLS in front of it before you give it another `--host`, as tokens can
+otherwise be read on the way. It must be the only process that writes to the
+repositories in its directory, so do not use `ges` in them while it runs.
+
+A repository made by a push has no checkout (`core.bare`). One that `ges init`
+made in the directory is served, too, but the branch checked out there cannot be
+pushed to.
+
+## Questions
+
+Below `/-/` of a repository are answers in JSON, or in EDN with
+`Accept: application/edn`:
+
+| question | parameters | answer |
+|---|---|---|
+| `refs` | | branches and tags, and the current branch as `head` |
+| `commits` | `rev`, `n` | the latest commits, 30 if not said |
+| `tree` | `rev`, `path` | what is in a directory |
+| `file` | `rev`, `path` | the bytes of a file |
+| `diff` | `from`, `to`, `path`, `patch` | what changed between two commits, or since the parent of `to`: for each file its `patch`, and as `code` the definitions that changed and what they affect |
+| `definitions` | `name`, `ref` | where a name is defined |
+| `uses` | `name`, `ref` | what refers to it |
+| `history` | `name`, `ref` | the commits that changed its definition |
+
+```console
+$ curl -H "Authorization: Bearer $TOKEN" \
+    'http://127.0.0.1:8080/ada/datahike/-/uses?name=datahike.versioning/branch!'
+[{"path":"src/datahike/api/impl.cljc","line":400,"kind":"defn","name":"branch!", …
+```
+
+A revision is an object ID or the name of a branch or tag. The last three use the
+index of [`geschichte.code`](code-search.md), for Clojure and what lesart reads:
+Python, TypeScript, Go, Java, Rust, Office documents and Markdown, and PDF files
+if `org.apache.pdfbox/pdfbox` is there, too (the `:pdf` alias). The current branch is indexed after
+each push, another one when it is first asked about. Until a new repository is
+indexed, which takes a minute or two for thousands of commits, the answer is 503
+with `Retry-After`.
+
+## In an application
+
+```clojure
+(require '[geschichte.server :as server])
+
+(server/handler
+ {:open      (fn [name] (object-store-of name))      ; or nil
+  :principal (fn [request] (user-of (server/credentials request)))
+  :may?      (fn [{:keys [principal repository op]}] …)   ; :read or :write
+  :may-update? (fn [{:keys [principal repository ref kind fast-forward? push-options]}]
+                 (or (not= ref "refs/heads/main") fast-forward? "main cannot be rewritten"))
+  :on-push   (fn [{:keys [principal repository updates push-options]}] …)
+  :prefix    "/git"})
+```
+
+The handler takes Ring maps without depending on Ring. Request bodies have to
+reach it as a stream: a middleware that reads them into memory would do so with
+whole packs. The same goes for the bodies it returns, which the web server has to
+close. See the docstring for all options, and [Accepting
+pushes](clojure-api.md#accepting-pushes) for a handler of a single repository.
+
+Whoever may read a repository may read every object in it, also those that no
+branch leads to any more. Who may not read one gets the same answer as for one
+that does not exist.
