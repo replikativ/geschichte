@@ -28,7 +28,22 @@ $ ges code uses :geschichte.commit/git-oid     # who reads or writes an attribut
 $ ges code uses datahike.gc                    # who requires a namespace
 $ ges code definitions datahike.versioning/branch!
 $ ges code history datahike.versioning/branch!
+$ ges code impact datahike.versioning/branch!  # also what uses its users, and so on
+$ ges code impact --tests datahike.db/with     # only tests, the nearest first
+$ ges code unused                              # private, and nothing refers to it
+src/datahike/query/plan.cljc:1002: (defn- build-entity-groups ; unused since 2ad28fdbe7 2026-05-12 fix(query/planner): …
+$ ges code changed v0.8.2000 src               # definitions, not lines
+M src/datahike/api/impl.cljc:89: datahike.api.impl/create-database
+A src/datahike/api/impl.cljc:431: datahike.api.impl/fast-forward!
+...
 ```
+
+`impact` prints the distance in front: 1 for what uses the name itself. It does
+not see calls that go through a protocol. `unused` is for Clojure; with `--all` it
+also lists public definitions, which others may use from outside, or a macro. It
+says so when only tests use one. `changed` takes a revision or a range like
+`v1..v2`, and says what was added (`A`), edited (`M`), moved to another file (`R`)
+or removed (`D`).
 
 The native `ges` also reads Python, TypeScript, Go, Java, Rust, Markdown and Office
 files, by the names of `geschichte.code.lesart` below:
@@ -60,6 +75,9 @@ find nothing.
 ;; => [{:path "src/datahike/api/impl.cljc" :line 400 :kind :defn :name "branch!"
 ;;      :ns "datahike.api.impl" :defines ["datahike.api.impl/branch!"] :text "(defn …"} …]
 (code/definitions conn "datahike.versioning/branch!")
+(code/impact conn "datahike.versioning/branch!")   ; the same with :distance
+(code/unused conn)                                 ; the same with :since, a commit
+(code/changed conn "2181eb4…" "ebbd623…")          ; :change, :before and :after
 (code/history @conn "datahike.versioning/branch!")
 ;; => [{:commit "ebbd623…" :time … :author … :message … :path … :before nil :after "(defn …"} …]
 ```
@@ -69,7 +87,7 @@ reads only commits it has not seen. Call it after each commit or push, for
 instance from the server that receives the pushes: the files need not be checked
 out. Nothing is loaded or evaluated.
 
-It adds about 57 MB and takes a minute for the 2,050 commits of Datahike, 1 MB
+It adds about 145 MB and takes a minute for the 2,050 commits of Datahike, 1 MB
 and 4 seconds for Geschichte's own.
 
 ## What is stored

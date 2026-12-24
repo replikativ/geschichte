@@ -70,6 +70,9 @@ test "$("$ges" -C "$local_clone" log -1 --format=%s)" = "native-import"
 test "$("$ges" -C "$local_clone" show HEAD~1:native.txt)" = "earlier"
 test "$("$ges" -C "$local_clone" code uses smoke/used | cut -d: -f1,2)" = "smoke.clj:3"
 test "$("$ges" -C "$local_clone" code uses clojure.core/map | cut -d: -f1,2)" = "smoke.clj:3"
+test "$("$ges" -C "$local_clone" code impact smoke/used | cut -d: -f1,2)" = "1 smoke.clj:3"
+test "$("$ges" -C "$local_clone" code unused --all)" = 'smoke.clj:3: (defn user [] (used) (map inc `[~used])) ; never used'
+test "$("$ges" -C "$local_clone" code changed HEAD~1 | tr '\n' ' ')" = "A smoke.clj:1: smoke A smoke.clj:2: smoke/used A smoke.clj:3: smoke/user "
 
 # Other languages and documents. Each of these readers is tried, since what works
 # on the JVM may still miss something in the image.
