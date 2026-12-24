@@ -286,21 +286,25 @@
         (is (= 4 (:commits (code/index! conn {:readers [code/clojure loud]}))))
         (is (= ["0.19!" "0.21!"] (map :after (take 2 (code/history @conn "b.xlsx#Assumptions!B1")))))
         (is (= "0.21!" (:text (first (code/definitions conn "c.xlsx#Assumptions!B1")))))
-        (is (= #{"clojure/1" "office/0"} (into #{} (map second) (:readers (index @conn)))))))))
+        (is (= #{(str "clojure/" (:version code/clojure)) "office/0"} (into #{} (map second) (:readers (index @conn)))))))))
 
 (deftest an-index-from-before-readers
   (with-repository
     (fn [conn]
-      (commit! conn "one" {"a.clj" (clj "(def x 1)")})
-      (code/index! conn)
-      (d/transact conn (concat (for [{:keys [e a v]} (mapcat #(d/datoms @conn :aevt %) [:code.commit/readers :code.ref/readers :code.file/reader])]
-                                 [:db/retract e a v])
-                               [[:db/add [:geschichte.commit/id (:geschichte.commit/id (repo/head-commit conn))] :code.commit/indexed true]]))
-      (is (= 0 (:commits (code/index! conn))))
-      (is (= 1 (count (code/definitions conn "a/x"))))
-      (commit! conn "two" {"a.clj" (clj "(def x 2)")})
-      (is (= 1 (:commits (code/index! conn))))
-      (is (= ["one" "two"] (map :message (code/history @conn "a/x")))))))
+      (let [first-version {:readers [(assoc code/clojure :version 1)]}]
+        (commit! conn "one" {"a.clj" (clj "(def x 1)")})
+        (code/index! conn first-version)
+        (d/transact conn (concat (for [{:keys [e a v]} (mapcat #(d/datoms @conn :aevt %) [:code.commit/readers :code.ref/readers :code.file/reader])]
+                                   [:db/retract e a v])
+                                 [[:db/add [:geschichte.commit/id (:geschichte.commit/id (repo/head-commit conn))] :code.commit/indexed true]]))
+        (is (= 0 (:commits (code/index! conn first-version))))
+        (is (= 1 (count (code/definitions conn "a/x" first-version))))
+        (commit! conn "two" {"a.clj" (clj "(def x 2)")})
+        (is (= 1 (:commits (code/index! conn first-version))))
+        (is (= ["one" "two"] (map :message (code/history @conn "a/x"))))
+        (testing "is read again by a later version"
+          (is (= 2 (:commits (code/index! conn))))
+          (is (= ["one" "two"] (map :message (code/history @conn "a/x")))))))))
 
 (defn- publish!
   "Commit with the index in one transaction."
