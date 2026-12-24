@@ -270,7 +270,7 @@
     (into {} (map (juxt :name identity)) (object/parse-tree (store/read-payload object-store tree)))
     {}))
 
-(defn- changed-files
+(defn changed-files
   "`{path [old-blob new-blob]}` of the files that differ between two trees and
   whose path is `wanted?`. Either tree may be nil."
   ([object-store wanted? old new] (changed-files object-store wanted? old new ""))

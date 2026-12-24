@@ -16,7 +16,9 @@
         org.clojure/core.async   {:mvn/version "1.6.681"}
         org.clojure/tools.cli    {:mvn/version "1.1.230"}
         ;; geschichte.code splits Clojure source into top-level forms
-        org.clojure/tools.reader {:mvn/version "1.5.2"}}
+        org.clojure/tools.reader {:mvn/version "1.5.2"}
+        ;; geschichte.server answers in JSON; Datahike needs it as well
+        metosin/jsonista         {:mvn/version "1.0.2"}}
 
  :aliases
  {:test {:extra-paths ["test"]
@@ -63,6 +65,10 @@
 
   :bench-memory {:extra-paths ["dev"]
                  :main-opts ["-m" "geschichte.bench-memory"]}
+
+  ;; Serve a directory of repositories: see doc/server.md
+  :server {:extra-deps {org.replikativ/lesart {:mvn/version "0.1.4"}}
+           :main-opts ["-m" "geschichte.server.standalone"]}
 
   :cli {:main-opts ["-m" "geschichte.cli"]}
 
