@@ -202,10 +202,28 @@
                 context more)))
     :else context))
 
+(defn- package-ns "The namespace that has its classes in `package`." [package]
+  (str/replace package "_" "-"))
+
+(defn- add-import
+  "Classes come from packages, but those of `deftype`, `defrecord` and
+  `defprotocol` from what is a namespace as well."
+  [context spec]
+  (let [spec (if (and (seq? spec) (= 'quote (first spec))) (second spec) spec)
+        [package & classes] (if (symbol? spec)
+                              (let [n (name spec) dot (.lastIndexOf n ".")]
+                                (when (pos? dot) [(subs n 0 dot) (subs n (inc dot))]))
+                              (when (sequential? spec) spec))]
+    (if (or (symbol? package) (string? package))
+      (reduce #(assoc-in %1 [:imports (name %2)] (package-ns (name package))) context
+              (filter #(or (symbol? %) (string? %)) classes))
+      context)))
+
 (defn- add-clause [context [kind & specs]]
   (case (when (keyword? kind) (name kind))
     ("require" "require-macros") (reduce #(add-spec %1 %2 nil) context specs)
     ("use" "use-macros") (reduce #(add-spec %1 %2 {:use? true}) context specs)
+    "import" (reduce add-import context specs)
     "refer-clojure"
     (let [{:keys [exclude only rename]} (as-map specs)]
       (cond-> (update context :excluded into (map name) (concat exclude (keys rename)))
@@ -216,7 +234,7 @@
     context))
 
 (def ^:private no-context
-  {:ns nil :aliases {} :refers {} :refer-all #{} :excluded #{} :requires #{}})
+  {:ns nil :aliases {} :refers {} :imports {} :refer-all #{} :excluded #{} :requires #{}})
 
 (defn- enter
   "The context after the top-level `form`."
@@ -232,7 +250,7 @@
         "in-ns" (if-let [target (as-> (unquoted target) target (when (symbol? target) target))]
                   (assoc context :ns (name target))
                   context)
-        ("require" "use" "refer-clojure")
+        ("require" "use" "import" "refer-clojure")
         (add-clause context (cons (keyword (name head)) (map unquoted args)))
         context))))
 
@@ -246,6 +264,11 @@
   (and head (str/starts-with? head "def") (not (str/starts-with? head "default"))
        (not (#{"defmethod" "deflate"} head))))
 
+(def ^:private definers
+  "What defines something also inside of a macro that is not known."
+  #{"def" "defn" "defn-" "defonce" "defmacro" "defmulti" "defprotocol" "defrecord" "deftype"
+    "deftest"})
+
 (defn- defined
   "The names `form` defines, without its namespace."
   [form]
@@ -256,14 +279,15 @@
       (and (defining? head) (symbol? target))
       (let [n (name target)]
         (concat
-         ;; A type is a class; what can be referred to as vars are its functions.
-         (when-not (#{"defrecord" "deftype" "deftype*" "defrecord*"} head) [n])
+         [n]
          (case head
            "defrecord" [(str "->" n) (str "map->" n)]
            "deftype" [(str "->" n)]
            ("defprotocol" "definterface" "defprotocol+")
            (keep head-name (drop 2 form))
-           nil))))))
+           nil)))
+      (and head (not (defining? head)) (not (#{"comment" "quote" "defmethod" "ns"} head)))
+      (mapcat #(when (definers (head-name %)) (defined %)) (rest form)))))
 
 (defn- declared [form]
   (if (= "declare" (head-name form))
@@ -273,11 +297,25 @@
 ;; ---------------------------------------------------------------------------
 ;; References
 
+(defn- resolve-class
+  "The `namespace/Name` of a type or protocol imported as the class `n` or
+  written out like one. A package is taken for a namespace if the file requires
+  it, which it does to have the class at all."
+  [{:keys [ns imports requires]} ^String n]
+  (let [dot (.lastIndexOf n ".")
+        [package n] (if (pos? dot)
+                      [(package-ns (subs n 0 dot)) (subs n (inc dot))]
+                      [(get imports n) n])]
+    (when (and package (or (= ns package) (contains? requires package)))
+      (str package "/" n))))
+
 (defn- resolve-name
   "The `namespace/name` that `symbol` refers to, or nil for names that are
-  unknown, not a var, or (as in Java interop) not Clojure's."
-  [{:keys [ns aliases refers refer-all excluded only own]} symbol]
+  unknown or (as in Java interop) not Clojure's."
+  [{:keys [ns aliases refers refer-all excluded only own] :as context} symbol]
   (let [n (name symbol)
+        ;; `(Name. 1)` makes one.
+        n (if (re-find #"[^.]\.$" n) (subs n 0 (dec (count n))) n)
         qualifier (namespace symbol)
         qualifier (when-not (= unqualified-name qualifier) qualifier)]
     (if qualifier
@@ -296,11 +334,13 @@
         (str "clojure.core/" n)
         (and (contains? refer-all "clojure.test") (contains? test-names n))
         (str "clojure.test/" n)
-        ;; Of several namespaces referred to as a whole, it could be any.
-        (and (re-matches #"[^A-Z.&%][^.]*" n) (not (special-symbol? symbol))
-             (not (str/includes? n "__")))
-        (let [candidates (disj refer-all "clojure.test")]
-          (when (= 1 (count candidates)) (str (first candidates) "/" n)))))))
+        :else
+        (or (resolve-class context n)
+            ;; Of several namespaces referred to as a whole, it could be any.
+            (when (and (re-matches #"[^A-Z.&%][^.]*" n) (not (special-symbol? symbol))
+                       (not (str/includes? n "__")))
+              (let [candidates (disj refer-all "clojure.test")]
+                (when (= 1 (count candidates)) (str (first candidates) "/" n)))))))))
 
 (def ^:private syntax-quote-functions
   "What the reader turns a syntax quote into calls of, written out in full."
@@ -322,6 +362,11 @@
     (letfn
      [(use! [symbol]
         (when-let [found (resolve-name context symbol)] (vswap! uses conj! found)))
+      ;; The type hint of a form
+      (tag! [form]
+        (when-let [tag (:tag (meta form))]
+          (when (and (symbol? tag) (re-find #"^([^.]+\.)*[A-Z][^.]*$" (name tag)))
+            (use! tag))))
       (keyword! [k]
         (when-let [qualifier (namespace k)]
           (vswap! keywords conj!
@@ -342,6 +387,7 @@
           (coll? form) (run! walk-data form)))
       ;; Returns `locals` with the names that `pattern` binds.
       (bind [locals pattern]
+        (tag! pattern)
         (cond
           (symbol? pattern) (conj locals (name pattern))
           (vector? pattern) (reduce bind locals (remove keyword? pattern))
@@ -394,6 +440,7 @@
                        step)))
       ;; The metadata of the name that a form defines.
       (walk-metadata [locals name]
+        (tag! name)
         (some->> (dissoc (meta name) :tag :line :column :end-line :end-column :file :source)
                  (walk locals)))
       (walk-call [locals [head & args :as form]]
@@ -453,6 +500,7 @@
             (do (walk-metadata locals target) (walk-function locals more))
             :else (walk-all locals args))))
       (walk [locals form]
+        (tag! form)
         (cond
           (symbol? form) (when (or (namespace form) (not (contains? locals (name form))))
                            (use! form))

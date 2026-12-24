@@ -121,7 +121,7 @@
              it had; it is `:gone` if it no longer is there, and `:broken` if
              something that it uses is not
     :undo    a function of such data, that returns that for the way back"
-  {:name :clojure :version 2 :extensions read/extensions
+  {:name :clojure :version 3 :extensions read/extensions
    :read (fn [path ^bytes payload] (read/file path (String. payload "UTF-8")))})
 
 (def ^:private default-max-bytes
