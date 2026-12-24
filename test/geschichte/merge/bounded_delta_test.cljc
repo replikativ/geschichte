@@ -16,35 +16,35 @@
 
 (deftest bounded-generated-delta-preserves-lines
   (is (= "α\r\n \t\r\n終\r\n"
-         (delta/decode (operation) "α\r\n \t\r\n終\r\n" (encoded [(equal-edit 0 3)])))
-      (is (= "[\\\"#_]\n"
-             (delta/decode (operation) "" (encoded [{:op :insert :a-start 0 :a-count 0
-                                                     :b-start 0 :b-count 1 :lines ["[\\\"#_]"]}])))))
+         (delta/decode (operation) "α\r\n \t\r\n終\r\n" (encoded [(equal-edit 0 3)]))))
+  (is (= "[\\\"#_]\n"
+         (delta/decode (operation) "" (encoded [{:op :insert :a-start 0 :a-count 0
+                                                 :b-start 0 :b-count 1 :lines ["[\\\"#_]"]}])))))
 
-  (deftest malformed-generated-data-is-refused
-    (doseq [stored ["#_ {} {}" "#foo {}" "{:edits ()}" "{} {}"
-                    "{:x [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
-                    (str "{:x " (apply str (repeat 129 "9")) "}")]]
-      (is (some? (refusal #(delta/decode (operation) "" stored)))))
-    (doseq [edits [[(assoc (equal-edit 0 1) :a-start -1)]
-                   [(equal-edit 0 2)]
-                   [(equal-edit 0 1) (equal-edit 0 1)]
-                   [{:op :insert :a-start 0 :a-count 0 :b-start 0 :b-count 1 :lines ["a\nb"]}]
-                   [(assoc (equal-edit 0 1) :unknown true)]]]
-      (is (= ::delta/invalid-delta (:type (refusal #(delta/decode (operation) "x\n" (encoded edits))))))))
+(deftest malformed-generated-data-is-refused
+  (doseq [stored ["#_ {} {}" "#foo {}" "{:edits ()}" "{} {}"
+                  "{:x [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+                  (str "{:x " (apply str (repeat 129 "9")) "}")]]
+    (is (some? (refusal #(delta/decode (operation) "" stored)))))
+  (doseq [edits [[(assoc (equal-edit 0 1) :a-start -1)]
+                 [(equal-edit 0 2)]
+                 [(equal-edit 0 1) (equal-edit 0 1)]
+                 [{:op :insert :a-start 0 :a-count 0 :b-start 0 :b-count 1 :lines ["a\nb"]}]
+                 [(assoc (equal-edit 0 1) :unknown true)]]]
+    (is (= ::delta/invalid-delta (:type (refusal #(delta/decode (operation) "x\n" (encoded edits))))))))
 
-  (deftest expansion-checks-before-output
-    (let [b (operation {:object-bytes 3})]
-      (is (= ::budget/exceeded
-             (:type (refusal #(delta/decode b "a long base line\n" (encoded [(equal-edit 0 1)]))))))
-      (is (nil? (get-in (budget/snapshot b) [:used :content-decoded-bytes]))))
-    (let [b (operation {:content-decoded-bytes 3})]
-      (is (= ::budget/exceeded
-             (:type (refusal #(delta/decode b "abcd\n" (encoded [(equal-edit 0 1)]))))))))
+(deftest expansion-checks-before-output
+  (let [b (operation {:object-bytes 3})]
+    (is (= ::budget/exceeded
+           (:type (refusal #(delta/decode b "a long base line\n" (encoded [(equal-edit 0 1)]))))))
+    (is (nil? (get-in (budget/snapshot b) [:used :content-decoded-bytes]))))
+  (let [b (operation {:content-decoded-bytes 3})]
+    (is (= ::budget/exceeded
+           (:type (refusal #(delta/decode b "abcd\n" (encoded [(equal-edit 0 1)]))))))))
 
-  (deftest text-accounting-checks-long-single-lines
-    (let [b (operation {:text-work 2})]
-      (is (= ::budget/exceeded (:type (refusal #(text-budget/utf8-size b "abcdef")))))))
+(deftest text-accounting-checks-long-single-lines
+  (let [b (operation {:text-work 2})]
+    (is (= ::budget/exceeded (:type (refusal #(text-budget/utf8-size b "abcdef"))))))
   (is (= 11 (text-budget/utf8-size (operation) "aα漢🦋\n"))))
 
 (deftest generated-delta-parity-table
