@@ -16,6 +16,16 @@
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one}])
 
+(def git-content
+  "Attributes of content that is a blob in a stored Git pack. Installed like
+  `commit-identity`."
+  [{:db/ident :geschichte.content/git-oid
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   {:db/ident :geschichte.content/git-pack
+    :db/valueType :db.type/ref
+    :db/cardinality :db.cardinality/one}])
+
 (def ^:private base-schema
   [;; Repository singleton. The symbolic head names a logical Geschichte ref;
    ;; Datahike's own :config/:branch remains the isolated workspace branch.
@@ -137,6 +147,7 @@
    ;; Logical content is separate from physical representation. Its stable ID
    ;; hashes reconstructed bytes; payload can be a full byte string or a bounded
    ;; delta, and base refs make the reconstruction graph visible to Datahike.
+   ;; Files checked out from Git have no payload, see `git-content`.
    {:db/ident :geschichte.content/id
     :db/valueType :db.type/uuid
     :db/cardinality :db.cardinality/one
@@ -274,7 +285,7 @@
     :db/isComponent true}])
 
 (def schema
-  (reduce into base-schema [commit-identity ref-connection pending-merge]))
+  (reduce into base-schema [commit-identity ref-connection pending-merge git-content]))
 
 (defn- absent [attributes installed]
   (filterv #(not (contains? installed (:db/ident %))) attributes))
@@ -284,6 +295,11 @@
   schema map of the target database. They may lead a transaction that uses them."
   [installed]
   (absent commit-identity installed))
+
+(defn missing-git-content
+  "Like `missing-commit-identity`, for `git-content`."
+  [installed]
+  (absent git-content installed))
 
 (defn missing-ref-connection
   "Like `missing-commit-identity`, for `ref-connection`."

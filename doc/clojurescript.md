@@ -27,6 +27,10 @@ Host facilities are separate capabilities:
 The Git-shaped interpretation and Datalog query views are therefore usable for a
 browser UI even when clone/push and host filesystem projection remain server-side.
 
+Files checked out from Git are read from their pack, which only the JVM can do so
+far. Pass `:copy-contents? true` to `geschichte.git.http/clone!` or
+`geschichte.git.checkout/materialize!` to store copies that ClojureScript can read.
+
 ## Merging
 
 `geschichte.merge/plan` and `prepare!` work without a JVM, including edits to

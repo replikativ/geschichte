@@ -50,6 +50,14 @@ size, and bounded delta depth. Consequently a snapshot, diff, merge, or Git expo
 observes the same content ID regardless of compaction decisions. Invalid UTF-8 and
 NUL-bearing files remain byte-exact full payloads.
 
+A file checked out from Git is already in the pack it came in. Its content entity
+is of the kind `:git` and names the object and the pack, but has no payload, so a
+checkout takes little more room than Git's own. Files of 4 MiB and more are stored
+again in chunks, which can be read by range. Publishing a workspace brings the packs
+of its contents along. Only the JVM and the native `ges` read packs: check out with
+`:copy-contents? true` what ClojureScript will read. Repositories from before this
+keep their copies.
+
 ## Required Datahike extension
 
 `:geschichte.commit/snapshot` is currently a UUID. Before history-window GC is

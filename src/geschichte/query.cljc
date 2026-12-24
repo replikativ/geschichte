@@ -197,6 +197,14 @@
        (async (sorted-map))
        (sorted-map)))))
 
+(defn ^:no-doc with-git-content
+  "The pull `pattern` for content, extended by where in Git it is stored if `db`
+  knows that."
+  [db pattern]
+  (cond-> pattern
+    (contains? (d/schema db) :geschichte.content/git-oid)
+    (conj :geschichte.content/git-oid {:geschichte.content/git-pack [:geschichte.git.pack/id]})))
+
 (defn content
   ([db id] (content db id nil))
   ([db id opts]
@@ -234,25 +242,29 @@
                                            (:geschichte.git.ref/symref-target entity)))]))
                           rows)))))
 
+(def git-pack-pattern
+  "What describes a stored Git pack."
+  [:geschichte.git.pack/id
+   :geschichte.git.pack/size
+   :geschichte.git.pack/checksum
+   :geschichte.git.pack/object-format
+   {:geschichte.git.pack/index-shards
+    [:geschichte.git.index/prefix
+     :geschichte.git.index/count
+     :geschichte.git.index/payload]}
+   {:geschichte.git.pack/chunks
+    [:geschichte.chunk/index
+     :geschichte.chunk/offset
+     :geschichte.chunk/size
+     :geschichte.chunk/payload]}])
+
 (defn git-packs
   "Exact Git pack manifests. Index and chunk payloads remain store-refs; a
   query clause may resolve them with `konserve.core/bget` when payload-aware
   interpretation is useful, without placing their bytes in Datahike indices."
   ([db] (git-packs db nil))
   ([db opts]
-   (view '[:find [(pull ?pack
-                        [:geschichte.git.pack/id
-                         :geschichte.git.pack/size
-                         :geschichte.git.pack/checksum
-                         :geschichte.git.pack/object-format
-                         {:geschichte.git.pack/index-shards
-                          [:geschichte.git.index/prefix
-                           :geschichte.git.index/count
-                           :geschichte.git.index/payload]}
-                         {:geschichte.git.pack/chunks
-                          [:geschichte.chunk/index
-                           :geschichte.chunk/offset
-                           :geschichte.chunk/size
-                           :geschichte.chunk/payload]}]) ...]
+   (view '[:find [(pull ?pack pattern) ...]
+           :in $ pattern
            :where [?pack :geschichte.git.pack/id]]
-         [db] opts)))
+         [db git-pack-pattern] opts)))

@@ -11,6 +11,7 @@
             [geschichte.schema :as schema]
             [geschichte.store.blob :as payload])
   (:import [java.io Closeable InputStream]
+           [java.lang.ref SoftReference]
            [java.util.concurrent Callable CancellationException
             ExecutionException Executors Future]))
 
@@ -304,6 +305,32 @@
 (defn read-payload
   ([store-or-conn oid] (read-payload store-or-conn oid nil))
   ([store-or-conn oid opts] (:payload (read-object store-or-conn oid opts))))
+
+(defonce ^{:private true
+           :doc "The cache of `read-packed`. Its keys name the store and immutable
+  values in it; the JVM may drop it when it needs the memory."}
+  shared-cache
+  (atom (SoftReference. nil)))
+
+(defn- packed-cache []
+  (or (.get ^SoftReference @shared-cache)
+      (locking shared-cache
+        (or (.get ^SoftReference @shared-cache)
+            (let [service (cache/create)]
+              (reset! shared-cache (SoftReference. service))
+              service)))))
+
+(defn read-packed
+  "The payload of the object `oid` in the published pack `pack-id`, or nil. For
+  reading single objects at any time: other packs are only looked at when the
+  object is a delta of something in one of them, and what was read is cached for
+  the process."
+  [conn pack-id oid opts]
+  (with-open [^Closeable store (open conn {:cache (packed-cache)})]
+    (when-let [pack (cache/pack! (:cache store) [(:store-id store) :description pack-id]
+                                 #(d/pull @conn pack-selector [:geschichte.git.pack/id pack-id]))]
+      (reset! (:manifest store) [pack])
+      (read-payload store oid opts))))
 
 (declare persist-pack! tracking-name)
 
