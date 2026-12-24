@@ -142,6 +142,25 @@
 ;; ---------------------------------------------------------------------------
 ;; The index
 
+(defn- there? [class]
+  (try (Class/forName class false (.getContextClassLoader (Thread/currentThread))) true
+       (catch ClassNotFoundException _ false)))
+
+(def ^:private formats
+  "What lesart can read with the libraries that are there."
+  (delay (cond-> [:python :typescript :java :go :rust :office]
+           (there? "com.vladsch.flexmark.ext.wikilink.WikiLinkExtension") (conj :markdown)
+           (there? "org.apache.pdfbox.Loader") (conj :pdf))))
+
+(defn readers
+  "The readers of all formats whose libraries are there, set up for a branch: only
+  that of Clojure without lesart."
+  [conn ref object-store]
+  (if-let [lesart (try (requiring-resolve 'geschichte.code.lesart/readers)
+                       (catch java.io.FileNotFoundException _ nil))]
+    (into [code/clojure] (lesart conn {:ref ref :object-store object-store :formats @formats}))
+    [code/clojure]))
+
 (defn indexer
   "What keeps the indexes of many repositories up to date in the background, two
   refs at a time. Close it with `close!`."

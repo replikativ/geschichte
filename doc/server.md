@@ -69,8 +69,9 @@ $ curl -H "Authorization: Bearer $TOKEN" \
 ```
 
 A revision is an object ID or the name of a branch or tag. The last three use the
-index of [`geschichte.code`](code-search.md), for Clojure and what lesart reads
-of other languages and Office documents. The current branch is indexed after
+index of [`geschichte.code`](code-search.md), for Clojure and what lesart reads:
+Python, TypeScript, Go, Java, Rust, Office documents and Markdown, and PDF files
+if `org.apache.pdfbox/pdfbox` is there, too (the `:pdf` alias). The current branch is indexed after
 each push, another one when it is first asked about. Until a new repository is
 indexed, which takes a minute or two for thousands of commits, the answer is 503
 with `Retry-After`.

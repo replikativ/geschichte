@@ -10,7 +10,6 @@
             [clojure.string :as str]
             [clojure.tools.cli :as cli]
             [datahike.api :as d]
-            [geschichte.code :as code]
             [geschichte.git.cache :as cache]
             [geschichte.git.store :as store]
             [geschichte.projection :as projection]
@@ -151,15 +150,6 @@
 
 ;; ---------------------------------------------------------------------------
 
-(defn- readers
-  "Those of lesart if it is there, else that of Clojure."
-  [conn ref object-store]
-  (if-let [lesart (try (requiring-resolve 'geschichte.code.lesart/readers)
-                       (catch java.io.FileNotFoundException _ nil))]
-    (into [code/clojure] (lesart conn {:ref ref :object-store object-store
-                                       :formats (into @(requiring-resolve 'lesart.core/source) [:office])}))
-    [code/clojure]))
-
 (defn start!
   "Serve the repositories in `:directory`. Returns what `stop!` takes, with the
   `:port`. Options:
@@ -182,7 +172,7 @@
                   :principal #(principal users %)
                   :may? #(may? users public? %)
                   :may-update? #(if (checked-out? repositories %) "the branch is checked out" true)
-                  :readers (when index? readers)
+                  :readers (when index? queries/readers)
                   :indexer indexer
                   :max-pack-bytes (or max-pack-bytes (* 2 1024 1024 1024))})]
     (assoc (start-http! handler opts) :repositories repositories :indexer indexer)))
