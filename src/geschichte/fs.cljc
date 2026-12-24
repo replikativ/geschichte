@@ -4,6 +4,7 @@
   (:require [clojure.string :as str]
             [datahike.api :as d]
             [geschichte.async :as execution]
+            [geschichte.query :as query]
             [geschichte.repo :as repo]
             [geschichte.tree :as path-tree]
             [is.simm.partial-cps.async :refer [await]])
@@ -38,33 +39,46 @@
           (concat explicit
                   (mapcat path-prefixes (concat (repo/files conn) explicit))))))
 
-(defn stat [conn path]
-  (let [path (normalize path)]
-    (if-let [{:keys [size mode content]} (get (repo/worktree conn) path)]
+(defn- stat-in [db path]
+  (if (str/blank? path)
+    {:path "" :type :dir :size 0}
+    (if-let [{:keys [size mode content]} (repo/worktree-entry db path)]
       {:path path :type :file :size size :mode mode :content content}
-      (when (contains? (directories conn) path)
+      (when (repo/directory? db path)
         {:path path :type :dir :size 0}))))
 
-(defn list-dir [conn path]
-  (let [path (normalize path)]
-    (when-not (= :dir (:type (stat conn path)))
-      (throw (ex-info "Not a Geschichte directory" {:path path})))
-    (let [prefix (if (str/blank? path) "" (str path "/"))
-          tree (repo/worktree conn)
-          dirs (directories conn)
-          paths (concat (keys tree) (disj dirs ""))]
-      (->> paths
-           (keep (fn [candidate]
-                   (when (str/starts-with? candidate prefix)
-                     (let [relative (subs candidate (count prefix))
-                           name (first (str/split relative #"/"))]
-                       (when-not (str/blank? name)
-                         [name (str prefix name)])))))
-           (into {})
-           (map (fn [[name child]]
-                  (assoc (stat conn child) :name name)))
-           (sort-by (juxt #(if (= :dir (:type %)) 0 1) :name))
-           vec))))
+(defn stat
+  "The file or directory at `path`, or nil. Looks up this one path."
+  [conn path]
+  (stat-in @conn (normalize path)))
+
+(defn list-dir
+  "The direct children of the directory `path` as `stat` maps with `:name`,
+  directories first. Reads the worktree once, from one database value."
+  [conn path]
+  (let [db @conn
+        path (normalize path)
+        _ (when-not (= :dir (:type (stat-in db path)))
+            (throw (ex-info "Not a Geschichte directory" {:path path})))
+        prefix (if (str/blank? path) "" (str path "/"))
+        ;; The child of this directory that `p` is or lies below.
+        child (fn [p]
+                (when (and (str/starts-with? p prefix) (not= p prefix))
+                  (let [end (str/index-of p "/" (count prefix))]
+                    [(if end (subs p 0 end) p) (some? end)])))
+        entry (fn [p fields]
+                (merge {:path p :name (subs p (count prefix))} fields))
+        dir {:type :dir :size 0}]
+    (->> (concat
+          (for [[p {:keys [size mode content]}] (query/worktree db)
+                :let [[c deeper?] (child p)] :when c]
+            [c (entry c (if deeper? dir {:type :file :size size :mode mode :content content}))])
+          (for [p (explicit-dirs db) :let [[c] (child p)] :when c]
+            [c (entry c dir)]))
+         (into {})
+         vals
+         (sort-by (juxt #(if (= :dir (:type %)) 0 1) :name))
+         vec)))
 
 (defn read [conn path]
   (let [path (normalize path)

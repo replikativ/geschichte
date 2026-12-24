@@ -3,6 +3,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
             [geschichte.fs :as fs]
+            [geschichte.query :as query]
             [geschichte.repo :as repo]))
 
 (defn- connection []
@@ -73,3 +74,51 @@
       (fs/delete! conn "parent/kept")
       (is (nil? (fs/stat conn "parent")))
       (finally (let [cfg (:config @conn)] (d/release conn) (d/delete-database cfg))))))
+
+(defn- slow-stat
+  "What `stat` means, read off the whole worktree."
+  [conn path]
+  (if-let [entry (get (repo/worktree conn) path)]
+    (assoc entry :path path :type :file)
+    (when (contains? (fs/directories conn) path)
+      {:path path :type :dir :size 0})))
+
+(deftest listings-agree-with-the-whole-worktree
+  (doseq [attribute-refs? [false true]]
+    (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write
+               :keep-history? true :attribute-refs? attribute-refs?}
+          _ (d/create-database cfg)
+          conn (d/connect cfg)]
+      (try
+        (repo/init! conn)
+        ;; Neighbours of `a/` in path order must not count as its children.
+        (doseq [path ["a/b/c.md" "a/b/d/e.md" "a/z.md" "a-b/x" "a0" "ab/c" "top.md"]]
+          (fs/write! conn path (.getBytes ^String path "UTF-8")))
+        (fs/mkdir! conn "empty")
+        (fs/mkdir! conn "a/kept")
+        (let [paths (conj (into (fs/directories conn) (repo/files conn)) "a/b/c" "missing" "a/")]
+          (doseq [path paths :let [path (fs/normalize path)]]
+            (is (= (slow-stat conn path) (fs/stat conn path)) path)))
+        (is (= ["b" "kept" "z.md"] (mapv :name (fs/list-dir conn "a"))))
+        (is (= ["a" "a-b" "ab" "empty" "a0" "top.md"] (mapv :name (fs/list-dir conn "/"))))
+        (is (= [] (fs/list-dir conn "empty")))
+        (doseq [path (fs/directories conn) entry (fs/list-dir conn path)]
+          (is (= (slow-stat conn (:path entry)) (dissoc entry :name)) (:path entry)))
+        (is (= (disj (into (fs/directories conn) (repo/files conn)) "")
+               (letfn [(descend [path] (mapcat #(cons (:path %) (when (= :dir (:type %)) (descend (:path %))))
+                                               (fs/list-dir conn path)))]
+                 (into (sorted-set) (descend "")))) "nothing is missing or listed twice")
+        (doseq [path ["top.md" "missing"]]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Not a Geschichte directory" (fs/list-dir conn path))))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest a-listing-reads-the-worktree-once
+  (let [conn (connection) reads (atom 0) worktree query/worktree]
+    (repo/init! conn)
+    (doseq [i (range 30)] (fs/write! conn (str "d" (mod i 3) "/f" i) (byte-array 1)))
+    (with-redefs [query/worktree (fn [& args] (when-not (next args) (swap! reads inc)) (apply worktree args))]
+      (is (= 10 (count (fs/list-dir conn "d1"))))
+      (is (= 1 @reads))
+      (fs/stat conn "d1/f1")
+      (fs/stat conn "d1")
+      (is (= 1 @reads) "one path needs no worktree"))))
