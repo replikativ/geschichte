@@ -171,7 +171,13 @@
              2 (reify ThreadFactory
                  (newThread [_ task] (doto (Thread. task "geschichte-index") (.setDaemon true)))))})
 
-(defn close! [{:keys [^ExecutorService threads]}] (.shutdownNow threads))
+(defn close!
+  "Stop indexing and wait for what is being written. An index that is not done
+  continues where it stopped, next time. Repositories can be closed after this."
+  [{:keys [^ExecutorService threads]}]
+  (.shutdownNow threads)
+  (when-not (.awaitTermination threads 60 TimeUnit/SECONDS)
+    (throw (ex-info "The index is still being written" {:type ::still-indexing}))))
 
 (defn index!
   "Bring the index of a branch or tag up to date. Returns a Future."

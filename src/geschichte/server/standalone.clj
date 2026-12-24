@@ -22,7 +22,7 @@
            [java.net InetSocketAddress]
            [java.security MessageDigest SecureRandom]
            [java.util Base64 HexFormat]
-           [java.util.concurrent ExecutorService Executors]))
+           [java.util.concurrent ExecutorService Executors TimeUnit]))
 
 ;; ---------------------------------------------------------------------------
 ;; HTTP
@@ -62,7 +62,8 @@
 
 (defn stop-http! [{:keys [^HttpServer http ^ExecutorService threads]}]
   (.stop http 1)
-  (.shutdownNow threads))
+  (.shutdown threads)
+  (when-not (.awaitTermination threads 10 TimeUnit/SECONDS) (.shutdownNow threads)))
 
 ;; ---------------------------------------------------------------------------
 ;; Repositories
@@ -98,7 +99,8 @@
 (defn- close-repositories! [{:keys [opened cache]}]
   (doseq [[_ {:keys [conn] :as object-store}] @opened]
     (store/close! object-store)
-    (d/release conn))
+    ;; An index that was stopped may have left a transaction on its way.
+    (d/release conn {:sync? true}))
   (cache/close! cache))
 
 (defn- checked-out?
@@ -179,8 +181,8 @@
 
 (defn stop! [{:keys [repositories indexer] :as running}]
   (stop-http! running)
-  (some-> indexer queries/close!)
-  (close-repositories! repositories))
+  (try (some-> indexer queries/close!)
+       (finally (close-repositories! repositories))))
 
 (def ^:private options
   [["-d" "--dir DIRECTORY" "where the repositories are" :default "."]

@@ -6,6 +6,7 @@
             [clojure.string :as str]
             [clojure.test :refer [are deftest is testing]]
             [datahike.api :as d]
+            [geschichte.code :as code]
             [geschichte.projection :as projection]
             [geschichte.repo :as repo]
             [geschichte.server :as server]
@@ -51,8 +52,9 @@
           (git directory "init" "-q" "-b" "main" "work")
           (f {:url (fn [user path]
                      (str "http://" (when user (str user ":" (tokens user "wrong") "@")) "127.0.0.1:" (:port running) path))
-              :directory directory :repositories repositories :users users :tokens tokens :work work})
-          (finally (standalone/stop! running))))
+              :running running :directory directory :repositories repositories :users users :tokens tokens :work work})
+          (finally (when-not (.isShutdown ^java.util.concurrent.ExecutorService (:threads running))
+                     (standalone/stop! running)))))
       (finally (run! io/delete-file (reverse (file-seq directory)))))))
 
 (defn- ask
@@ -120,6 +122,25 @@
      (is (= 200 (:status (ask server nil "/ada/app/-/refs"))))
      (is (str/includes? (:err (run-git work "push" "-q" (url nil "/ada/app") "main:x")) "Authentication failed")))))
 
+(deftest stopping-waits-for-what-is-being-written
+  (let [writing (promise)
+        files (fn [directory] (into {} (map (juxt str #(.lastModified ^java.io.File %))) (file-seq directory)))]
+    (with-redefs [code/index! (fn [conn _]
+                                (dotimes [index 1000]
+                                  (when (= 5 index) (deliver writing true))
+                                  (d/transact! conn [{:db/ident :test/count :db/doc (str index)}]))
+                                (Thread/sleep 60000))]
+      (serving
+       {}
+       (fn [{:keys [url work repositories running]}]
+         (commit! work {"a" "1"} "one")
+         (git work "push" "-q" (url "ada" "/ada/app") "main")
+         @writing
+         (standalone/stop! running)
+         (let [before (files repositories)]
+           (Thread/sleep 500)
+           (is (= before (files repositories)) "nothing changes any more")))))))
+
 (deftest questions-are-answered
   (serving
    {}
@@ -180,7 +201,7 @@
   (let [slow (promise)
         indexer (assoc (queries/indexer) :patience-ms 50)]
     (try
-      (with-redefs [geschichte.code/index! (fn [& _] @slow {:commit nil})]
+      (with-redefs [code/index! (fn [& _] @slow {:commit nil})]
         (let [task (queries/index! indexer {:conn :c} (constantly []) "refs/heads/main")]
           (is (identical? task (queries/index! indexer {:conn :c} (constantly []) "refs/heads/main"))
               "one at a time for a ref")
