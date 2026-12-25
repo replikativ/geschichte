@@ -23,7 +23,7 @@
     (is (= 0 (:exit status)))
     (is (str/includes? (:stdout status) "Usage: ges status"))
     (is (= 0 (:exit query)))
-    (is (str/includes? (:stdout query) "Usage: ges db query DATALOG"))
+    (is (str/includes? (:stdout query) "Usage: ges db query DATALOG [INPUT...]"))
     (is (= (:stdout query) (:stdout alias)))
     (is (str/includes? (:stdout group) "workspace publish"))
     (is (str/includes? (:stdout after-globals) "Usage: ges log"))
@@ -73,6 +73,15 @@
         (is (= "1 a.cljc:4: (def y [x ::k])\n" (:stdout (code "impact" "a/x"))))
         (is (= {:exit 1 :stderr "" :stdout ""} (code "impact" "--tests" "a/x")))
         (is (= {:exit 1 :stderr "" :stdout ""} (code "unused")))
+        (testing "queries take inputs, and rules"
+          (let [query (fn [& args]
+                        (edn/read-string (:stdout (cli/run (into ["--repo" (.getPath config-file) "db" "query"] args)))))
+                named "[?form :code.form/name ?name]"]
+            (is (= "y" (query (str "[:find ?name . :in $ ?used :where [?form :code.form/uses ?used] " named "]") "\"a/x\"")))
+            (is (= "y" (query (str "[:find ?name . :in $ % ?ref ?used :where (affected ?ref ?form ?used) " named "]")
+                              "\"refs/heads/main\"" "\"a/x\"")))
+            (is (= "y" (query (str "{:find [?name .] :in [$ ?used %] :where [(user ?form ?used) " named "]}")
+                              "\"a/x\"" "[[(user ?form ?used) (uses \"refs/heads/main\" ?form ?used)]]")))))
         (is (= "a.cljc:4: (def y [x ::k]) ; never used\na.cljc:5: #?(:clj ; a/z ; never used\n" (:stdout (code "unused" "--all"))))
         (is (= {:exit 1 :stderr "" :stdout ""} (code "changed" "HEAD")))
         (doseq [arguments [["uses"] ["impact" "--all" "a/x"] ["unused" "a/x"] ["changed"] ["other" "a/x"]]]

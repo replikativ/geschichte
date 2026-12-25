@@ -68,5 +68,12 @@ scanner is the default; raising `primitive-index-threshold` selects the older
 map decoder only for differential diagnostics.
 
 `ges db query` exposes repository Datalog without colliding with Git command
-names. See `ges db --help` for the administrative surface and
+names. After the query come its inputs, as EDN. With `%` among them, the query can
+call the [rules for code](code-search.md#rules):
+
+```console
+$ ges db query '[:find ?ns :in $ % ?ref :where (depends-on ?ref ?ns ?ns)]' '"refs/heads/main"'
+```
+
+See `ges db --help` for the administrative surface and
 [the compatibility matrix](git-compatibility.md) for precise limits.

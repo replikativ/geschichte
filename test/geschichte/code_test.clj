@@ -227,6 +227,33 @@
         (is (= [[1 "src/a.clj" 12] [1 "src/a.clj" 13] [1 "src/a.clj" 14]] (impact "a/T")))
         (is (= [] (impact "none/x")))))))
 
+(deftest rules-for-queries
+  (with-repository
+    (fn [conn]
+      (commit! conn "one"
+               {"src/a.clj" ["(ns a (:require [b]))" "(defn f [])" "(defn g [] (f))" "(defrecord R [x] P (p [_] (f)))"
+                             "(defn r [] (->R 1))" "(defn hint [^R x])" "(defn alone [])"]
+                "src/b.clj" ["(ns b (:require [c]))" "(defn b [] (c/c))"]
+                "src/c.clj" ["(ns c (:require [a :as a]))" "(defn c [] (a/g))"]
+                "src/d.clj" ["(ns d (:require [a] [clojure.set]))" "(defn d [])"]})
+      (code/index! conn)
+      (let [affected (fn [name]
+                       (set (d/q '[:find [?defined ...] :in $ % ?ref ?name
+                                   :where (affected ?ref ?form ?name) [?form :code.form/defines ?defined]]
+                                 @conn code/rules main name)))
+            required (fn [ns] (set (d/q '[:find [?other ...] :in $ % ?ref ?ns :where (depends-on ?ref ?ns ?other)]
+                                        @conn code/rules main ns)))]
+        (doseq [name ["a/f" "a/g" "c/c" "a/->R" "a/alone" "none/x"]]
+          (is (= (into #{} (mapcat :defines) (code/impact conn name)) (affected name)) name))
+        (is (= #{"a/g" "c/c" "b/b" "a/R" "a/->R" "a/map->R" "a/r"} (affected "a/f")))
+        (is (= #{"a" "b" "c"} (required "a") (required "d")))
+        (is (= #{"a" "b" "c"} (set (d/q '[:find [?ns ...] :in $ % ?ref :where (depends-on ?ref ?ns ?ns)] @conn code/rules main)))
+            "circular"))
+      (commit! conn "two" {"src/c.clj" ["(ns c)" "(defn c [])"]})
+      (code/index! conn)
+      (is (empty? (d/q '[:find ?ns :in $ % ?ref :where (depends-on ?ref ?ns ?ns)] @conn code/rules main))
+          "what was there before does not count"))))
+
 (deftest unused-definitions
   (with-repository
     (fn [conn]

@@ -1410,6 +1410,41 @@
            (recur (inc distance) next-names (into seen-names next-names) (into seen found) rows)
            (vec (sort-by (juxt :distance :path :line) (shown-forms conn places rows opts)))))))))
 
+(def rules
+  "Datalog rules over the index, to use as `%` in queries of your own. `?ref` is
+  the name of a ref, \"refs/heads/main\", and a form is its entity.
+
+    (present ?ref ?form)         the form is in a file at the ref
+    (uses ?ref ?form ?name)      the form refers to the name
+    (affected ?ref ?form ?name)  … or to what a form that does defines, and so on
+    (requires ?ref ?ns ?other)   a namespace or module requires another of the ref
+    (depends-on ?ref ?ns ?other) … directly or through others
+
+  Give them what is known: they look up the rest from there. `impact` and `uses`
+  know more about names, such as those a package has from elsewhere."
+  '[[(present ?ref ?form)
+     [?at :code.ref/name ?ref] [?file :code.file/ref ?at] [?file :code.file/forms ?form]]
+    [(uses ?ref ?form ?name)
+     [?form :code.form/uses ?name] (present ?ref ?form)]
+    ;; The names by which others are affected. What mentions a type does not
+    ;; depend on how its methods work, what makes one by `->Name` does.
+    [(passes-on ?form ?name)
+     [?form :code.form/defines ?name] [?form :code.form/kind ?kind]
+     [(contains? #{:deftype :defrecord} ?kind) ?type]
+     (or [(false? ?type)] [(clojure.string/includes? ?name "/->")])]
+    [(affected ?ref ?form ?name)
+     (uses ?ref ?form ?name)]
+    [(affected ?ref ?form ?name)
+     (affected ?ref ?user ?name) (passes-on ?user ?via) (uses ?ref ?form ?via)]
+    [(namespace-form ?ref ?form ?ns)
+     [?form :code.form/defines ?ns] [?form :code.form/kind ?kind]
+     [(contains? #{:ns :module} ?kind)] (present ?ref ?form)]
+    [(requires ?ref ?ns ?other)
+     (namespace-form ?ref ?form ?ns) [?form :code.form/uses ?other]
+     [(not= ?ns ?other)] (namespace-form ?ref ?required ?other)]
+    [(depends-on ?ref ?ns ?other) (requires ?ref ?ns ?other)]
+    [(depends-on ?ref ?ns ?other) (requires ?ref ?ns ?via) (depends-on ?ref ?via ?other)]])
+
 (defn- annotations
   "What `(def ^:private ^{:doc \"…\"} name` has before its name, or nil if `text`,
   the beginning of the form, does not get to it."

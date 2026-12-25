@@ -149,6 +149,49 @@ So these are plain queries:
      @conn)
 ```
 
+### Rules
+
+`code/rules` has rules to build on. `?ref` is the name of a ref, like
+`"refs/heads/main"`:
+
+| rule | |
+|---|---|
+| `(present ?ref ?form)` | the form is in a file at the ref |
+| `(uses ?ref ?form ?name)` | the form refers to the name |
+| `(affected ?ref ?form ?name)` | … or to what such a form defines, and so on |
+| `(requires ?ref ?ns ?other)` | a namespace or module requires another of the ref |
+| `(depends-on ?ref ?ns ?other)` | … directly or through others |
+
+```clojure
+;; tests that a change of this function may affect
+(d/q '[:find [?test ...]
+       :in $ % ?ref ?name
+       :where (affected ?ref ?form ?name)
+              [?form :code.form/kind :deftest] [?form :code.form/defines ?test]]
+     @conn code/rules "refs/heads/main" "datahike.db.utils/validate-attr")
+
+;; namespaces that require each other in a circle
+(d/q '[:find [?ns ...] :in $ % ?ref :where (depends-on ?ref ?ns ?ns)]
+     @conn code/rules "refs/heads/main")
+
+;; a rule of your own: the user interface must not reach the storage
+(d/q '[:find ?ns ?other
+       :in $ % ?ref
+       :where (depends-on ?ref ?ns ?other)
+              [(clojure.string/starts-with? ?ns "app.ui.")]
+              [(clojure.string/starts-with? ?other "app.storage.")]]
+     @conn code/rules "refs/heads/main")
+```
+
+A rule looks up only what follows from the arguments that are known. On the command
+line, `%` gets these rules by itself, and `ges db query` adds those that you give it:
+
+```console
+$ ges db query '[:find ?ns :in $ % ?ref :where (depends-on ?ref ?ns ?ns)]' '"refs/heads/main"'
+```
+
+It asks the index as it is. Any `ges code` command brings it up to date.
+
 ## How names are resolved
 
 `geschichte.code.read` reads each form without evaluating it and resolves names
