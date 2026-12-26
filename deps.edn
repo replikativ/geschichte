@@ -1,7 +1,7 @@
 {:paths ["src" "resources"]
 
  :deps {org.clojure/clojure      {:mvn/version "1.12.5"}
-        org.replikativ/datahike  {:mvn/version "0.8.2066"}
+        org.replikativ/datahike  {:mvn/version "0.8.2070"}
         ;; Pin the streaming hash API used by large-file ingestion. The CLJS
         ;; compiler itself is supplied only by Geschichte's CLJS aliases.
         ;; Keep at or above what the Datahike pin above requires: top-level
@@ -94,7 +94,7 @@
   ;; this alias does not override Geschichte's storage substrate.
   ;; The bridge ns datahike.index.secondary.proximum ships in the datahike jar.
   ;; Bring your own embedder (any (fn [texts] -> [float[]])).
-  :embed {:extra-deps {org.replikativ/proximum {:mvn/version "0.1.25"}}
+  :embed {:extra-deps {org.replikativ/proximum {:mvn/version "0.1.51"}}
           :jvm-opts ["--add-modules" "jdk.incubator.vector"
                      "--enable-native-access=ALL-UNNAMED"]}
 
@@ -130,7 +130,7 @@
     com.vladsch.flexmark/flexmark-ext-wikilink {:mvn/version "0.64.8"}
     clj-commons/clj-yaml {:mvn/version "1.0.29"}}
    :override-deps
-   {org.replikativ/datahike {:mvn/version "0.8.2066"
+   {org.replikativ/datahike {:mvn/version "0.8.2070"
                              :exclusions [com.github.pkpkpk/cljs-cache]}
     org.replikativ/konserve {:mvn/version "0.9.424"
                              :exclusions [org.clojure/clojurescript
