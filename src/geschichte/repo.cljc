@@ -756,7 +756,8 @@
   (when-not (and (= 1 version)
                  (= repository (:geschichte.repo/id (query/repository db)))
                  (= workspace (publication-workspace db))
-                 (= checkpoint (d/commit-id db))
+                 ;; Not the checkpoint: right after another transaction this can
+                 ;; get its result as it was before it had a commit id.
                  (= max-tx (:max-tx db))
                  (= ref (query/current-ref db))
                  (= head (get-in (ref-entity db ref) [:geschichte.ref/target :geschichte.commit/id]))

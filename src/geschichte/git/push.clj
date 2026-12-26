@@ -210,7 +210,7 @@
         root (done head)]
     (when-not (or (= receive/zero-oid expected-remote-oid) (:old? root)) (refuse! :not-fast-forward))
     {:version 1 :projection projection :ref ref :old expected-remote-oid :new (:oid root)
-     :head head :source-checkpoint (d/commit-id db)
+     :head head :source-checkpoint (d/commit-id db) :source-max-tx (:max-tx db)
      :commits (into {} (keep (fn [[id value]] (when-not (:boundary? value) [id (:oid value)]))) done)
      :objects (count @objects) :pack (pack/encode-bounded @objects operation)}))
 
@@ -282,7 +282,12 @@
    under the exact inspected native checkpoint. Does not move any file/ref or
    prove a remote push. Caller independently checks source authorization."
   [db prepared]
-  (when-not (and (= projection (:projection prepared)) (= (:source-checkpoint prepared) (d/commit-id db))
+  (when-not (and (= projection (:projection prepared))
+                 ;; In a transaction function the commit id of `db` can be one
+                 ;; of an earlier transaction.
+                 (if-let [max-tx (:source-max-tx prepared)]
+                   (= max-tx (:max-tx db))
+                   (= (:source-checkpoint prepared) (d/commit-id db)))
                  (map? (:commits prepared)) (<= (count (:commits prepared)) 50000))
     (refuse! :source-changed))
   (let [tx (mapv (fn [[id oid]]
