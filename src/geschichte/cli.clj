@@ -118,7 +118,7 @@
    {:path ["db"] :category :native :synopsis "db COMMAND [ARGS...]"
     :summary "Access the underlying queryable repository database."
     :children [["db" "query"]]}
-   {:path ["db" "query"] :category :native :synopsis "db query DATALOG"
+   {:path ["db" "query"] :category :native :synopsis "db query DATALOG [INPUT...]"
     :summary "Evaluate a Datalog query against the repository database."}
    {:path ["repo"] :category :native :synopsis "repo (status|refs|log)"
     :summary "Inspect Geschichte's structured repository model."
@@ -601,19 +601,33 @@
                                   [(str "warning: nor are " (- (count unreadable) 5) " other files\n")])))
      :exit (if (seq lines) 0 1)}))
 
+(defn- query-inputs
+  "What a query gets for its `:in` after `$`: the `inputs`, and for `%` the rules
+  of `geschichte.code`. Those of a user go with them if there is an input for `%`."
+  [form inputs]
+  (let [in (if (map? form) (:in form) (take-while (complement keyword?) (rest (drop-while #(not= :in %) form))))
+        [before rules?] (split-with (complement #{'%}) (remove #{'$} in))]
+    (if (seq rules?)
+      (let [[before after] (split-at (count before) inputs)
+            own? (<= (count rules?) (count after))]
+        (concat before
+                [(into code/rules (when own? (first after)))]
+                (if own? (rest after) after)))
+      inputs)))
+
 (defn- run-native [conn locator command args]
   (case command
     "code" (run-code conn args)
 
     "db"
     (case (first args)
-      "query" (let [form (some-> (second args) edn/read-string)]
+      "query" (let [[form & inputs] (map edn/read-string (rest args))]
                 (when-not form
                   (throw (ex-info "db query requires a Datalog form"
                                   {:exit 129 :kind :usage})))
-                {:stdout (str (pr-str (d/q form @conn)) "\n")
+                {:stdout (str (pr-str (apply d/q form @conn (query-inputs form inputs))) "\n")
                  :stderr "" :exit 0})
-      (throw (ex-info "usage: ges db query DATALOG"
+      (throw (ex-info "usage: ges db query DATALOG [INPUT...]"
                       {:exit 129 :kind :usage})))
 
     "repo"

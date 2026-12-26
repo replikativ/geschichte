@@ -18,8 +18,15 @@ jobs:
             artifact: geschichte-linux-amd64
           - os: macos-15
             artifact: geschichte-macos-arm64
+            # The runner has 7 GB, of which native-image takes 5.7 by itself,
+            # and that is not enough. The rest gets compressed or swapped, which
+            # takes a while without any progress to see.
+            options: >-
+              -J-Xmx8g -H:+UnlockExperimentalVMOptions
+              -H:DeadlockWatchdogInterval=60 -H:-UnlockExperimentalVMOptions
           - os: macos-15-intel
             artifact: geschichte-macos-amd64
+    name: native-cli (${{ matrix.os }}, ${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -36,6 +43,8 @@ jobs:
         run: clojure -M:test
       - name: Build native executable
         run: clojure -T:build native
+        env:
+          NATIVE_IMAGE_OPTIONS: ${{ matrix.options }}
       - name: Native smoke test
         run: clojure -T:build native-smoke
       - name: Package native executable
@@ -50,7 +59,8 @@ jobs:
           path: dist/*
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Also if one platform failed: the archives of the others are fine.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     needs: native-cli
     runs-on: ubuntu-24.04
     steps:
