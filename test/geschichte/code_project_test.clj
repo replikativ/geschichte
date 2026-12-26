@@ -23,14 +23,17 @@
     (when-not (zero? exit) (throw (ex-info stderr result)))
     stdout))
 
+(def ^:private clock (atom (- (System/currentTimeMillis) (* 24 60 60 1000))))
+
 (defn- write!
-  "Files as they were a minute ago, so that their times tell when they change."
+  "Files as if written yesterday, each a second after the one before: Git and the
+  index tell by their times that they changed."
   [root files]
   (doseq [[path text] files :let [file (io/file root path)]]
     (if text
       (do (io/make-parents file)
           (spit file text)
-          (.setLastModified file (- (System/currentTimeMillis) 60000 (* 1000 (count text)))))
+          (.setLastModified file (swap! clock + 1000)))
       (io/delete-file file))))
 
 (def ^:private files
