@@ -200,6 +200,14 @@
              (is (= #{["sum" 0] ["total" 0] ["adds" 0]} (set (remove (comp nil? first) (rows answer))))))
            (is (= ["adds"] (keep first (rows (ask* "affected" "to" "feature" "tests" "true")))) "since its parent")
            (is (= {"add" 0 "x" 0 "-main" 1} (dissoc (into {} (rows (ask* "affected" "from" two "to" "main"))) nil)))))
+       (testing "what a change may affect while someone pushes"
+         (let [changed code/changed
+               six (delay (commit! work {"test/app/total_test.clj" "(ns app.total-test (:require [app.total :as t] [clojure.test :refer [deftest is]]))\n(deftest adds (is (= 4 (t/total))))\n"} "six")
+                          (git work "push" "-q" (url "ada" "/ada/app") "feature")
+                          (ask* "uses" "name" "app.total/total" "ref" "feature"))]
+           (with-redefs [code/changed (fn [& args] @six (apply changed args))]
+             (is (= [["adds" 0]] (keep (fn [{:keys [name distance]}] (when name [name distance]))
+                                       (:rows (ask* "affected" "to" "feature" "tests" "true"))))))))
        (testing "what cannot be answered"
          (are [expected actual] (= expected actual)
            [404 "Unknown question: nonsense"] (ask* "nonsense")

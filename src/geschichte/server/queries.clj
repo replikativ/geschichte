@@ -202,17 +202,19 @@
 
 (defn- affected
   "What the changes since `from`, or in the last commit, may affect at a ref."
-  [{:keys [conn] :as object-store} {:keys [current] :as indexer} readers {:strs [from to tests]} opts]
+  [{:keys [conn] :as object-store} indexer readers {:strs [from to tests]} opts]
   (let [ref (indexed! indexer object-store readers to)
-        ;; What the index has, also when someone pushes meanwhile.
-        tip (get @current [conn ref])
+        ;; One state of the index and its commit, also when someone pushes meanwhile.
+        db @conn
+        index (reify clojure.lang.IDeref (deref [_] db))
+        tip (code/indexed-commit db ref)
         base (if from
                (let [from (commit-of object-store from)]
                  (or (reachable/merge-base object-store from tip)
                      (refuse! 400 (str "Nothing in common with " from))))
                (first (:parents (reachable/commit object-store tip))))
         changes (code/changed conn base tip {:object-store object-store :readers (readers conn ref object-store)})
-        rows (code/affected conn changes (assoc opts :ref ref :object-store object-store))]
+        rows (code/affected index changes (assoc opts :ref ref :object-store object-store))]
     {:from base :to tip :unknown (:unknown (meta rows))
      :rows (if (= "true" tests) (filterv (comp code/test-file? :path) rows) rows)}))
 
