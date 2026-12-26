@@ -26,6 +26,7 @@ jobs:
               -H:DeadlockWatchdogInterval=60 -H:-UnlockExperimentalVMOptions
           - os: macos-15-intel
             artifact: geschichte-macos-amd64
+    name: native-cli (${{ matrix.os }}, ${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
