@@ -9,12 +9,13 @@
    coordinates in both inputs.  Rendering is a separate concern, so comparison
    normalisation (ignore-case/whitespace, later gitattributes-style drivers)
    never destroys the original text shown to a user."
-  (:require [geschichte.budget :as budget]))
+  (:require [clojure.string :as str]
+            [geschichte.budget :as budget]))
 
 (def ^:private default-max-trace-cells
-  ;; Myers' ordinary case is excellent, but retaining every frontier for
-  ;; backtracking becomes quadratic for unrelated inputs.  Keep the experiment
-  ;; predictably bounded until the linear-space bisect kernel lands.
+  ;; Myers' ordinary case is excellent, but the frontiers retained for
+  ;; backtracking grow with the square of the number of edits. This allows about
+  ;; 2800 of them, in 32 MB.
   8000000)
 
 (defn text-lines
@@ -52,9 +53,9 @@
   #?(:clj (int-array n)
      :cljs (js/Int32Array. n)))
 
-(defn- buffer-copy [buf]
-  #?(:clj (aclone ^ints buf)
-     :cljs (.slice buf)))
+(defn- buffer-copy [buf start end]
+  #?(:clj (java.util.Arrays/copyOfRange ^ints buf (int start) (int end))
+     :cljs (.slice buf start end)))
 
 (defn- bget [buf i]
   #?(:clj (aget ^ints buf i)
@@ -83,10 +84,13 @@
   (budget/charge! operation :text-work (max 1 (if (string? a) (count a) 1) (if (string? b) (count b) 1)))
   (= a b))
 
-(defn- trace-copy [operation buf width]
-  (budget/charge! operation :text-trace-cells width)
-  (budget/charge! operation :text-work width)
-  (buffer-copy buf))
+(defn- trace-copy
+  "The diagonals -d to d of the frontier `buf`, the only ones reached by d edits."
+  [operation buf offset d]
+  (let [width (inc (* 2 d))]
+    (budget/charge! operation :text-trace-cells width)
+    (budget/charge! operation :text-work width)
+    (buffer-copy buf (- offset d) (+ offset d 1))))
 
 (defn- coalesce-steps
   "Turn source-order unit steps into coordinate ranges."
@@ -140,10 +144,10 @@
         v (int-buffer width)]
     (loop [d 0
            trace []]
-      (if (or (> (* (inc d) width) max-trace-cells)
+      (if (or (> (* (inc d) (inc d)) max-trace-cells)
               (> d max-d))
         (if operation
-          (budget/exceed! operation :text-trace-cells max-trace-cells (* (inc d) width))
+          (budget/exceed! operation :text-trace-cells max-trace-cells (* (inc d) (inc d)))
           (fallback-steps n m))
         (let [done
               (loop [k (- d)]
@@ -174,8 +178,8 @@
                       true
                       (recur (+ k 2))))))]
           (if-not done
-            (recur (inc d) (conj trace (trace-copy operation v width)))
-            (let [trace' (conj trace (trace-copy operation v width))]
+            (recur (inc d) (conj trace (trace-copy operation v offset d)))
+            (let [trace' (conj trace (trace-copy operation v offset d))]
               (loop [depth d
                      x n
                      y m
@@ -191,14 +195,16 @@
                   (let [_ (budget/charge! operation :text-work 1)
                         previous (nth trace' (dec depth))
                         k (- x y)
-                        idx (+ offset k)
+                        ;; Diagonal 0 is in the middle of what was kept.
+                        previous-offset (dec depth)
+                        idx (+ previous-offset k)
                         prev-k (if (or (= k (- depth))
                                        (and (not= k depth)
                                             (< (bget previous (dec idx))
                                                (bget previous (inc idx)))))
                                  (inc k)
                                  (dec k))
-                        prev-x (bget previous (+ offset prev-k))
+                        prev-x (bget previous (+ previous-offset prev-k))
                         prev-y (- prev-x prev-k)
                         [x' _ reversed']
                         (loop [sx x sy y acc reversed]
@@ -271,12 +277,11 @@
          comparison-keys
          (fn [{:keys [lines final-newline?]}]
            (let [keys (mapv normalize lines)]
-             (if (seq keys)
-               ;; A final newline is part of the file's bytes. Decorate only
-               ;; the final comparison key so `"a"` and `"a\n"` become a
+             (if (and (seq keys) (not final-newline?))
+               ;; A newline is part of a line. Decorate the comparison key of
+               ;; a final line that lacks it so `"a"` and `"a\n"` become a
                ;; one-line replacement while their rendered text stays `a`.
-               (assoc keys (dec (count keys))
-                      [::final-line (peek keys) final-newline?])
+               (conj (pop keys) [::unended (peek keys)])
                keys)))
          result (diff-lines (:lines a) (:lines b)
                             (assoc (or opts {})
@@ -361,19 +366,37 @@
                :lines lines}))
           merged)))
 
+(defn heading-pattern
+  "What the lines that start a definition look like in the file `path`. As in Git
+  they are those that are not indented; in Lisps they start with a parenthesis."
+  [path]
+  (if (re-find #"\.(clj[cdsx]?|bb|cljd|edn|lisp|lsp|el|scm|ss|rkt|sld)$" (str path))
+    #"^\("
+    #"^[A-Za-z_$]"))
+
 (defn unified
   "Render a structured diff as a unified patch.
 
-   Options: `:a-name`, `:b-name`, and `:context` (default 3). The renderer is
-   portable and preserves missing-final-newline markers."
+   Options: `:a-name`, `:b-name`, and `:context` (default 3). With `:heading`,
+   a pattern, a hunk's first line ends with the last line before it that matches,
+   to name the definition the hunk is in; see `heading-pattern`. The renderer is portable and
+   preserves missing-final-newline markers."
   ([result] (unified result nil))
   ([{:keys [a-lines b-lines a-final-newline? b-final-newline?] :as result}
-    {:keys [a-name b-name context]
+    {:keys [a-name b-name context heading]
      :or {a-name "a" b-name "b" context 3}}]
    (let [ops (operations result)
          hunks (group-hunks ops context)
          a-total (count a-lines)
-         b-total (count b-lines)]
+         b-total (count b-lines)
+         heading (fn [a-offset]
+                   (when heading
+                     (loop [index (dec a-offset)]
+                       (when-not (neg? index)
+                         (let [line (nth a-lines index)]
+                           (if (re-find heading line)
+                             (str " " (str/trimr (subs line 0 (min 80 (count line)))))
+                             (recur (dec index))))))))]
      (if (empty? hunks)
        ""
        (apply str
@@ -406,5 +429,6 @@
                                        (str start "," count)))]
                     (apply str
                            (str "@@ -" (range-text a-start a-count)
-                                " +" (range-text b-start b-count) " @@\n")
+                                " +" (range-text b-start b-count) " @@"
+                                (heading a-offset) "\n")
                            body)))))))))
