@@ -36,6 +36,13 @@
                files (if tip (files-in object-store (:tree (reachable/commit object-store tip))) {})]
            (lesart/settings (keys files) #(String. ^bytes (store/read-payload object-store (files %)) "UTF-8"))))))))
 
+(defn readers-of
+  "The readers of the `:formats` for files that are in no commit: `paths` are all of
+  them and `read` returns the bytes of one, nil if it is gone."
+  [paths read {:keys [formats]}]
+  (lesart/readers (assoc (dissoc (lesart/settings paths (fn [path] (let [^bytes payload (or (read path) (byte-array 0))] (String. payload "UTF-8")))) :unreadable)
+                         :formats formats)))
+
 (defn readers
   "The readers of the `:formats`, those of `lesart.core/source` if not given, with
   the `settings` of a branch:

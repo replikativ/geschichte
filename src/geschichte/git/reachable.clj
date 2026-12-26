@@ -108,6 +108,29 @@
           (do (run! visit! parents) (recur))
           false)))))
 
+(defn merge-base
+  "The best common ancestor of two commits, which `git merge-base` prints, or nil."
+  [object-store left right]
+  (let [queue ^PriorityQueue (newest-first)
+        ;; Whose ancestor it is, 1 and 2, and 4 for ancestors of a common one.
+        flags (HashMap.)
+        visit! (fn [oid ^long flag]
+                 (let [before (long (.getOrDefault flags oid 0))
+                       after (bit-or before flag)]
+                   (when-not (= before after)
+                     (.put flags oid after)
+                     (.add queue (parse-commit oid (:payload (require-stored object-store oid :commit)))))))]
+    (visit! left 1)
+    (visit! right 2)
+    (loop [found []]
+      (if (some (fn [{:keys [oid]}] (zero? (bit-and 4 (long (.get flags oid))))) queue)
+        (let [{:keys [oid parents]} (.poll queue)
+              flag (long (.get flags oid))
+              common? (= 3 (bit-and 3 flag))]
+          (run! #(visit! % (if common? 7 flag)) parents)
+          (recur (cond-> found (and common? (zero? (bit-and 4 flag))) (conj oid))))
+        (first (remove #(bit-test (long (.get flags %)) 2) found))))))
+
 (defn common-haves
   "What the `haves` of a receiver say about it, as Git's server reads them.
   `:common` are those stored here, without the parents of earlier ones;

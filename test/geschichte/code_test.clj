@@ -157,7 +157,7 @@
       (commit! conn "one" {"a.clj" a})
       (commit! conn "two" {"b.clj" b})
       (is (thrown? Exception
-                   (with-redefs [code/index-files! (fn [& _] (throw (Exception. "stopped")))]
+                   (with-redefs [code/index-tree! (fn [& _] (throw (Exception. "stopped")))]
                      (code/index! conn))))
       (is (= [] (code/definitions conn "app.a/f")))
       (is (= 0 (:commits (code/index! conn))))
@@ -267,7 +267,7 @@
                                           "(defn- tested [])" "(defn- used [])" "(defn public [] (used))" "(defrecord R [])"
                                           "(defn -main [])" "(defn ^:export start [])" "(def r (->R))"]})
       (code/index! conn)
-      (let [unused (fn [& [opts]] (mapv (juxt :name (comp :message :since) :tests?) (code/unused conn opts)))]
+      (let [unused (fn [& [opts]] (mapv (juxt :name (comp :message :since) :tests?) (code/unused conn (assoc opts :since? true))))]
         (is (= [["never" nil nil] ["self" nil nil] ["tested" nil true]] (unused)))
         (commit! conn "four" {"src/b.clj" nil})
         (code/index! conn)

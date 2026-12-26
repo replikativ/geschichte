@@ -446,7 +446,7 @@
                       "-u" :flag "--untracked-files" :flag}
                      [#(or (str/starts-with? % "--untracked-files=")
                            (boolean (re-matches #"-u(?:no|normal|all)" %)))])
-  (let [rules (ignore/rules conn)
+  (let [ignoring (ignore/ignoring (ignore/rules conn))
         untracked-mode (or (some (fn [arg]
                                    (cond
                                      (str/starts-with? arg "--untracked-files=")
@@ -459,7 +459,7 @@
         entries (->> (repo/status-entries conn)
                      (keep (fn [{:keys [path worktree] :as entry}]
                              (let [ignored? (and (= :untracked worktree)
-                                                 (ignore/ignored? rules path))
+                                                 (ignoring path))
                                    entry (cond
                                            (and ignored? show-ignored?)
                                            (assoc entry :worktree :ignored)
@@ -504,7 +504,7 @@
         paths (remove #(or (= % "-A") (= % "--all")
                            (= % "-u") (= % "--update") (= % "--")
                            (= % "-f") (= % "--force")) args)
-        rules (ignore/rules conn)]
+        ignoring (ignore/ignoring (ignore/rules conn))]
     (let [tracked (distinct (concat (keys (query/stage @conn)) (keys (repo/unmerged conn))))
           worktree (repo/files conn)
           candidates (vec (distinct (concat tracked worktree)))
@@ -536,16 +536,17 @@
           selected (vec (distinct selected))]
       (when (and (not all?) (not update?) (not dot?) (empty? paths))
         (throw (ex-info "Nothing specified, nothing added" {})))
-      (let [ignored (when-not force? (filter #(ignore/ignored? rules %) selected))]
+      (let [tracked? (set tracked)
+            ;; The rules are about files that are not tracked.
+            ignored? #(and (not force?) (not (tracked? %)) (ignoring %))
+            ignored (filter ignored? selected)]
         (when (and (seq ignored) (not all?) (not dot?))
           (throw (ex-info
                   (str "The following paths are ignored by one of your .gitignore files:\n"
                        (str/join "\n" ignored)
                        "\nUse -f if you really want to add them.")
                   {:paths ignored})))
-        (repo/stage! conn (if force?
-                            selected
-                            (vec (remove #(ignore/ignored? rules %) selected))))
+        (repo/stage! conn (vec (remove ignored? selected)))
         (ok)))))
 
 (defn- option-value [args short long]
@@ -1751,7 +1752,7 @@
         nul? (boolean (some #{"-z"} args))
         others? (boolean (some #{"-o" "--others"} args))
         ignored? (boolean (some #{"-i" "--ignored"} args))
-        rules (ignore/rules conn)
+        ignoring (ignore/ignoring (ignore/rules conn))
         tracked (->> index
                      (keep (fn [[path entry]]
                              (when (and (= :present (:state entry)) (not (open path))) path)))
@@ -1761,8 +1762,8 @@
         untracked (remove tracked-set (repo/files conn))
         pathspecs (vec (remove #(or (= % "--") (str/starts-with? % "-")) args))
         selected (cond
-                   ignored? (filter #(ignore/ignored? rules %) untracked)
-                   others? (ignore/filter-visible rules untracked)
+                   ignored? (filter ignoring untracked)
+                   others? (remove ignoring untracked)
                    :else tracked)
         selected (filter #(path-selected? pathspecs %) selected)
         selected (sort selected)
@@ -2080,13 +2081,8 @@
                    (mapv #(or (repo-relative %)
                               (throw (ex-info "path is outside repository"
                                               {:path %})))))
-        rules (ignore/rules conn)
-        matches (keep (fn [path]
-                        (when (ignore/ignored? rules path)
-                          (let [rule (last (filter #(re-matches (:regex %) path)
-                                                   rules))]
-                            [path rule])))
-                      paths)]
+        ignoring (ignore/ignoring (ignore/rules conn))
+        matches (keep (fn [path] (when-let [rule (ignoring path)] [path rule])) paths)]
     {:stdout (if quiet? ""
                  (apply str
                         (map (fn [[path rule]]
@@ -2350,10 +2346,10 @@
                                            {:path %}))) specs)
                 [cwd-relative])
         tracked (set (keys (query/stage @conn)))
-        rules (ignore/rules conn)
+        ignoring (ignore/ignoring (ignore/rules conn))
         selected (->> (repo/files conn)
                       (remove tracked)
-                      (remove #(ignore/ignored? rules %))
+                      (remove ignoring)
                       (filterv #(path-selected? specs %)))]
     (when-not (or dry-run? force?)
       (throw (ex-info "clean.requireForce defaults to true; use -n or -f" {})))

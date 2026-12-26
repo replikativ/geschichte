@@ -69,10 +69,11 @@ map decoder only for differential diagnostics.
 
 `ges db query` exposes repository Datalog without colliding with Git command
 names. After the query come its inputs, as EDN. With `%` among them, the query can
-call the [rules for code](code-search.md#rules):
+call the [rules for code](code-search.md#rules), where `"worktree"` stands for the
+files as they are. This also works in a Git checkout, see there:
 
 ```console
-$ ges db query '[:find ?ns :in $ % ?ref :where (depends-on ?ref ?ns ?ns)]' '"refs/heads/main"'
+$ ges db query '[:find ?ns :in $ % ?ref :where (depends-on ?ref ?ns ?ns)]' '"worktree"'
 ```
 
 See `ges db --help` for the administrative surface and

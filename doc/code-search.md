@@ -19,6 +19,9 @@ The answers combine with each other and with the commits in one Datalog query.
 
 ## On the command line
 
+`ges code` answers about the files as they are in the directory, with what is not
+committed. It works in any Git checkout; nothing has to be imported.
+
 ```console
 $ ges code uses datahike.versioning/branch!
 src/datahike/api/impl.cljc:400: (defn branch! [conn from new-branch]
@@ -30,20 +33,30 @@ $ ges code definitions datahike.versioning/branch!
 $ ges code history datahike.versioning/branch!
 $ ges code impact datahike.versioning/branch!  # also what uses its users, and so on
 $ ges code impact --tests datahike.db/with     # only tests, the nearest first
-$ ges code unused                              # private, and nothing refers to it
-src/datahike/query/plan.cljc:1002: (defn- build-entity-groups ; unused since 2ad28fdbe7 2026-05-12 fix(query/planner): …
-$ ges code changed v0.8.2000 src               # definitions, not lines
+$ ges code changed                             # what is not committed, by definition
+M src/datahike/gc.cljc:446: datahike.gc/gc-storage!
+$ ges code changed v0.8.2000 src               # since a revision
 M src/datahike/api/impl.cljc:89: datahike.api.impl/create-database
 A src/datahike/api/impl.cljc:431: datahike.api.impl/fast-forward!
 ...
+$ ges code affected --tests                    # the tests to run for it
+$ ges code affected --tests --merge-base main  # … for all that a branch did
+$ ges code unused                              # private, and nothing refers to it
+$ ges code unused --since                      # and since which commit
+src/datahike/query/plan.cljc:1002: (defn- build-entity-groups ; unused since 2ad28fdbe7 2026-05-12 fix(query/planner): …
 ```
 
 `impact` prints the distance in front: 1 for what uses the name itself. It does
-not see calls that go through a protocol. `unused` is for Clojure; with `--all` it
-also lists public definitions, which others may use from outside, or a macro. It
-says so when only tests use one. `changed` takes a revision or a range like
-`v1..v2`, and says what was added (`A`), edited (`M`), moved to another file (`R`)
-or removed (`D`).
+not see calls that go through a protocol. `affected` does the same for all that
+changed since a revision, `HEAD` if none is given, with the changed forms first (0).
+`unused` is for Clojure; with `--all` it also lists public definitions, which others
+may use from outside, or a macro. It says so when only tests use one.
+
+`changed` compares as `git diff` does: with nothing for what is not committed, a
+revision, a range like `v1..v2`, `main...` or `--merge-base main` for what was done
+since a branch left `main`. It says what was added (`A`), edited (`M`), moved to
+another file (`R`) or removed (`D`), and what reads as before while its names mean
+something else (`N`), because the `ns` form requires another namespace, say.
 
 The native `ges` also reads Python, TypeScript, Go, Java, Rust, Markdown and Office
 files, by the names of `geschichte.code.lesart` below:
@@ -58,12 +71,43 @@ $ ges code history docs/plan.md#property-status
 On the JVM it reads those whose aliases are given. Files that could not be read
 completely are named on standard error.
 
-These commands look at the current branch as committed, not at uncommitted
-changes. They first bring the index up to date, which takes a moment for a new
-commit, and for the whole history the first time. They exit with 1 when they
-find nothing.
+The files are those that `git status` would look at: tracked, or not ignored. Only
+those that changed since the last question are read, so that the first question takes
+some seconds and the others a fraction of one. `history` and `unused --since` are about
+commits and first read all of them, which takes a minute or two for some thousand.
+
+Beside Git the index is a Datahike database in `.git/geschichte`, one for each work
+tree, which can be deleted at any time. Git's objects are read where they are.
+`ges db query` queries it, with `"worktree"` as the name of these files:
+
+```console
+$ ges db query '[:find [?name ...] :in $ % :where (uses "worktree" ?form "clojure.core/eval") [?form :code.form/name ?name]]'
+```
+
+A Geschichte repository has the index in its own database. Without files in a
+directory, as on a server (`--repo`), the answers are about what is committed. The
+commands exit with 1 when they find nothing.
 
 ## From Clojure
+
+`geschichte.code.project` asks what `ges code` does, and is made to stay open, in a
+REPL or for an agent. Each question looks for changed files first:
+
+```clojure
+(require '[geschichte.code.project :as project])
+
+(def p (project/open "path/to/project"))     ; Git or Geschichte; close it with .close
+(project/uses p "app.core/start")
+(project/changed p)                          ; :change, :path, :line, :before, :after
+(project/changed p "main" {:merge-base? true})
+(project/affected p "HEAD" {:tests? true})   ; the tests to run, the nearest first
+(project/history p "app.core/start")
+```
+
+`(project/of conn)` is about the worktree in a Geschichte database, as
+`repo/write!` leaves it, without a directory.
+
+Below that, `geschichte.code` has the index of any ref:
 
 ```clojure
 (require '[geschichte.code :as code])
@@ -76,11 +120,14 @@ find nothing.
 ;;      :ns "datahike.api.impl" :defines ["datahike.api.impl/branch!"] :text "(defn …"} …]
 (code/definitions conn "datahike.versioning/branch!")
 (code/impact conn "datahike.versioning/branch!")   ; the same with :distance
-(code/unused conn)                                 ; the same with :since, a commit
+(code/unused conn {:since? true})                  ; the same with :since, a commit
 (code/changed conn "2181eb4…" "ebbd623…")          ; :change, :before and :after
 (code/history @conn "datahike.versioning/branch!")
 ;; => [{:commit "ebbd623…" :time … :author … :message … :path … :before nil :after "(defn …"} …]
 ```
+
+`index-files!` indexes files that are in no commit under a name of your own, which
+the others then take as `:ref`.
 
 The first three and `unused` take `{:brief? true}`: the maps then have the first
 line as the `:summary` instead of the `:text`, which is faster for long lists. In a
@@ -152,7 +199,7 @@ So these are plain queries:
 ### Rules
 
 `code/rules` has rules to build on. `?ref` is the name of a ref, like
-`"refs/heads/main"`:
+`"refs/heads/main"`, or `"worktree"` for the files as they are:
 
 | rule | |
 |---|---|
