@@ -184,8 +184,9 @@
                :geschichte.commit/git-oid commit-oid})
             frontier)
       (map
-       (fn [[commit-oid {:keys [author message parents]}]]
-         (let [{:keys [identity time]} (identity-and-time author)]
+       (fn [[commit-oid {:keys [author committer message parents]}]]
+         (let [{:keys [identity time]} (identity-and-time author)
+               {committer :identity committed :time} (when committer (identity-and-time committer))]
            (cond-> {:geschichte.commit/id (get id-by-oid commit-oid)
                     :geschichte.commit/git-oid commit-oid
                     ;; Git conventionally stores one framing newline at the
@@ -195,6 +196,10 @@
                     :geschichte.commit/message (str/replace message #"\n$" "")
                     :geschichte.commit/author identity
                     :geschichte.commit/time time}
+             (and committer (not= committer identity))
+             (assoc :geschichte.commit/committer committer)
+             (and committed (not= committed time))
+             (assoc :geschichte.commit/committer-time committed)
              (seq parents)
              (assoc :geschichte.commit/parents
                     (mapv (fn [parent]
@@ -278,6 +283,16 @@
            (let [{:keys [ids tx]} (history conn object-store [oid] history-materialization-limit opts)]
              (d/transact conn (into (schema/missing-commit-identity (d/schema @conn)) tx))
              (ids oid)))))))
+
+(defn record-older!
+  "Record the commit `oid`, of which only the existence is known, and those below
+  it. Returns its id, or nil if the Git commit is not stored here."
+  [conn oid]
+  (store/with-store
+    conn
+    (fn [object-store]
+      (when (store/object object-store oid)
+        (record-history! conn oid {:object-store object-store})))))
 
 (defn history-tx
   "What `record-history!` would transact for the stored Git commits `oids`, as

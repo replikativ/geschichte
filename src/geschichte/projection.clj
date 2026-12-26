@@ -94,15 +94,31 @@
                 "\n"))
      marker)))
 
+(defn- own-store
+  "The store that lies next to `marker`, if it is the one `path` means. It has
+  another path than the marker says when the checkout was copied or moved."
+  ^File [^File marker path]
+  (when path
+    (let [configured (io/file path)
+          beside (io/file (.getParentFile marker) (.getName configured))]
+      (when (and (= metadata-directory (.getName (.getParentFile marker)))
+                 (or (not (.isAbsolute configured))
+                     (= metadata-directory (some-> (.getParentFile configured) .getName)))
+                 (.isDirectory beside))
+        (canonical-file beside)))))
+
 (defn- resolve-store-path [^File marker config]
-  (let [path (get-in config [:store :path])]
-    (if (and path (not (.isAbsolute (io/file path))))
-      (assoc-in config [:store :path]
-                (.getPath (canonical-file (io/file (.getParentFile marker) path))))
-      config)))
+  (let [path (get-in config [:store :path])
+        found (or (own-store marker path)
+                  (when (and path (not (.isAbsolute (io/file path))))
+                    (canonical-file (io/file (.getParentFile marker) path))))]
+    (cond-> config found (assoc-in [:store :path] (.getPath ^File found)))))
 
 (defn read-marker
-  "Read either a projection marker or a legacy raw Datahike config file."
+  "Read either a projection marker or a legacy raw Datahike config file.
+
+  A checkout that was copied or moved as a whole uses the store that came with
+  it, not the one it was copied from."
   [marker]
   (let [^File marker (canonical-file marker)
         value (edn/read-string (slurp marker))
@@ -113,8 +129,12 @@
                (.getParentFile marker))
         workspace-branch (or (:workspace/branch value)
                              (:branch config) :db)
+        ;; A linked worktree has no store of its own, the checkout it belongs to
+        ;; has one.
         canonical-marker (canonical-file
-                          (or (:workspace/canonical-marker value) marker))]
+                          (or (when-not (own-store marker (get-in config [:store :path]))
+                                (:workspace/canonical-marker value))
+                              marker))]
     {:root root :marker marker :projection? wrapped?
      :config (assoc (resolve-store-path marker config)
                     :branch workspace-branch)

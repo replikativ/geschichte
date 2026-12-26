@@ -107,19 +107,7 @@
 (defn reachable-ids
   "Return the logical commit IDs reachable from `commit`, including itself."
   [conn commit]
-  (loop [pending [commit], seen #{}]
-    (if-let [commit (peek pending)]
-      (let [pending (pop pending)
-            id (:geschichte.commit/id commit)]
-        (if (contains? seen id)
-          (recur pending seen)
-          (recur (into pending
-                       (keep (fn [parent]
-                               (repo/commit-by-id
-                                conn (:geschichte.commit/id parent))))
-                       (:geschichte.commit/parents commit))
-                 (conj seen id))))
-      seen)))
+  (into #{} (map :geschichte.commit/id) (repo/walk conn {:starts [commit]})))
 
 (defn selection
   "Translate a Git revision or range into graph traversal starts/exclusions.

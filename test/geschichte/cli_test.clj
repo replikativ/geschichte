@@ -1,5 +1,6 @@
 (ns geschichte.cli-test
   (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
@@ -240,6 +241,47 @@
     (is (zero? (:exit (run root ["worktree" "remove" (.getPath second)]))))
     (is (= 1 (count (edn/read-string
                      (:stdout (run root ["workspace" "list"]))))))))
+
+(deftest a-copied-or-moved-checkout-uses-its-own-store
+  (let [parent (.toFile
+                (java.nio.file.Files/createTempDirectory
+                 "geschichte-copy-"
+                 (make-array java.nio.file.attribute.FileAttribute 0)))
+        file #(java.io.File. parent (str %))
+        run (fn [name & args]
+              (let [{:keys [exit stdout stderr]}
+                    (cli/run (into ["-C" (.getPath (file name)) "-c" "user.name=Ada"] args))]
+                (is (zero? exit) stderr)
+                stdout))
+        copy! (fn [from to]
+                (doseq [source (file-seq (file from))
+                        :let [target (java.io.File. (file to)
+                                                    (str (.relativize (.toPath (file from))
+                                                                      (.toPath source))))]]
+                  (if (.isDirectory source) (.mkdirs target) (io/copy source target))))
+        subjects #(str/split-lines (run % "log" "--format=%s"))]
+    (.mkdirs (file "root"))
+    (run "root" "init")
+    (spit (file "root/base.txt") "base\n")
+    (run "root" "add" "-A")
+    (run "root" "commit" "-m" "base")
+    (run "root" "worktree" "add" (.getPath (file "linked")) "main")
+    (copy! "root" "copy")
+    (testing "a commit in the copy is not one in the original"
+      (spit (file "copy/base.txt") "copy\n")
+      (run "copy" "commit" "-am" "in the copy")
+      (is (= ["in the copy" "base"] (subjects "copy")))
+      (is (= ["base"] (subjects "root")))
+      (is (= "base\n" (slurp (file "root/base.txt")))))
+    (testing "worktrees stay with the original"
+      (is (= (.getCanonicalFile (projection/marker-file (file "root")))
+             (:canonical-marker (projection/read-marker (projection/marker-file (file "linked"))))))
+      (is (= 1 (count (edn/read-string (run "copy" "workspace" "list")))))
+      (is (= 2 (count (edn/read-string (run "root" "workspace" "list"))))))
+    (testing "a checkout can be moved"
+      (is (.renameTo (file "copy") (file "moved")))
+      (is (= ["in the copy" "base"] (subjects "moved")))
+      (is (= "" (run "moved" "status" "--short"))))))
 
 (deftest physical-workspace-removal-and-pruning-are-conservative
   (let [parent (.toFile

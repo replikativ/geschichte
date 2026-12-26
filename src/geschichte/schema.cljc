@@ -14,6 +14,10 @@
    ;; presence also selects the corrected Git identity projection.
    {:db/ident :geschichte.commit/committer
     :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one}
+   ;; When an imported commit was made, if its author wrote it at another time.
+   {:db/ident :geschichte.commit/committer-time
+    :db/valueType :db.type/instant
     :db/cardinality :db.cardinality/one}])
 
 (def git-content

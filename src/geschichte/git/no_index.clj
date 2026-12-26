@@ -113,7 +113,8 @@
           (if (and left-text right-text)
             (str header
                  (diff/unified (diff/diff-text left-text right-text)
-                               {:a-name a-name :b-name b-name :context context}))
+                               {:a-name a-name :b-name b-name :context context
+                                :heading (diff/heading-pattern (if right right-label left-label))}))
             (str header "Binary files " a-name " and " b-name " differ\n")))))))
 
 (defn run [cwd args]

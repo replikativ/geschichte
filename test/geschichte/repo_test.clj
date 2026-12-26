@@ -184,6 +184,28 @@
         (is (seq (repo/prepared-commit-tx @conn plan))))
       (finally (cleanup f)))))
 
+(deftest prepared-changes-do-not-depend-on-the-commit-id-a-transaction-sees
+  ;; Datahike's writer may apply a transaction to the result of the one before,
+  ;; which has all its data but not the id of its commit yet.
+  (let [{:keys [conn] :as f} (fixture)
+        chained #(assoc-in % [:meta :datahike/commit-id] (random-uuid))]
+    (try
+      (repo/init! conn)
+      (repo/write! conn "a.md" (->bytes "one"))
+      (repo/stage-all! conn)
+      (let [plan (repo/prepare-commit conn {:message "One"})]
+        (is (= (repo/prepared-commit-tx @conn plan) (repo/prepared-commit-tx (chained @conn) plan))))
+      (let [basis (#'workspace/advance-basis @conn)
+            {:keys [checkpoint max-tx]} basis
+            later (:db-after (d/with @conn [{:geschichte.config/key "a" :geschichte.config/value "b"}]))]
+        (is (= [] (#'workspace/guarded-advance-tx (chained @conn) basis [])))
+        (is (= [] (#'workspace/guarded-publication-tx (chained @conn) checkpoint max-tx [])))
+        (testing "and changes that came in between are still seen, whatever that id is"
+          (is (= checkpoint (d/commit-id later)))
+          (is (thrown? Exception (#'workspace/guarded-advance-tx later basis [])))
+          (is (thrown? Exception (#'workspace/guarded-publication-tx later checkpoint max-tx [])))))
+      (finally (cleanup f)))))
+
 (deftest prepared-publication-is-bound-to-its-physical-workspace
   (let [{:keys [conn cfg] :as f} (fixture)]
     (try

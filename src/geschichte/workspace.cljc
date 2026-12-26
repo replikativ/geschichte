@@ -237,6 +237,7 @@
                           :geschichte.commit/message
                           :geschichte.commit/author
                           :geschichte.commit/committer
+                          :geschichte.commit/committer-time
                           :geschichte.commit/time
                           :geschichte.commit/git-oid])
       (seq parents) (assoc :geschichte.commit/parents parents)
@@ -346,6 +347,7 @@
       (concat
        ;; An older target may lack attributes the copied commits carry.
        (when (some #(or (:geschichte.commit/committer %)
+                        (:geschichte.commit/committer-time %)
                         (:geschichte.commit/first-parent %))
                    copied-commits)
          (schema/missing-commit-identity (d/schema target)))
@@ -441,11 +443,14 @@
   [[:db.fn/cas eid :geschichte.ref/target
     (when old [:geschichte.commit/id old]) [:geschichte.commit/id tip]]])
 
-(defn- guarded-publication-tx [db expected tx-data]
+(defn- guarded-publication-tx [db checkpoint max-tx tx-data]
   ;; O(1): never enumerate a raced, potentially larger target in the writer.
-  (when-not (= expected (d/commit-id db))
+  ;; `max-tx` is that of `checkpoint`. In a transaction function the commit id
+  ;; can be one of an earlier transaction: the writer goes on with results that
+  ;; are not committed yet.
+  (when-not (= max-tx (:max-tx db))
     (throw (ex-info "Canonical checkpoint changed while preparing publication"
-                    {:type ::stale-publication :expected-checkpoint expected
+                    {:type ::stale-publication :expected-checkpoint checkpoint
                      :checkpoint (d/commit-id db)})))
   tx-data)
 
@@ -507,7 +512,11 @@
               (throw (ex-info "Create-only publication cannot force an existing ref"
                               {:type ::invalid-publication-options})))
           canonical-db @canonical
-          _ (when expected-checkpoint (guarded-publication-tx canonical-db expected-checkpoint []))
+          _ (when (and expected-checkpoint (not= expected-checkpoint (d/commit-id canonical-db)))
+              (throw (ex-info "Canonical checkpoint changed since the caller inspected it"
+                              {:type ::stale-publication
+                               :expected-checkpoint expected-checkpoint
+                               :checkpoint (d/commit-id canonical-db)})))
           source-db @workspace
           source (atom source-db)
           ref (normalize-ref (or ref (repo/current-ref source)))
@@ -556,7 +565,7 @@
           tx-data (into (conj (into (:tx-data transfer) checkout) ref-update) tx-data)
           guard (or expected-checkpoint (when checked-out? (d/commit-id canonical-db)))
           tx-data (if guard
-                    [[:db.fn/call guarded-publication-tx guard tx-data]]
+                    [[:db.fn/call guarded-publication-tx guard (:max-tx canonical-db) tx-data]]
                     (into [[:db.fn/call unchanged-head-tx head]] tx-data))]
       (await (merge-data canonical #{workspace-head} tx-data))
       (cond-> {:ref ref
@@ -582,14 +591,14 @@
    :worktree (query/worktree db)})
 
 (defn- guarded-advance-tx [db basis tx-data]
-  ;; Refuse a raced snapshot before enumerating its index/worktree. The old
-  ;; complete-basis comparison already required this same checkpoint equality.
-  (when-not (= (:checkpoint basis) (d/commit-id db))
+  ;; Refuse a raced snapshot before enumerating its index/worktree. As in
+  ;; `guarded-publication-tx`, the commit id of `db` says nothing.
+  (when-not (= (:max-tx basis) (:max-tx db))
     (throw (ex-info "Workspace changed while preparing advance"
                     {:type ::stale-advance :ref (:ref basis)
                      :expected-checkpoint (:checkpoint basis)
                      :actual-checkpoint (d/commit-id db)})))
-  (when-not (= basis (advance-basis db))
+  (when-not (= (dissoc basis :checkpoint) (dissoc (advance-basis db) :checkpoint))
     (throw (ex-info "Workspace changed while preparing advance"
                     {:type ::stale-advance :ref (:ref basis)})))
   tx-data)

@@ -121,7 +121,8 @@
       code (assoc :code code)
       (and patch? (every? some? texts))
       (assoc :patch (diff/unified (diff/diff-text (first texts) (second texts))
-                                  {:a-name (if old (str "a/" path) "/dev/null")
+                                  {:heading (diff/heading-pattern path)
+                                   :a-name (if old (str "a/" path) "/dev/null")
                                    :b-name (if new (str "b/" path) "/dev/null")})))))
 
 (defn- difference

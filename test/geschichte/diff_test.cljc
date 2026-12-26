@@ -93,6 +93,32 @@
     (is (= [[:del "a"] [:add "a"]] (diff/operations result)))
     (is (re-find #"-a\n\\ No newline at end of file\n\+a\n" patch))))
 
+(deftest the-last-line-is-a-line-like-others
+  (testing "what follows it is an addition only"
+    (is (= [[:keep "a"] [:add "b"]] (diff/operations (diff/diff-text "a\n" "a\nb\n"))))
+    (is (= [[:keep "a"] [:del "b"]] (diff/operations (diff/diff-text "a\nb\n" "a\n")))))
+  (testing "unless it has no newline"
+    (is (= [[:del "a"] [:add "a"] [:add "b"]]
+           (diff/operations (diff/diff-text "a" "a\nb\n"))))))
+
+(deftest hunks-name-what-they-are-in
+  (let [lines (fn [changed]
+                (apply str (map #(str % "\n")
+                                (concat ["(defn first-one []" "  1)" "" "(defn second-one []"]
+                                        (map #(if (= changed %) "  changed" (str "  " %))
+                                             (range 8))))))
+        patch #(diff/unified (diff/diff-text (lines nil) (lines 6)) %)]
+    (is (re-find #"(?m)^@@ -8,5 \+8,5 @@$" (patch {})))
+    (is (re-find #"(?m)^@@ -8,5 \+8,5 @@ \(defn second-one \[\]$" (patch {:heading (diff/heading-pattern "a.clj")})))
+    (is (re-find #"(?m)^@@ -8,5 \+8,5 @@$" (patch {:heading (diff/heading-pattern "a.py")})))
+    (is (re-find #"(?m)^@@ -1 \+1 @@$"
+                 (diff/unified (diff/diff-text "a\n" "b\n") {:heading (diff/heading-pattern "a.py")})))))
+
+(deftest many-edits-in-a-long-file-are-found
+  (let [a (mapv str (range 20000))
+        b (vec (map-indexed (fn [index line] (if (zero? (mod index 40)) "changed" line)) a))]
+    (is (= 500 (count (filter #(= :insert (:op %)) (:edits (diff/diff-lines a b))))))))
+
 (deftest trace-budget-has-valid-bounded-fallback
   (let [a (mapv #(str "old-" %) (range 100))
         b (mapv #(str "new-" %) (range 100))
