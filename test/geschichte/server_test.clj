@@ -179,10 +179,27 @@
          (is (= ["-main"] (map :name (ask* "uses" "name" "app.core/add"))))
          (is (= ["-main"] (map :name (ask* "uses" "name" "app.core/add" "ref" "old"))))
          (is (= [one three] (map :commit (ask* "history" "name" "app.core/add"))))
+         (is (= [["(defn -main []" nil]] (map (juxt :summary :text) (ask* "uses" "name" "app.core/add"))))
+         (is (= ["(defn -main []\n  (core/add 1 2))"] (map :text (ask* "uses" "name" "app.core/add" "text" "true"))))
          (testing "follow the next push"
            (commit! work {"src/app/more.clj" "(ns app.more (:require [app.core :refer [add]]))\n(def x (add 1 1))\n"} "four")
            (git work "push" "-q" (url "ada" "/ada/app") "main")
            (is (= #{"-main" "x" "app.more"} (into #{"app.more"} (map :name) (ask* "uses" "name" "app.core/add"))))))
+       (testing "what a change may affect"
+         (git work "checkout" "-q" "-b" "feature" one)
+         (let [five (commit! work {"src/app/core.clj" (str/replace core "add" "sum")
+                                   "src/app/total.clj" "(ns app.total (:require [app.core :refer [sum]]))\n(defn total [] (sum 1 2))\n"
+                                   "test/app/total_test.clj" "(ns app.total-test (:require [app.total :as t] [clojure.test :refer [deftest is]]))\n(deftest adds (is (= 3 (t/total))))\n"}
+                             "five")
+               rows (fn [answer] (map (juxt :name :distance) (:rows answer)))]
+           (git work "push" "-q" (url "ada" "/ada/app") "feature")
+           (is (= {:rows [["total" 1] ["adds" 2]] :unknown []}
+                  (-> (ask* "impact" "name" "app.core/sum" "ref" "feature") (as-> answer (assoc answer :rows (rows answer))))))
+           (let [answer (ask* "affected" "from" "main" "to" "feature")]
+             (is (= [one five] ((juxt :from :to) answer)) "since the branch left main")
+             (is (= #{["sum" 0] ["total" 0] ["adds" 0]} (set (remove (comp nil? first) (rows answer))))))
+           (is (= ["adds"] (keep first (rows (ask* "affected" "to" "feature" "tests" "true")))) "since its parent")
+           (is (= {"add" 0 "x" 0 "-main" 1} (dissoc (into {} (rows (ask* "affected" "from" two "to" "main"))) nil)))))
        (testing "what cannot be answered"
          (are [expected actual] (= expected actual)
            [404 "Unknown question: nonsense"] (ask* "nonsense")
@@ -191,7 +208,9 @@
            [404 "Not a file: src"] (ask* "file" "path" "src")
            [404 "Not a directory: README.md"] (ask* "tree" "path" "README.md")
            [404 "Unknown ref: nowhere"] (ask* "uses" "name" "x" "ref" "nowhere")
-           [400 "The parameter 'name' is missing"] (ask* "uses")))
+           [400 "The parameter 'name' is missing"] (ask* "uses")
+           [404 "Unknown ref: nowhere"] (ask* "affected" "to" "nowhere")
+           [404 "Unknown revision: nowhere"] (ask* "affected" "from" "nowhere")))
        (testing "in EDN"
          (let [{:keys [type body]} (ask server "bob" "/ada/app/-/uses?name=app.core/add" "application/edn")]
            (is (= "application/edn; charset=utf-8" type))

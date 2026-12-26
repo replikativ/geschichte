@@ -59,7 +59,9 @@ Below `/-/` of a repository are answers in JSON, or in EDN with
 | `file` | `rev`, `path` | the bytes of a file |
 | `diff` | `from`, `to`, `path`, `patch` | what changed between two commits, or since the parent of `to`: for each file its `patch`, and as `code` the definitions that changed and what they affect |
 | `definitions` | `name`, `ref` | where a name is defined |
-| `uses` | `name`, `ref` | what refers to it |
+| `uses` | `name`, `ref`, `text` | what refers to it |
+| `impact` | `name`, `ref`, `text` | what refers to it, what refers to that, and so on |
+| `affected` | `from`, `to`, `tests`, `text` | what the changes on a branch may affect: those since `to` left `from`, or in its last commit |
 | `history` | `name`, `ref` | the commits that changed its definition |
 
 ```console
@@ -68,7 +70,18 @@ $ curl -H "Authorization: Bearer $TOKEN" \
 [{"path":"src/datahike/api/impl.cljc","line":400,"kind":"defn","name":"branch!", …
 ```
 
-A revision is an object ID or the name of a branch or tag. The last three use the
+`uses`, `impact` and `affected` return the first line of each form as `summary`, and
+with `text=true` all of its `text`. The last two return them as `rows` with their
+`distance`, and as `unknown` the names by which some may be
+[missing](code-search.md). So this asks which tests to run for a branch:
+
+```console
+$ curl -H "Authorization: Bearer $TOKEN" \
+    'http://127.0.0.1:8080/ada/datahike/-/affected?from=main&to=my-feature&tests=true'
+```
+
+A revision is an object ID or the name of a branch or tag. The last five, whose `ref`
+or `to` is a branch or tag, use the
 index of [`geschichte.code`](code-search.md), for Clojure and what lesart reads:
 Python, TypeScript, Go, Java, Rust, Office documents and Markdown, and PDF files
 if `org.apache.pdfbox/pdfbox` is there, too (the `:pdf` alias). The current branch is indexed after
