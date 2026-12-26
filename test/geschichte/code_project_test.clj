@@ -1,0 +1,178 @@
+(ns geschichte.code-project-test
+  (:require [clojure.java.io :as io]
+            [clojure.java.shell :as shell]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [datahike.api :as d]
+            [geschichte.bytes :as bytes]
+            [geschichte.cli :as cli]
+            [geschichte.code.project :as project]
+            [geschichte.repo :as repo]))
+
+(defn- directory []
+  (.getCanonicalFile (.toFile (java.nio.file.Files/createTempDirectory
+                               "geschichte-code-project-" (make-array java.nio.file.attribute.FileAttribute 0)))))
+
+(defn- git [root & args]
+  (let [{:keys [exit out err]} (apply shell/sh "git" "-c" "user.name=A" "-c" "user.email=a@example.org" (concat args [:dir (str root)]))]
+    (when-not (zero? exit) (throw (ex-info err {:args args})))
+    (str/trim out)))
+
+(defn- ges [root & args]
+  (let [{:keys [exit stderr stdout] :as result} (cli/run (into ["-C" (str root) "-c" "user.name=A" "-c" "user.email=a@example.org"] args))]
+    (when-not (zero? exit) (throw (ex-info stderr result)))
+    stdout))
+
+(defn- write!
+  "Files as they were a minute ago, so that their times tell when they change."
+  [root files]
+  (doseq [[path text] files :let [file (io/file root path)]]
+    (if text
+      (do (io/make-parents file)
+          (spit file text)
+          (.setLastModified file (- (System/currentTimeMillis) 60000 (* 1000 (count text)))))
+      (io/delete-file file))))
+
+(def ^:private files
+  {".gitignore" "target/\n"
+   "src/a.clj" "(ns a)\n(defn f [x] x)\n(defn g [x] (f x))\n(defn- lone [x] x)"
+   "src/b.clj" "(ns b (:require [a :as other]))\n(defn h [x] (other/g x))"
+   "test/b_test.clj" "(ns b-test (:require [clojure.test :refer [deftest is]] [a] [b]))\n(deftest h-test (is (b/h 1)))\n(deftest g-test (is (a/g 1)))"
+   "target/built.clj" "(ns built (:require [a]))\n(def x (a/f 1))"})
+
+(def ^:private where (juxt :path :line :name))
+(def ^:private what (juxt :change :path :name))
+
+(deftest answers-are-about-the-files-as-they-are
+  (doseq [[kind init! commit!] [["Git" #(git % "init" "-q" "-b" "main") #(do (git %1 "add" "-A") (git %1 "commit" "-qm" %2))]
+                                ["Geschichte" #(ges % "init") #(do (ges %1 "add" "-A") (ges %1 "commit" "-m" %2))]]
+          :let [root (directory)]]
+    (testing kind
+      (init! root)
+      (write! root files)
+      (with-open [project (project/open (io/file root "src"))]
+        (testing "before the first commit"
+          (is (= [["src/a.clj" 3 "g"]] (map where (project/uses project "a/f"))) "not what is ignored")
+          (is (= #{:added} (set (map :change (project/changed project)))))
+          (is (= [] (project/history project "a/f"))))
+        (commit! root "One")
+        (is (= [] (project/changed project)))
+        (testing "an edit"
+          (write! root {"src/a.clj" "(ns a)\n\n(defn f [x] (inc x))\n(defn g [x] (f x))"
+                        "src/c.clj" "(ns c (:require [a]))\n(def y (a/f 2))"})
+          (is (= [["src/a.clj" 4 "g"] ["src/c.clj" 2 "y"]] (map where (project/uses project "a/f"))))
+          (is (= "(defn f [x] (inc x))" (:text (first (project/definitions project "a/f")))))
+          (is (= [[:removed "src/a.clj" "lone"] [:edited "src/a.clj" "f"] [:added "src/c.clj" "c"] [:added "src/c.clj" "y"]]
+                 (map what (project/changed project))))
+          (is (= #{"src/c.clj"} (set (map :path (project/changed project "HEAD" {:wanted? #{"src/c.clj"}})))))
+          (is (= [[0 "f"] [0 "y"] [1 "g"] [2 "h"] [2 "g-test"] [3 "h-test"]]
+                 (map (juxt :distance :name) (project/affected project))))
+          (is (= ["g-test" "h-test"] (map :name (project/affected project "HEAD" {:tests? true})))))
+        (testing "only what changed is read again"
+          (let [read (atom [])
+                watched (update project :read (fn [f] (fn [path] (swap! read conj path) (f path))))]
+            (project/refresh! watched)
+            (is (= [] @read))
+            (write! root {"src/b.clj" "(ns b (:require [c :as other]))\n(defn h [x] (other/g x))"})
+            (project/refresh! watched)
+            (is (= #{"src/b.clj"} (set @read)))))
+        (testing "what names mean can change while the text does not"
+          (is (= [[:edited "b"] [:retargeted "h"]]
+                 (map (juxt :change :name) (project/changed project "HEAD" {:wanted? #{"src/b.clj"}}))))
+          (is (= ["h-test"] (filter #{"h-test"} (map :name (project/affected project "HEAD" {:tests? true :wanted? #{"src/b.clj"}}))))))
+        (testing "a file that is gone"
+          (write! root {"src/c.clj" nil})
+          (is (= [["src/a.clj" 4 "g"]] (map where (project/uses project "a/f")))))
+        (commit! root "Two")
+        (is (= [] (project/changed project)))
+        (is (= [[:removed "src/a.clj" "lone"] [:edited "src/a.clj" "f"] [:edited "src/b.clj" "b"] [:retargeted "src/b.clj" "h"]]
+               (map what (project/changed project "HEAD~1"))
+               (map what (project/changed project "HEAD~1.."))))
+        (is (= ["One" "Two"] (map (comp str/trim :message) (project/history project "a/f"))))
+        (is (= [] (project/unused project)))
+        (is (thrown-with-msg? Exception #"unknown revision 'nope'" (project/changed project "nope")))))))
+
+(deftest beside-git
+  (let [root (directory)
+        code (fn [& args] (cli/run (into ["-C" (str root) "code"] args)))]
+    (git root "init" "-q" "-b" "main")
+    (write! root files)
+    (git root "add" "-A")
+    (git root "commit" "-qm" "One")
+    (git root "tag" "v1")
+    (git root "switch" "-qc" "topic")
+    (write! root {"src/a.clj" "(ns a)\n(defn f [x] (dec x))\n(defn g [x] (f x))\n(defn- lone [x] x)"})
+    (git root "commit" "-qam" "Two")
+    (git root "switch" "-q" "main")
+    (write! root {"src/d.clj" "(ns d)"})
+    (git root "add" "-A")
+    (git root "commit" "-qm" "Three")
+    (git root "switch" "-q" "topic")
+    (write! root {"src/b.clj" "(ns b (:require [a :as other]))\n(defn h [x] (other/g (other/f x)))"})
+    (testing "on the command line"
+      (is (= {:exit 0 :stderr "" :stdout "src/a.clj:3: (defn g [x] (f x))\nsrc/b.clj:2: (defn h [x] (other/g (other/f x)))\n"}
+             (code "uses" "a/f")))
+      (is (= "M src/b.clj:2: b/h\n" (:stdout (code "changed"))))
+      (is (= "M src/a.clj:2: a/f\nM src/b.clj:2: b/h\nD src/d.clj: d\n" (:stdout (code "changed" "main"))))
+      (is (= "M src/a.clj:2: a/f\nM src/b.clj:2: b/h\n"
+             (:stdout (code "changed" "--merge-base" "main")) (:stdout (code "changed" "v1"))))
+      (is (= "M src/a.clj:2: a/f\n" (:stdout (code "changed" "main...")) (:stdout (code "changed" "main...topic"))
+             (:stdout (code "changed" "v1" "src/a.clj")) (:stdout (code "changed" "v1" "--" "./src/a.clj"))))
+      (is (= "1 test/b_test.clj:2: (deftest h-test (is (b/h 1)))\n" (:stdout (code "affected" "--tests"))))
+      (is (= 129 (:exit (code "affected" "--tests" "topic..main"))))
+      (is (= "src/a.clj:4: (defn- lone [x] x)\n" (:stdout (code "unused"))))
+      (is (= "src/a.clj:4: (defn- lone [x] x) ; never used\n" (:stdout (code "unused" "--since"))))
+      (is (re-matches #"\w{10} \S+ src/a.clj: One\n\w{10} \S+ src/a.clj: Two\n" (:stdout (code "history" "a/f"))))
+      (is (= "\"h\"\n" (:stdout (cli/run ["-C" (str root) "db" "query" "[:find ?name . :in $ % :where (uses \"worktree\" ?form \"a/g\") [?form :code.form/name ?name] [?form :code.form/kind :defn]]"]))))
+      (is (= 128 (:exit (cli/run ["-C" (str root) "status"]))) "the rest needs a Geschichte repository"))
+    (testing "Git sees nothing of it"
+      (is (= "M src/b.clj" (git root "status" "--porcelain"))))
+    (testing "a linked work tree has its own files"
+      (let [linked (io/file (directory) "linked")]
+        (git root "worktree" "add" "-q" "--detach" (str linked) "main")
+        (is (= "src/a.clj:3: (defn g [x] (f x))\n" (:stdout (cli/run ["-C" (str linked) "code" "uses" "a/f"]))))))
+    (testing "a shallow clone has the history that it has"
+      (let [shallow (io/file (directory) "shallow")]
+        (git root "clone" "-q" "--depth" "1" "--branch" "topic" (str "file://" root) (str shallow))
+        (is (re-matches #"\w{10} \S+ src/a.clj: Two\n" (:stdout (cli/run ["-C" (str shallow) "code" "history" "a/f"]))))
+        (git shallow "fetch" "-q" "--unshallow")
+        (is (= 2 (count (str/split-lines (:stdout (cli/run ["-C" (str shallow) "code" "history" "a/f"]))))))))
+    (testing "packed objects are found"
+      (git root "gc" "-q")
+      (is (= "M src/a.clj:2: a/f\nM src/b.clj:2: b/h\n" (:stdout (code "changed" "v1")))))
+    (testing "the index can be deleted"
+      (doseq [file (reverse (file-seq (io/file root ".git" "geschichte")))] (io/delete-file file))
+      (is (= "M src/b.clj:2: b/h\n" (:stdout (code "changed")))))))
+
+(deftest a-changed-method-affects-who-calls-the-multimethod
+  (let [root (directory)
+        area "(ns area)\n(defmulti area :shape)\n(defmethod area :square [x] (* (:a x) (:a x)))\n(defmethod area :line [_] 0)"]
+    (git root "init" "-q")
+    (write! root {"src/area.clj" area
+                  "test/area_test.clj" "(ns area-test (:require [clojure.test :refer [deftest is]] [area]))\n(deftest area-test (is (area/area {:shape :line})))\n(deftest other-test (is true))"})
+    (git root "add" "-A")
+    (git root "commit" "-qm" "One")
+    (with-open [project (project/open root)]
+      (doseq [[text there] [[(str/replace area "[_] 0" "[_] 0.0") [[0 "area"]]]
+                            [(str/replace area "(defmethod area :line [_] 0)" "") []]]]
+        (write! root {"src/area.clj" text})
+        ;; The other methods use the multimethod as well.
+        (is (= (conj there [1 "area"] [1 "area-test"]) (map (juxt :distance :name) (project/affected project))))))))
+
+(deftest a-connection-with-a-worktree
+  (let [config {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
+        _ (d/create-database config)
+        conn (d/connect config)]
+    (try
+      (repo/init! conn)
+      (doseq [[path text] (dissoc files "target/built.clj")] (repo/write! conn path (bytes/utf8 text)))
+      (repo/stage-all! conn)
+      (repo/commit! conn {:message "One" :author "Ada <ada@example.org>"})
+      (with-open [project (project/of conn)]
+        (is (= [] (project/changed project)))
+        (repo/write! conn "src/a.clj" (bytes/utf8 "(ns a)\n(defn f [x] (dec x))\n(defn g [x] (f x))\n(defn- lone [x] x)"))
+        (is (= [[:edited "src/a.clj" "f"]] (map what (project/changed project))))
+        (is (= ["g-test" "h-test"] (map :name (project/affected project "HEAD" {:tests? true})))))
+      (with-open [committed (project/of-commits conn)]
+        (is (= "(defn f [x] x)" (:text (first (project/definitions committed "a/f"))))))
+      (finally (d/release conn) (d/delete-database config)))))

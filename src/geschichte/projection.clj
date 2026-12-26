@@ -40,17 +40,13 @@
 (defn discover
   "Find the nearest physical Geschichte projection at or above `start`."
   [start]
-  (loop [^File directory (canonical-file start)]
-    (let [^File directory (if (.isDirectory directory)
-                            directory (.getParentFile directory))
-          ^File marker (when directory (marker-file directory))]
-      (cond
-        (and marker (.isFile marker))
-        {:root directory :marker marker}
-
-        (nil? directory) nil
-        (= directory (.getParentFile directory)) nil
-        :else (recur (.getParentFile directory))))))
+  (loop [^File directory (let [start (canonical-file start)]
+                           (if (.isDirectory start) start (.getParentFile start)))]
+    (when directory
+      (let [marker (marker-file directory)]
+        (if (.isFile marker)
+          {:root directory :marker marker}
+          (recur (.getParentFile directory)))))))
 
 (defn default-config
   "Create the portable local Datahike configuration stored in a marker."

@@ -28,12 +28,27 @@
      (into [code/clojure] (of-lesart conn (assoc opts :formats formats)))
      [code/clojure])))
 
+(defn readers-of
+  "All readers that are there, set up for files that are in no commit. `paths` are
+  all of these and `read` returns the bytes of one."
+  [paths read]
+  (if-let [[_ formats] @lesart]
+    (into [code/clojure] ((optional 'geschichte.code.lesart/readers-of) paths read {:formats formats}))
+    [code/clojure]))
+
+(def ^:private without-settings
+  "Those that tell which files there is a reader for, and its version."
+  (delay (into [code/clojure] (when-let [[_ formats] @lesart] ((optional 'lesart.core/readers) {:formats formats})))))
+
+(defn index-files!
+  "`geschichte.code/index-files!` with all of them."
+  [conn {:keys [files read] :as opts}]
+  (code/index-files! conn (assoc opts :readers @without-settings :set-up #(readers-of (keys files) read))))
+
 (defn index!
   "`geschichte.code/index!` with all of them. Reads what the repository says about
   the names in its files only if there is something new."
   ([conn] (index! conn nil))
   ([conn opts]
-   (let [without-settings (into [code/clojure]
-                                (when-let [[_ formats] @lesart] ((optional 'lesart.core/readers) {:formats formats})))
-         plain (assoc opts :readers without-settings)]
+   (let [plain (assoc opts :readers @without-settings)]
      (code/index! conn (if (code/current? conn plain) plain (assoc opts :readers (readers conn opts)))))))

@@ -71,7 +71,7 @@ test "$("$ges" -C "$local_clone" show HEAD~1:native.txt)" = "earlier"
 test "$("$ges" -C "$local_clone" code uses smoke/used | cut -d: -f1,2)" = "smoke.clj:3"
 test "$("$ges" -C "$local_clone" code uses clojure.core/map | cut -d: -f1,2)" = "smoke.clj:3"
 test "$("$ges" -C "$local_clone" code impact smoke/used | cut -d: -f1,2)" = "1 smoke.clj:3"
-test "$("$ges" -C "$local_clone" code unused --all)" = 'smoke.clj:3: (defn user [] (used) (map inc `[~used])) ; never used'
+test "$("$ges" -C "$local_clone" code unused --all --since)" = 'smoke.clj:3: (defn user [] (used) (map inc `[~used])) ; never used'
 test "$("$ges" -C "$local_clone" code changed HEAD~1 | tr '\n' ' ')" = "A smoke.clj:1: smoke A smoke.clj:2: smoke/used A smoke.clj:3: smoke/user "
 
 # Other languages and documents. Each of these readers is tried, since what works
@@ -103,6 +103,18 @@ test "$(uses docs/Plan.md#costs)" = "docs/guide.md:1 "
 "$ges" -C "$polyglot" code history docs/Plan.md#property-status | grep -q "languages"
 test -z "$("$ges" -C "$polyglot" code uses main.py 2>&1 >/dev/null)"
 "$ges" -C "$polyglot" log -1 --format=%aI | grep -Eq '^20[0-9]{2}-'
+
+# Beside Git, without an import, and what is not committed.
+beside() { "$ges" -C "$native_source" code "$@" | tr '\n' ' '; }
+printf 'def helper(x):\n    return x + 1\n' > "$native_source/app/model.py"
+printf 'from app.model import helper\n\ndef test_it():\n    helper(2)\n' > "$native_source/test_model.py"
+test "$(beside changed)" = "M app/model.py:1: app.model.helper A test_model.py:3: test_model.test_it "
+test "$(beside affected --tests | cut -d: -f1,2)" = "0 test_model.py:3"
+test "$(beside changed HEAD~1..HEAD -- src)" = "A src/lib.rs:1: k.one A src/lib.rs:2: k.two "
+beside history app.model.helper | grep -q "languages"
+git -C "$native_source" gc -q
+test "$(beside uses smoke/used | cut -d: -f1,2)" = "smoke.clj:3"
+test "$(git -C "$native_source" status --porcelain | tr '\n' ' ')" = " M app/model.py ?? test_model.py "
 
 before="$("$ges" rev-parse HEAD)"
 if "$ges" reset --merge HEAD >/dev/null 2>&1; then

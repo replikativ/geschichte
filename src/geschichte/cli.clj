@@ -7,11 +7,10 @@
             [datahike.api :as d]
             [datahike.query.execute]
             [geschichte.code :as code]
-            [geschichte.code.available :as available]
+            [geschichte.code.project :as project]
             [geschichte.git.command :as git-command]
             [geschichte.git.local :as git-local]
             [geschichte.git.no-index :as git-no-index]
-            [geschichte.git.revision :as revision]
             [geschichte.git.transport :as git-transport]
             [geschichte.projection :as projection]
             [geschichte.query :as query]
@@ -129,10 +128,10 @@
     :summary "Print logical Geschichte refs as EDN."}
    {:path ["repo" "log"] :category :native :synopsis "repo log"
     :summary "Print reachable commit metadata as EDN."}
-   {:path ["code"] :category :native :synopsis "code (uses|definitions|history|impact|unused|changed) ..."
+   {:path ["code"] :category :native :synopsis "code (uses|definitions|history|impact|affected|changed|unused) ..."
     :summary "Find code and documents by the names they define and refer to."
     :children [["code" "uses"] ["code" "definitions"] ["code" "history"]
-               ["code" "impact"] ["code" "unused"] ["code" "changed"]]}
+               ["code" "impact"] ["code" "affected"] ["code" "changed"] ["code" "unused"]]}
    {:path ["code" "uses"] :category :native :synopsis "code uses NAME"
     :summary "List what refers to a name, like ns/var, :qualified/keyword, app.model.Task.run or docs/plan.md."}
    {:path ["code" "definitions"] :category :native :synopsis "code definitions NAME"
@@ -141,10 +140,12 @@
     :summary "List the commits that changed a definition, ancestors first."}
    {:path ["code" "impact"] :category :native :synopsis "code impact [--tests] NAME"
     :summary "List what a change of a name may affect, directly (1) or through others (2, 3, ...); with --tests, only the tests."}
-   {:path ["code" "unused"] :category :native :synopsis "code unused [--all]"
-    :summary "List private Clojure definitions that nothing uses, and since which commit; with --all, public ones too."}
-   {:path ["code" "changed"] :category :native :synopsis "code changed REV[..REV] [PATH...]"
-    :summary "List the definitions added (A), edited (M), moved (R) or removed (D) since a revision."}
+   {:path ["code" "affected"] :category :native :synopsis "code affected [--tests] [--merge-base] [REV]"
+    :summary "List what the changes since a revision (HEAD) may affect, the changed forms first (0); with --tests, the tests to run."}
+   {:path ["code" "changed"] :category :native :synopsis "code changed [--merge-base] [REV[..REV]] [--] [PATH...]"
+    :summary "List the definitions added (A), edited (M), moved (R) or removed (D) since a revision (HEAD), or whose names mean something else (N)."}
+   {:path ["code" "unused"] :category :native :synopsis "code unused [--all] [--since]"
+    :summary "List private Clojure definitions that nothing uses; with --all, public ones too; with --since, also since which commit."}
    {:path ["workspace"] :category :native :synopsis "workspace (list|publish|advance)"
     :summary "Inspect and coordinate isolated physical workspaces."
     :children [["workspace" "list"] ["workspace" "publish"]
@@ -529,35 +530,44 @@
            :stderr "" :exit 0})
         (finally (d/release conn))))))
 
+(def ^:private code-usage
+  (str "usage: ges code uses|definitions|history NAME\n"
+       "   or: ges code impact [--tests] NAME\n"
+       "   or: ges code affected [--tests] [--merge-base] [REV]\n"
+       "   or: ges code changed [--merge-base] [REV[..REV]] [--] [PATH...]\n"
+       "   or: ges code unused [--all] [--since]"))
+
 (defn- code-arguments
-  "The arguments of `ges code` as `{:target :flag? :paths}`, nil if they are wrong."
+  "The arguments of `ges code` as `{:target :flags :paths}`, nil if they are wrong."
   [action arguments]
-  (let [flag ({"impact" "--tests" "unused" "--all"} action)
-        [flags [target & more :as names]] (split-with #(str/starts-with? % "--") arguments)]
-    (when (and (every? #{flag} flags)
+  (let [flags ({"impact" #{"--tests"} "affected" #{"--tests" "--merge-base"}
+                "changed" #{"--merge-base"} "unused" #{"--all" "--since"}} action)
+        [given names] (split-with #(and (str/starts-with? % "--") (not= "--" %)) arguments)
+        [[target & more :as names] [_ & paths]] (split-with #(not= "--" %) names)]
+    (when (and (every? (or flags #{}) given)
+               (or (nil? paths) (= "changed" action))
                (case action
                  ("uses" "definitions" "history" "impact") (and target (nil? more))
+                 "affected" (nil? more)
                  "unused" (empty? names)
-                 "changed" target
+                 "changed" true
                  false))
-      {:target target :flag? (boolean (seq flags)) :paths more})))
+      {:target target :flags (set given) :paths (concat more paths)})))
 
-(defn- run-code [conn [action & arguments]]
-  (let [{:keys [target flag? paths]}
-        (or (code-arguments action arguments)
-            (throw (ex-info (str "usage: ges code uses|definitions|history NAME\n"
-                                 "   or: ges code impact [--tests] NAME\n"
-                                 "   or: ges code unused [--all]\n"
-                                 "   or: ges code changed REV[..REV] [PATH...]")
-                            {:exit 129 :kind :usage})))
-        {:keys [unreadable]} (available/index! conn)
+(defn- run-code [project [action & arguments]]
+  (let [{:keys [target flags paths]}
+        (or (code-arguments action arguments) (throw (ex-info code-usage {:exit 129 :kind :usage})))
+        {:keys [unreadable] :as current} (project/refresh! project)
+        ;; The files are looked at once.
+        options #(merge (select-keys current [:ref :read]) {:brief? true} %)
         target (if (str/starts-with? (str target) ":") (keyword (subs target 1)) target)
         first-line #(first (str/split-lines (or % "")))
         place (fn [{:keys [path line name defines] shown :summary}]
                 (str path ":" line ": " shown
                      ;; The line of `#?(:clj` or `(do` does not say what it is.
                      (when-not (or (empty? defines) (and name (str/includes? shown name)))
-                       (str " ; " (str/join " " defines)))))
+                       (str " ; " (str/join " " (take 5 defines))
+                            (when-let [more (seq (drop 5 defines))] (str " and " (count more) " more"))))))
         change (fn [{:keys [commit time path message]}]
                  (str (subs commit 0 10) " " (subs (str (.toInstant ^java.util.Date time)) 0 10)
                       " " path ": " (first-line message)))
@@ -565,34 +575,32 @@
         use-of (fn [{:keys [tests? since] :as row}]
                  (str (place row)
                       (cond tests? " ; only tests use it"
+                            (not (flags "--since")) ""
                             since (str " ; unused since " (subs (:commit since) 0 10) " " (day (:time since))
                                        " " (first-line (:message since)))
                             :else " ; never used")))
-        between (fn []
-                  (let [[from to] (if (str/includes? target "..")
-                                    (revision/diff-pair conn target)
-                                    [(revision/require conn target) (revision/require conn "HEAD")])
-                        prefixes (map #(str/replace % #"^\./|/+$" "") paths)]
-                    (code/changed conn (:geschichte.commit/git-oid from) (:geschichte.commit/git-oid to)
-                                  {:readers (available/readers conn)
-                                   :wanted? (fn [path]
-                                              (or (empty? prefixes)
-                                                  (some #(or (#{"" "." path} %) (str/starts-with? path (str % "/")))
-                                                        prefixes)))})))
+        prefixes (map #(str/replace % #"^\./|/+$" "") paths)
+        wanted? (fn [path]
+                  (or (empty? prefixes)
+                      (some #(or (#{"" "." path} %) (str/starts-with? path (str % "/"))) prefixes)))
+        merge-base? (contains? flags "--merge-base")
+        revision (or target "HEAD")
         change-of (fn [{:keys [change path line from name defines]}]
-                    (str ({:added "A" :edited "M" :moved "R" :removed "D"} change) " "
+                    (str ({:added "A" :edited "M" :moved "R" :removed "D" :retargeted "N"} change) " "
                          path (when line (str ":" line)) ": "
                          (if (seq defines) (str/join " " defines) name)
-                         (when from (str " ; from " from))))
+                         (when from (str " ; from " from))
+                         (when (= :retargeted change) " ; its names mean something else now")))
+        distant (fn [{:keys [distance] :as row}] (str distance " " (place row)))
         lines (case action
-                "impact" (for [{:keys [distance path] :as row} (code/impact conn target {:brief? true})
-                               :when (or (not flag?) (code/test-file? path))]
-                           (str distance " " (place row)))
-                "unused" (map use-of (code/unused conn {:all? flag? :brief? true}))
-                "changed" (map change-of (between))
-                "uses" (map place (code/uses conn target {:brief? true}))
-                "definitions" (map place (code/definitions conn target {:brief? true}))
-                "history" (map change (code/history @conn target)))]
+                "impact" (map distant (cond->> (project/impact project target (options {}))
+                                        (flags "--tests") (filter (comp code/test-file? :path))))
+                "affected" (map distant (project/affected project revision (options {:tests? (contains? flags "--tests") :merge-base? merge-base?})))
+                "unused" (map use-of (project/unused project (options {:all? (contains? flags "--all") :since? (contains? flags "--since")})))
+                "changed" (map change-of (project/changed project revision (options {:merge-base? merge-base? :wanted? wanted?})))
+                "uses" (map place (project/uses project target (options {})))
+                "definitions" (map place (project/definitions project target (options {})))
+                "history" (map change (project/history project target)))]
     {:stdout (apply str (map #(str % "\n") lines))
      ;; What is in these may be missing from the answer.
      :stderr (apply str (concat (for [[path reason] (take 5 (sort-by key unreadable))]
@@ -617,7 +625,10 @@
 
 (defn- run-native [conn locator command args]
   (case command
-    "code" (run-code conn args)
+    "code" (with-open [^java.io.Closeable project (if (:projection? locator)
+                                                    (project/of-directory conn (:root locator))
+                                                    (project/of-commits conn))]
+             (run-code project args))
 
     "db"
     (case (first args)
@@ -625,6 +636,10 @@
                 (when-not form
                   (throw (ex-info "db query requires a Datalog form"
                                   {:exit 129 :kind :usage})))
+                ;; Its rules are about the files as they are.
+                (when (and (:projection? locator) (some #{'%} (flatten (if (map? form) (:in form) form))))
+                  (with-open [^java.io.Closeable project (project/of-directory conn (:root locator))]
+                    (project/refresh! project)))
                 {:stdout (str (pr-str (apply d/q form @conn (query-inputs form inputs))) "\n")
                  :stderr "" :exit 0})
       (throw (ex-info "usage: ges db query DATALOG [INPUT...]"
@@ -663,6 +678,15 @@
     "refs" (run-native conn locator "repo" (into ["refs"] args))
     (throw (ex-info (str "unknown Geschichte command: " command)
                     {:exit 129 :kind :usage}))))
+
+(defn- run-beside-git
+  "What there is to ask in a Git repository that is not one of Geschichte."
+  [cwd command args]
+  (with-open [^java.io.Closeable project (project/open cwd)]
+    (if (= "code" command)
+      (run-code project args)
+      (do (project/refresh! project)
+          (run-native (:conn project) nil command args)))))
 
 (defn- execute-git [conn locator cwd config-overrides argv]
   (let [^java.io.File root (:root locator)
@@ -714,6 +738,9 @@
             (= command "import-git") (import-git-command cwd repo args)
             (and (= command "diff") (some #{"--no-index"} args))
             (git-no-index/run cwd args)
+            (and (nil? repo) (or (= command "code") (= ["db" "query"] [command (first args)]))
+                 (= :git (first (project/locate cwd))))
+            (run-beside-git cwd command args)
             :else
             (let [locator (-> (projection/locate cwd repo)
                               physical-workspace/ensure-registered!)]

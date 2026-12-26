@@ -72,6 +72,8 @@
      (attribute :code.file/lines :db.type/string)
      (attribute :code.file/error :db.type/string)           ; why it could not be read
      (attribute :code.file/reader :db.type/string)          ; "office/1"
+     ;; Of a file that is in no commit: another one if it may have changed.
+     (attribute :code.file/stamp :db.type/string)
      (attribute :code.ref/name :db.type/string identity)
      (attribute :code.ref/commit :db.type/ref)
      ;; How its files are stored: 1 with the lines of all forms.
@@ -289,19 +291,20 @@
     (mapv f items)))
 
 (defn- file-reader
-  "Functions of the files in the object store. `:ahead!` takes a lazy sequence of
-  `[path blob]`, the files that `:read!` will be asked for, in about that order:
-  `threads` read some of them before. Only the caller's thread uses the store.
+  "Functions of the files whose bytes `payload` returns by path and blob. `:ahead!`
+  takes a lazy sequence of `[path blob]`, the files that `:read!` will be asked for,
+  in about that order: `threads` read some of them before. Only the caller's thread
+  calls `payload`.
 
   `:read!`, of a path and a blob, returns `{:ns :error :hashes :lines}`.
   `:new-forms!` returns the forms that it has read for the first time since it was
   called last. `:moves!`, of a path and two blobs, returns what moved between
   them."
-  [object-store readers ^ExecutorService threads]
+  [payload-of readers ^ExecutorService threads]
   (let [new (volatile! [])
         known (HashMap.)
         seen (HashSet.)
-        read-blob (fn [reader path oid] (read-file reader path (store/read-payload object-store oid)))
+        read-blob (fn [reader path oid] (read-file reader path (payload-of path oid)))
         read-all (fn [reader path payload]
                    (let [{:keys [forms] :as file} (read-file reader path payload)
                          entities (mapv form-entity forms)]
@@ -320,7 +323,7 @@
                             (vswap! upcoming rest)
                             (let [reader (reader-for readers path) id (id-of reader path oid)]
                               (when-not (or (.containsKey known id) (.containsKey ahead id))
-                                (let [^bytes payload (store/read-payload object-store oid)
+                                (let [^bytes payload (payload-of path oid)
                                       ^Callable task #(read-all reader path payload)]
                                   (.put ahead id [(.submit threads task) (alength payload)])
                                   (vswap! ahead-bytes + (alength payload)))))
@@ -352,7 +355,7 @@
                    {:keys [forms entities] :as file}
                    (if task
                      (try (.get task) (catch ExecutionException e (throw (ex-cause e))))
-                     (read-all reader path (store/read-payload object-store oid)))
+                     (read-all reader path (payload-of path oid)))
                    result (assoc (select-keys file [:ns :error :lines])
                                  :hashes (into #{} (map :code.form/hash) entities))]
                (doseq [{:code.form/keys [hash] :as entity} entities]
@@ -546,26 +549,28 @@
 ;; The files at a ref
 
 (defn- files-at
-  "`{path {:blob :reader}}` of the files stored for a ref."
+  "`{path {:blob :reader :stamp}}` of the files stored for a ref."
   [db ref-name]
   (into {}
-        (map (fn [[path blob reader]] [path {:blob blob :reader reader}]))
-        (d/q '[:find ?path ?blob ?reader :in $ ?name
+        (map (fn [[path blob reader stamp]] [path {:blob blob :reader reader :stamp (not-empty stamp)}]))
+        (d/q '[:find ?path ?blob ?reader ?stamp :in $ ?name
                :where [?ref :code.ref/name ?name] [?file :code.file/ref ?ref]
                [?file :code.file/path ?path] [?file :code.file/blob ?blob]
-               [(get-else $ ?file :code.file/reader "clojure/1") ?reader]]
+               [(get-else $ ?file :code.file/reader "clojure/1") ?reader]
+               [(get-else $ ?file :code.file/stamp "") ?stamp]]
              db ref-name)))
 
 (defn- file-id [ref-name path] (str ref-name ":" path))
 
 (defn- replace-file
   "Transaction data that makes what is stored for a file `{:ns :error :hashes
-  :lines}`, the last if it is there."
-  [db ref-name reader path oid {:keys [ns error hashes lines]}]
+  :lines :stamp}`, the last two if they are there. `refs` returns what refers to
+  the forms with some hashes."
+  [db ref-name refs reader path oid {:keys [ns error hashes lines stamp]}]
   (let [id (file-id ref-name path)
         packed (when lines (pack-lines oid lines))
         old (when (d/entity db [:code.file/id id])
-              (d/pull db [:db/id :code.file/ns :code.file/error
+              (d/pull db [:db/id :code.file/ns :code.file/error :code.file/stamp
                           {[:code.file/forms :limit nil] [:db/id :code.form/hash]}]
                       [:code.file/id id]))
         old-hashes (into #{} (map :code.form/hash) (:code.file/forms old))]
@@ -573,10 +578,10 @@
      (for [{:keys [:db/id :code.form/hash]} (:code.file/forms old)
            :when (not (hashes hash))]
        [:db/retract (:db/id old) :code.file/forms id])
-     (for [[attribute value] {:code.file/ns ns :code.file/error error}
+     (for [[attribute value] {:code.file/ns ns :code.file/error error :code.file/stamp stamp}
            :when (and (nil? value) (get old attribute))]
        [:db/retract (:db/id old) attribute (get old attribute)])
-     [(let [new (form-refs (remove old-hashes hashes))]
+     [(let [new (refs (remove old-hashes hashes))]
         (cond-> {:code.file/id id
                  :code.file/ref [:code.ref/name ref-name]
                  :code.file/path path
@@ -585,6 +590,7 @@
           (seq new) (assoc :code.file/forms new)
           packed (assoc :code.file/lines packed)
           ns (assoc :code.file/ns ns)
+          stamp (assoc :code.file/stamp stamp)
           error (assoc :code.file/error error)))])))
 
 (defn- ref-readers [db ref-name]
@@ -595,42 +601,71 @@
 (defn- laid-out?
   "Whether the files at a ref, if there are any, are stored as they are now."
   [db ref-name]
-  (let [{:code.ref/keys [commit] stored :code.ref/layout} (d/entity db [:code.ref/name ref-name])]
-    (or (nil? commit) (= layout stored))))
+  (let [{stored :code.ref/layout :as ref} (d/entity db [:code.ref/name ref-name])]
+    (or (nil? ref) (= layout stored))))
 
 (defn- move-ref
-  "Transaction data that sets the commit, a lookup ref, that a ref is indexed at.
-  Files of readers that are not used now are no longer those of the commit."
+  "Transaction data that sets the commit, a lookup ref or nil, that a ref is indexed
+  at. Files of readers that are not used now are no longer those of the commit."
   [db ref-name commit readers laid-out?]
   (concat (for [reader (ref-readers db ref-name) :when (not ((tags readers) reader))]
             [:db/retract [:code.ref/name ref-name] :code.ref/readers reader])
-          [(cond-> {:code.ref/name ref-name :code.ref/commit commit :code.ref/readers (vec (tags readers))}
+          [(cond-> {:code.ref/name ref-name :code.ref/readers (vec (tags readers))}
+             commit (assoc :code.ref/commit commit)
              laid-out? (assoc :code.ref/layout layout))]))
 
-(defn- index-files!
-  "Make the files stored for `ref-name` those of the commit `tip`, at once."
-  [conn object-store readers {:keys [read! new-forms! ahead!]} ref-name tip]
+(defn- store-files!
+  "Make the files stored for `ref-name` those of `current`, `{path {:blob :stamp}}`,
+  at once. `commit` is the lookup ref of the one they are of, if any."
+  [conn readers {:keys [read! new-forms! ahead!]} ref-name current commit]
   (let [db @conn
         stored (files-at db ref-name)
         current? (laid-out? db ref-name)
-        current (into {} (map (fn [[path [_ oid]]] [path oid]))
-                      (changed-files object-store #(or (reader-for readers %) (stored %)) nil
-                                     (:tree (reachable/commit object-store tip))))
-        to-read (for [[path oid] current
+        gone (for [[path {:keys [blob]}] stored
+                   ;; A file without its reader stays while it is true.
+                   :when (if (reader-for readers path)
+                           (not (current path))
+                           (not= blob (:blob (current path))))]
+               path)
+        to-read (for [[path {:keys [blob]}] current
                       :let [reader (reader-for readers path)]
-                      :when (and reader (or (not current?) (not= {:blob oid :reader (tag reader)} (stored path))))]
-                  [path oid])
-        _ (ahead! to-read)
-        tx (into (vec (for [[path {:keys [blob]}] stored
-                            ;; A file without its reader stays while it is true.
-                            :when (if (reader-for readers path)
-                                    (not (current path))
-                                    (not= blob (current path)))]
-                        [:db/retractEntity [:code.file/id (file-id ref-name path)]]))
-                 (mapcat (fn [[path oid]] (replace-file db ref-name (reader-for readers path) path oid (read! path oid))))
-                 to-read)]
-    (d/transact conn (conj (new-forms!) {:code.ref/name ref-name}))
-    (d/transact conn (into tx (move-ref db ref-name [:geschichte.commit/git-oid tip] readers true)))))
+                      :when (and reader (or (not current?)
+                                            (not= {:blob blob :reader (tag reader)} (dissoc (stored path) :stamp))))]
+                  [path blob])
+        restamped (for [[path {:keys [blob stamp]}] current
+                        :let [old (stored path)]
+                        :when (and stamp (= blob (:blob old)) (not= stamp (:stamp old)))]
+                    [:db/add [:code.file/id (file-id ref-name path)] :code.file/stamp stamp])]
+    ;; A few stamps are not worth a transaction, which would only save that these
+    ;; files are read once more.
+    (when (or commit (seq gone) (seq to-read) (< 16 (count restamped)) (not current?)
+              (not-every? (ref-readers db ref-name) (tags readers)))
+      (ahead! to-read)
+      (let [read (mapv (fn [[path oid]] [path oid (read! path oid)]) to-read)
+            forms (into [] (remove (fn [{:code.form/keys [hash]}] (seq (d/datoms db :avet :code.form/hash hash)))) (new-forms!))
+            new? (into #{} (map :code.form/hash) forms)
+            refs (partial mapv (fn [hash] (if (new? hash) hash [:code.form/hash hash])))
+            at {:db/id "the ref" :code.ref/name ref-name}]
+        (d/transact conn (-> (into [at] (map (fn [{:code.form/keys [hash] :as form}] (assoc form :db/id hash))) forms)
+                             (into (map (fn [path] [:db/retractEntity [:code.file/id (file-id ref-name path)]])) gone)
+                             (into restamped)
+                             (into (comp (mapcat (fn [[path oid file]]
+                                                   (replace-file db ref-name refs (reader-for readers path) path oid
+                                                                 (assoc file :stamp (:stamp (current path))))))
+                                         (map #(cond-> % (:code.file/ref %) (assoc :code.file/ref "the ref"))))
+                                   read)
+                             (into (move-ref db ref-name commit readers true))))))
+    {:read (count to-read) :gone (count gone)}))
+
+(defn- index-tree!
+  "Make the files stored for `ref-name` those of the commit `tip`."
+  [conn object-store readers reading ref-name tip]
+  (let [stored (files-at @conn ref-name)]
+    (store-files! conn readers reading ref-name
+                  (into {} (map (fn [[path [_ oid]]] [path {:blob oid}]))
+                        (changed-files object-store #(or (reader-for readers %) (stored %)) nil
+                                       (:tree (reachable/commit object-store tip))))
+                  [:geschichte.commit/git-oid tip])))
 
 (defn- indexed-commit
   "The OID of the commit whose files are stored for `ref-name`."
@@ -712,7 +747,7 @@
               {:ref ref :commit nil :commits 0 :unreadable {}})
             (let [commits (commits-to-index @conn object-store readers tip)
                   threads (reading-threads)
-                  reading (file-reader object-store readers threads)]
+                  reading (file-reader (fn [_ oid] (store/read-payload object-store oid)) readers threads)]
               (try
                 ;; The newest first: they record their ancestors with them.
                 (doseq [{:keys [oid]} (rseq commits)]
@@ -723,7 +758,7 @@
                 (when-not (and (= tip (indexed-commit @conn ref))
                                (laid-out? @conn ref)
                                (every? (ref-readers @conn ref) (tags readers)))
-                  (index-files! conn object-store readers reading ref tip))
+                  (index-tree! conn object-store readers reading ref tip))
                 {:ref ref :commit tip :commits (count commits)
                  :unreadable (unreadable @conn ref)}
                 (finally (.shutdownNow threads))))))))))
@@ -750,6 +785,69 @@
        (let [db @conn ref (or (:ref opts) (query/current-ref db))]
          {:ref ref :commit (indexed-commit db ref) :commits 0 :unreadable (unreadable db ref)})
        (index-ref! conn opts)))))
+
+(defn indexed-files
+  "`{path blob}` of the files that are indexed at a ref."
+  [db ref-name]
+  (update-vals (files-at db ref-name) :blob))
+
+(defn index-files!
+  "Index files that are not (yet) in a commit, such as those in a directory with
+  what was edited in it, or bring that index up to date: only files with another
+  stamp are read. Answers are then those for `:ref`, a name that no branch has. A
+  map with
+
+    :ref      a name for these files, \"worktree\" for instance
+    :files    `{path stamp}` of all of them, also those that no reader reads. A
+              stamp is a string that differs when the file does, or nil if that
+              can't be told: the file is then read each time
+    :read     a function of a path that returns the bytes of the file, nil if it
+              is gone
+    :readers  as in `index!`. With `:set-up`, a function that is called if there
+              is something to read, these only have to have the right names and
+              versions, and it returns those to read with
+    :object-format  of the Git repository that these files are from, `:sha1` if it
+              is not given
+
+  Returns the `:ref`, how many files were `:read` or are `:gone`, and those that are
+  `:unreadable`, as `index!` does. `definitions`, `uses`, `impact` and `unused` take
+  the `:ref` and `:read` as options. History is about commits: see `index!`."
+  [conn {:keys [ref files read set-up object-format] :as opts}]
+  (locking conn
+    (install! conn)
+    (let [readers (options->readers opts)
+          stored (files-at @conn ref)
+          same? (fn [path stamp]
+                  (let [{old :stamp :keys [reader]} (stored path)]
+                    (and stamp (= old stamp) (= reader (tag (reader-for readers path))))))
+          {same true others false} (group-by (fn [[path stamp]] (boolean (same? path stamp)))
+                                             (filter #(reader-for readers (key %)) files))
+          ;; Those that are few are not read twice.
+          few? (<= (count others) 64)
+          others (into [] cat
+                       (on-threads (fn [files]
+                                     (vec (for [[path stamp] files
+                                                :let [payload (read path)] :when payload]
+                                            [path {:blob (object/object-id (or object-format :sha1) :blob payload) :stamp stamp
+                                                   :payload (when few? payload)}])))
+                                   (partition-all 32 others)))
+          payloads (into {} (map (fn [[path {:keys [payload]}]] [path payload])) others)
+          current (-> (into {} (map (fn [[path stamp]] [path {:blob (:blob (stored path)) :stamp stamp}])) same)
+                      (into (map (fn [[path file]] [path (dissoc file :payload)])) others))
+          changed? (some (fn [[path {:keys [blob]}]]
+                           (not= {:blob blob :reader (tag (reader-for readers path))} (dissoc (stored path) :stamp)))
+                         current)
+          readers (if (and set-up changed?) (options->readers {:readers (set-up)}) readers)
+          threads (reading-threads)]
+      (try
+        (assoc (store-files! conn readers
+                             (file-reader (fn [path _]
+                                            ;; What changed meanwhile has another stamp next time.
+                                            (or (payloads path) (read path) (byte-array 0)))
+                                          readers threads)
+                             ref current nil)
+               :ref ref :unreadable (unreadable @conn ref))
+        (finally (.shutdownNow threads))))))
 
 (defn commit-tx
   "Transaction data that adds one new commit to the index, for the transaction
@@ -811,7 +909,7 @@
                        (concat
                         (when (or (seq added) (seq removed))
                           [(change-entity (str (second lookup) ":" path) lookup [path added removed {:moves moves}])])
-                        (cond payload (replace-file db ref reader path (object/object-id :blob payload) file)
+                        (cond payload (replace-file db ref form-refs reader path (object/object-id :blob payload) file)
                               stored [[:db/retractEntity stored]]))))
                    files)
            [(assoc (apply hash-map lookup) :code.commit/readers (vec wanted))]
@@ -830,7 +928,7 @@
                        [(conj left form) available]))
                    [[] (frequencies (map like others))] forms))))
 
-(defn- affected
+(defn- affected-in
   "The forms that use what `changed` defines, directly or by another form."
   [forms changed touches?]
   (let [defined #(into #{} (mapcat :defines) %)]
@@ -960,7 +1058,7 @@
                                             (when (seq gone) kept))
                                 direct (filter #(some heirs (:defines %)) unchanged)
                                 changed (concat (remove :gone removed) added direct)
-                                found (into (set direct) (affected unchanged changed touches?))]
+                                found (into (set direct) (affected-in unchanged changed touches?))]
                             (into [] (comp (filter found) (map #(assoc (shown %) :text (:text %)))) unchanged))}
          moves (assoc :moves moves)
          (seq results) (assoc :results results)
@@ -1001,13 +1099,14 @@
 (defn- locate
   "Add the `:line` of each form to `rows` with a `:path`, `:blob` and `:text`,
   where the file is text, by reading the files."
-  [conn {:keys [ref object-store]} rows]
+  [conn {:keys [ref object-store read]} rows]
   (let [contents (indexed-contents conn ref)]
     (store/with-store
       (or object-store conn)
       (fn [object-store]
         (let [payload (fn [[[path blob] :as file]]
-                        [file (or (store/read-payload object-store blob) (contents path))])]
+                        [file (or (if read (read path) (or (store/read-payload object-store blob) (contents path)))
+                                  (byte-array 0))])]
           (into []
                 (comp
                  ;; Not all files at once in memory, and read by this thread alone.
@@ -1174,8 +1273,9 @@
   maps with `:path`, `:line`, `:kind`, `:name`, `:ns`, `:text` and all that the
   form `:defines`. A name that stands for another, as Python names do that a
   package takes over from its modules, is defined where the other one is.
-  Options are `:ref` and `:object-store` as in `index!`, and `:brief?`, which is
-  faster for many: then there is no `:text`, but its first line as `:summary`."
+  Options are `:ref` and `:object-store` as in `index!`, `:read` as in
+  `index-files!`, and `:brief?`, which is faster for many: then there is no `:text`,
+  but its first line as `:summary`."
   ([conn var] (definitions conn var nil))
   ([conn var opts]
    (let [name (str var)
@@ -1366,6 +1466,20 @@
     (remove #(str/ends-with? % (str "/" name)) names)
     names))
 
+(defn- reached
+  "Those that a change of `names` may affect, as `impact` returns them, after the
+  `rows` for the forms that are `itself` what changed."
+  [conn {:keys [places about users]} names itself rows opts]
+  (let [prose-only? (fn [form] (every? (comp prose? :path) (places form)))]
+    (loop [distance 1 names names seen-names names seen itself rows (vec rows)]
+      (let [found (into #{} (comp (remove seen) (if (= 1 distance) identity (remove prose-only?)))
+                        (users names))
+            next-names (into #{} (comp (remove prose-only?) (mapcat (comp passes-on about)) (remove seen-names)) found)
+            rows (into rows (map (fn [form] {:form form :distance distance})) found)]
+        (if (seq next-names)
+          (recur (inc distance) next-names (into seen-names next-names) (into seen found) rows)
+          (vec (sort-by (juxt :distance :path :line) (shown-forms conn places rows opts))))))))
+
 (defn impact
   "The forms that a change of `var` may affect: those that `uses` finds, those
   that use what these define, and so on. Maps as in `definitions` with the
@@ -1379,18 +1493,38 @@
   ([conn var] (impact conn var nil))
   ([conn var opts]
    (let [var (if (keyword? var) var (str var))
-         {:keys [places about users called meaning] :as code} (code-at @conn (or (:ref opts) (repo/current-ref conn)))
-         names (if (keyword? var) #{var} (as-a-whole code (into #{var} (meaning var))))
-         prose-only? (fn [form] (every? (comp prose? :path) (places form)))
-         itself (if (keyword? var) #{} (called var))]
-     (loop [distance 1 names names seen-names names seen itself rows []]
-       (let [found (into #{} (comp (remove seen) (if (= 1 distance) identity (remove prose-only?)))
-                         (users names))
-             next-names (into #{} (comp (remove prose-only?) (mapcat (comp passes-on about)) (remove seen-names)) found)
-             rows (into rows (map (fn [form] {:form form :distance distance})) found)]
-         (if (seq next-names)
-           (recur (inc distance) next-names (into seen-names next-names) (into seen found) rows)
-           (vec (sort-by (juxt :distance :path :line) (shown-forms conn places rows opts)))))))))
+         {:keys [called meaning] :as code} (code-at @conn (or (:ref opts) (repo/current-ref conn)))]
+     (reached conn code (if (keyword? var) #{var} (as-a-whole code (into #{var} (meaning var))))
+              (if (keyword? var) #{} (called var)) [] opts))))
+
+(defn affected
+  "What the changes that `changed` returned may affect at a ref, which should be
+  what they lead to: the changed forms that are there, with the `:distance` 0, and
+  those that `impact` finds for all that these and the removed ones define. That a
+  namespace or module itself was edited does not count for those that require it,
+  only the changes in it and the forms whose names mean something else by that.
+  Takes the options of `definitions`."
+  ([conn changes] (affected conn changes nil))
+  ([conn changes opts]
+   (let [db @conn
+         {:keys [places about] :as code} (code-at db (or (:ref opts) (repo/current-ref conn)))
+         changes (remove (fn [{:keys [kind after]}] (and after (#{:ns :module} kind))) changes)
+         text (fn [form] (:v (first (d/datoms db :eavt form :code.form/text))))
+         there (into #{} (comp (filter :after) (map (juxt :path :after))) changes)
+         edited (into #{} (map first) there)
+         itself (into #{} (keep (fn [[form files]]
+                                  (when-let [paths (seq (filter edited (map :path files)))]
+                                    (let [text (text form)] (when (some #(there [% text]) paths) form)))))
+                      places)
+         ;; A method is used through its multimethod, also one that is gone.
+         multimethods (for [{:keys [kind name after]} changes :when (and (= :defmethod kind) (not after))
+                            {form :e} (d/datoms db :avet :code.form/name name)
+                            :when (and (places form) (= :defmulti (:kind (about form))))
+                            name (:names (about form))]
+                        name)
+         names (into (into (set multimethods) (mapcat :defines) changes) (mapcat (comp :names about)) itself)]
+     (reached conn code (as-a-whole code names) itself
+              (map (fn [form] {:form form :distance 0}) itself) opts))))
 
 (def rules
   "Datalog rules over the index, to use as `%` in queries of your own. `?ref` is
@@ -1453,14 +1587,15 @@
 (defn unused
   "The private Clojure definitions that no other form refers to, as in
   `definitions`. With `:all?` public ones as well, which others may use from
-  outside. `:since` is the commit that removed the last use (`:commit`, `:time`,
-  `:author`, `:message` and `:path`), nil if there never was one. `:tests?` says
+  outside. With `:since?`, `:since` is the commit that removed the last use (`:commit`,
+  `:time`, `:author`, `:message` and `:path`), nil if there never was one, by the
+  history that `index!` has read. `:tests?` says
   that tests still use it, though it is not in one. Mentions in documentation are
   no uses, and those that only a macro makes are not seen.
 
   Takes the options of `definitions`."
   ([conn] (unused conn nil))
-  ([conn {:keys [all?] :as opts}]
+  ([conn {:keys [all? since?] :as opts}]
    (let [db @conn
          {:keys [places about users]} (code-at db (or (:ref opts) (repo/current-ref conn)))
          ;; Without `:defonce`, which is often there for what it does.
@@ -1482,18 +1617,33 @@
                                            (users names))
                                in-test? #(every? test-file? (paths %))]
                            (cond
-                             (empty? users) {:form form :since (last-use db names)}
+                             (empty? users) (cond-> {:form form} since? (assoc :since (last-use db names)))
                              (and (every? in-test? users) (not (in-test? form))) {:form form :tests? true})))))
          candidates (into [] cat
                           (on-threads #(into [] (keep candidate) %)
                                       (partition-all 64 (sort (filter #(some read/clojure-file? (paths %)) (keys places))))))]
      (vec (sort-by (juxt :path :line) (shown-forms conn places candidates opts))))))
 
-(defn changed
-  "The definitions that differ between two commits, given as Git OIDs, `from` nil
-  for an empty tree. Maps with
+(defn- retargeted
+  "The forms that read the same in both versions of a file while names in them mean
+  something else, as after an edit of the `ns` form, as `:changes` of `diff`."
+  [old new]
+  (let [like (juxt :kind :name :defines :text)
+        meant (juxt (comp set :uses) (comp set :keywords))
+        before (reduce (fn [found form] (update found (like form) (fnil conj #{}) (meant form))) {} (:forms old))]
+    (for [{:keys [text line] :as form} (:forms new)
+          :let [old (before (like form))]
+          :when (and old (not (old (meant form))) (not (#{:ns :module} (:kind form))))]
+      (cond-> (assoc (shown form) :before text :after text :change :retargeted) line (assoc :line line)))))
 
-    :change   `:added`, `:edited`, `:moved` to another file, or `:removed`
+(defn changed
+  "The definitions that differ between two versions of the files. Each is a commit,
+  given as its Git OID, nil for an empty tree, or files that are in none, as
+  `{:files {path blob} :read (fn [path] bytes)}`, for instance with what
+  `indexed-files` returns. Maps with
+
+    :change   `:added`, `:edited`, `:moved` to another file, `:removed`, or
+              `:retargeted` when only what its names mean differs
     :path     where it is now, or was if it is `:removed`, with the `:line` and,
               if it was in another file, that as `:from`
     :before   the texts, nil for none
@@ -1505,27 +1655,39 @@
   the paths to look at."
   ([conn from to] (changed conn from to nil))
   ([conn from to {:keys [object-store wanted?] :or {wanted? (constantly true)} :as opts}]
-   (let [readers (options->readers opts)]
+   (let [readers (options->readers opts)
+         wanted? #(and (reader-for readers %) (wanted? %))]
      (store/with-store
        (or object-store conn)
        (fn [object-store]
          (let [tree #(when % (:tree (reachable/commit object-store %)))
-               payload #(when % (store/read-payload object-store %))
+               differing (if (some map? [from to])
+                           (let [files (fn [version]
+                                         (if (map? version)
+                                           (into {} (filter (comp wanted? key)) (:files version))
+                                           (update-vals (changed-files object-store wanted? nil (tree version)) second)))
+                                 [before after] (map files [from to])]
+                             (into {} (for [path (into (set (keys before)) (keys after))
+                                            :let [both [(before path) (after path)]] :when (apply not= both)]
+                                        [path both])))
+                           (changed-files object-store wanted? (tree from) (tree to)))
+               payload (fn [version path blob]
+                         (when blob
+                           (if (map? version) ((:read version) path) (store/read-payload object-store blob))))
                rows (into []
                           (comp
                            ;; Not all files at once in memory, and read by this thread alone.
                            (partition-all 256)
-                           (map (fn [files] (mapv (fn [[path [old new]]] [path new (payload old) (payload new)]) files)))
+                           (map (fn [files] (mapv (fn [[path [old new]]] [path new (payload from path old) (payload to path new)]) files)))
                            (mapcat #(on-threads (fn [[path blob before after]]
                                                   (let [reader (reader-for readers path)
                                                         [old new] (read-versions reader path before after)]
                                                     (into [] (comp (filter :name) (map (fn [change] (assoc change :path path :blob blob))))
-                                                          (:changes (compare-versions reader old new)))))
+                                                          (concat (:changes (compare-versions reader old new))
+                                                                  (when (and old new) (retargeted old new))))))
                                                 %))
                            cat)
-                          (sort-by key (changed-files object-store
-                                                      #(and (reader-for readers %) (wanted? %))
-                                                      (tree from) (tree to))))
+                          (sort-by key differing))
                ;; What is gone from one file may be in another.
                id #(when (seq (:defines %)) [(:kind %) (:defines %)])
                gone (into {} (comp (remove :after) (filter id) (map (juxt id identity))) rows)
@@ -1534,12 +1696,14 @@
                           :let [origin (when-not before (gone (id row)))]
                           :when (or after (not (came (id row))))]
                       (cond
+                        (:change row) row
                         origin (assoc row :from (:path origin) :before (:before origin)
                                       :change (if (= after (:before origin)) :moved :edited))
                         (nil? before) (assoc row :change :added)
                         (nil? after) (assoc row :change :removed)
                         :else (assoc row :change :edited)))
-               [unplaced placed] ((juxt filter remove) #(and (:after %) (not (:line %))) rows)]
+               [unplaced placed] ((juxt filter remove) #(and (:after %) (not (:line %))) rows)
+               located (locate conn (cond-> {:object-store object-store} (map? to) (assoc :read (:read to)))
+                               (map #(assoc % :text (:after %)) unplaced))]
            (vec (sort-by (juxt :path :line)
-                         (concat (map #(dissoc % :text) (locate conn {:object-store object-store} (map #(assoc % :text (:after %)) unplaced)))
-                                 (map #(dissoc % :blob) placed))))))))))
+                         (concat (map #(dissoc % :text) located) (map #(dissoc % :blob) placed))))))))))

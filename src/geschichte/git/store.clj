@@ -18,12 +18,18 @@
 ;; `store-id` is captured once: a connection keeps its store for life, while
 ;; dereferencing it may re-read the branch head from storage. `sources` holds the
 ;; positional pack sources this handle has opened, by pack id.
+;;
+;; A store may have the function `:elsewhere`, of an OID, which returns the object
+;; as `read-object` does, or nil: its objects are then those, and the database only
+;; has what is recorded about them. `:release` is called when it is closed. See
+;; `geschichte.git.local-objects`.
 (defrecord ObjectStore [conn store-id cache manifest sources owner? closed?]
   Closeable
-  (close [_]
+  (close [this]
     (when (compare-and-set! closed? false true)
       (reset! manifest nil)
       (reset! sources {})
+      (when-let [release (:release this)] (release))
       (when owner? (cache/close! cache)))))
 
 ;; Hosts get one with every push and may log it: its caches are large.
@@ -198,8 +204,9 @@
   [store-or-conn oid]
   (with-store
     store-or-conn
-    (fn [store]
-      (or (object-in-packs store (known-packs store) oid nil)
+    (fn [{:keys [elsewhere] :as store}]
+      (or (when elsewhere (dissoc (elsewhere oid) :payload))
+          (object-in-packs store (known-packs store) oid nil)
          ;; A peer may have published another pack since this handle populated
          ;; its manifest. A miss is the inexpensive invalidation boundary.
           (object-in-packs store (refresh-packs! store) oid nil)))))
@@ -218,7 +225,8 @@
   "Type of `oid` in this handle's view of the pack catalog, or nil."
   [store oid]
   (ensure-open! store)
-  (:geschichte.git.object/type (object-in-packs store (known-packs store) oid nil)))
+  (:geschichte.git.object/type (or (when-let [elsewhere (:elsewhere store)] (elsewhere oid))
+                                   (object-in-packs store (known-packs store) oid nil))))
 
 (defn stored?
   "Whether this handle's view of the pack catalog contains `oid`."
@@ -304,7 +312,9 @@
   "Return exact Git object metadata with its lazily resolved payload."
   ([store-or-conn oid] (read-object store-or-conn oid nil))
   ([store-or-conn oid opts]
-   (with-store store-or-conn #(read-object* % oid opts))))
+   (with-store store-or-conn
+     (fn [{:keys [elsewhere] :as store}]
+       (if elsewhere (elsewhere oid) (read-object* store oid opts))))))
 
 (defn read-payload
   ([store-or-conn oid] (read-payload store-or-conn oid nil))

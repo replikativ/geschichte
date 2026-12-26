@@ -83,9 +83,10 @@
                               "\"refs/heads/main\"" "\"a/x\"")))
             (is (= "y" (query (str "{:find [?name .] :in [$ ?used %] :where [(user ?form ?used) " named "]}")
                               "\"a/x\"" "[[(user ?form ?used) (uses \"refs/heads/main\" ?form ?used)]]")))))
-        (is (= "a.cljc:4: (def y [x ::k]) ; never used\na.cljc:5: #?(:clj ; a/z ; never used\n" (:stdout (code "unused" "--all"))))
+        (is (= "a.cljc:4: (def y [x ::k])\na.cljc:5: #?(:clj ; a/z\n" (:stdout (code "unused" "--all"))))
+        (is (= "a.cljc:4: (def y [x ::k]) ; never used\na.cljc:5: #?(:clj ; a/z ; never used\n" (:stdout (code "unused" "--all" "--since"))))
         (is (= {:exit 1 :stderr "" :stdout ""} (code "changed" "HEAD")))
-        (doseq [arguments [["uses"] ["impact" "--all" "a/x"] ["unused" "a/x"] ["changed"] ["other" "a/x"]]]
+        (doseq [arguments [["uses"] ["impact" "--all" "a/x"] ["unused" "a/x"] ["changed" "--all"] ["uses" "a/x" "--" "a"] ["other" "a/x"]]]
           (is (= 129 (:exit (apply code arguments))) arguments)))
       (let [conn (d/connect config)]
         (repo/write! conn "bad.clj" (.getBytes "(ns bad)\n(def x" "UTF-8"))

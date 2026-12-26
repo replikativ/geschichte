@@ -103,34 +103,39 @@
                          line)]
     (str/lower-case (str section (when subsection (str "." subsection))))))
 
+(defn read-config-file
+  "The scalars in one file of Git's configuration, added to `result`."
+  ([file] (read-config-file {} file))
+  ([result ^File file]
+   (if-not (.isFile file)
+     result
+     (loop [lines (str/split-lines (slurp file)), section nil, result result]
+       (if-let [line (first lines)]
+         (if-let [next-section (config-section line)]
+           (recur (next lines) next-section result)
+           (if-let [[_ key value]
+                    (and section
+                         (re-matches #"\s*([A-Za-z][A-Za-z0-9.-]*)\s*=\s*(.*?)\s*"
+                                     line))]
+             (recur (next lines) section
+                    (assoc result
+                           (str section "." (str/lower-case key))
+                           (str/replace value #"^\"|\"$" "")))
+             (recur (next lines) section result)))
+         result)))))
+
 (defn read-config
   "Read the scalar subset of Git config needed for object format, remotes, and
   upstream tracking. Repeated keys retain their last value, like `git config`'s
   ordinary scalar lookup."
   [repository]
-  (let [files (distinct [(io/file (:common-dir repository) "config")
-                         (io/file (:git-dir repository) "config.worktree")])]
-    (reduce
-     (fn [result ^File file]
-       (if-not (.isFile file)
-         result
-         (loop [lines (str/split-lines (slurp file)), section nil, result result]
-           (if-let [line (first lines)]
-             (if-let [next-section (config-section line)]
-               (recur (next lines) next-section result)
-               (if-let [[_ key value]
-                        (and section
-                             (re-matches #"\s*([A-Za-z][A-Za-z0-9.-]*)\s*=\s*(.*?)\s*"
-                                         line))]
-                 (recur (next lines) section
-                        (assoc result
-                               (str section "." (str/lower-case key))
-                               (str/replace value #"^\"|\"$" "")))
-                 (recur (next lines) section result)))
-             result))))
-     {} files)))
+  (reduce read-config-file {}
+          (distinct [(io/file (:common-dir repository) "config")
+                     (io/file (:git-dir repository) "config.worktree")])))
 
-(defn- object-format [config]
+(defn object-format
+  "`:sha1` or `:sha256`, by the configuration that `read-config` returns."
+  [config]
   (case (some-> (get config "extensions.objectformat") str/lower-case)
     nil :sha1
     "sha1" :sha1
@@ -230,7 +235,9 @@
                     (if (.isAbsolute (io/file path))
                       path (io/file object-directory path)))))))))
 
-(defn- object-directories [repository]
+(defn object-directories
+  "Where a repository has its objects: its own directory and those it borrows from."
+  [repository]
   (loop [pending [(canonical-file (io/file (:common-dir repository) "objects"))]
          seen #{} result []]
     (if-let [directory (first pending)]
@@ -247,7 +254,9 @@
     (io/copy input output)
     (.toByteArray output)))
 
-(defn- parse-loose [^File file oid object-format]
+(defn parse-loose
+  "The object in the loose `file` as `[oid {:type :payload}]`."
+  [^File file oid object-format]
   (let [^bytes framed (inflate-loose file)
         ^long nul (loop [index 0]
                     (when (>= index (alength framed))
