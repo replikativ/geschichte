@@ -668,7 +668,7 @@
                                        (:tree (reachable/commit object-store tip))))
                   [:geschichte.commit/git-oid tip])))
 
-(defn- indexed-commit
+(defn indexed-commit
   "The OID of the commit whose files are stored for `ref-name`."
   [db ref-name]
   (get-in (d/entity db [:code.ref/name ref-name]) [:code.ref/commit :geschichte.commit/git-oid]))

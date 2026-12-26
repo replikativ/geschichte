@@ -200,6 +200,24 @@
 
 ;; ---------------------------------------------------------------------------
 
+(defn- affected
+  "What the changes since `from`, or in the last commit, may affect at a ref."
+  [{:keys [conn] :as object-store} indexer readers {:strs [from to tests]} opts]
+  (let [ref (indexed! indexer object-store readers to)
+        ;; One state of the index and its commit, also when someone pushes meanwhile.
+        db @conn
+        index (reify clojure.lang.IDeref (deref [_] db))
+        tip (code/indexed-commit db ref)
+        base (if from
+               (let [from (commit-of object-store from)]
+                 (or (reachable/merge-base object-store from tip)
+                     (refuse! 400 (str "Nothing in common with " from))))
+               (first (:parents (reachable/commit object-store tip))))
+        changes (code/changed conn base tip {:object-store object-store :readers (readers conn ref object-store)})
+        rows (code/affected index changes (assoc opts :ref ref :object-store object-store))]
+    {:from base :to tip :unknown (:unknown (meta rows))
+     :rows (if (= "true" tests) (filterv (comp code/test-file? :path) rows) rows)}))
+
 (defn- number [text default maximum]
   (min maximum (or (some-> text parse-long (max 0)) default)))
 
@@ -214,17 +232,26 @@
                                   first parent of `to`. For each file, its `:patch`
                                   and what it means for the `:code`
     definitions name ref          where a name is defined
-    uses        name ref          what refers to it
+    uses        name ref text     what refers to it
+    impact      name ref text     and what a change of it may affect through that
+    affected    from to tests text  what the changes on `to`, a branch or tag, since
+                                  it left `from` may affect, or those since the first
+                                  parent of `to`. Only tests for \"true\"
     history     name ref          the commits that changed its definition
+
+  Forms have their first line as `:summary`, or all of the `:text` when that is
+  \"true\", and in `definitions`. `impact` and `affected` return them as `:rows`, and
+  as `:unknown` the names by which something may be missing, see `geschichte.code`.
 
   A revision is an OID, or the name of a branch or tag; the current branch if none
   is given. `readers` is a function of the connection, a ref and the object store
   that returns the readers for `geschichte.code`, or nil for no such questions."
-  [{:keys [conn] :as object-store} indexer readers what {:strs [rev n path ref name] :as parameters}]
+  [{:keys [conn] :as object-store} indexer readers what {:strs [rev n path ref name text] :as parameters}]
   (let [readers-of (fn [ref] (when readers (readers conn ref object-store)))
         asked (fn [] (if (str/blank? name)
                        (refuse! 400 "The parameter 'name' is missing")
-                       (if (str/starts-with? name ":") (keyword (subs name 1)) name)))]
+                       (if (str/starts-with? name ":") (keyword (subs name 1)) name)))
+        opts {:object-store object-store :brief? (not= "true" text)}]
     (case what
       "refs" {:head (repo/current-ref conn)
               :refs (into {} (map (fn [[name {:keys [oid]}]] [name oid]))
@@ -238,7 +265,11 @@
       "definitions" (let [name (asked) ref (indexed! indexer object-store readers ref)]
                       (code/definitions conn name {:ref ref :object-store object-store}))
       "uses" (let [name (asked) ref (indexed! indexer object-store readers ref)]
-               (code/uses conn name {:ref ref :object-store object-store}))
+               (code/uses conn name (assoc opts :ref ref)))
+      "impact" (let [name (asked) ref (indexed! indexer object-store readers ref)
+                     rows (code/impact conn name (assoc opts :ref ref))]
+                 {:rows rows :unknown (:unknown (meta rows))})
+      "affected" (affected object-store indexer readers parameters opts)
       "history" (let [name (asked) ref (indexed! indexer object-store readers ref)]
                   (vec (code/history @conn name {:ref ref :readers (readers-of ref)})))
       (refuse! 404 (str "Unknown question: " what)))))
