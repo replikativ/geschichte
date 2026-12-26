@@ -74,6 +74,11 @@ test "$("$ges" -C "$local_clone" code impact smoke/used | cut -d: -f1,2)" = "1 s
 test "$("$ges" -C "$local_clone" code unused --all --since)" = 'smoke.clj:3: (defn user [] (used) (map inc `[~used])) ; never used'
 test "$("$ges" -C "$local_clone" code changed HEAD~1 | tr '\n' ' ')" = "A smoke.clj:1: smoke A smoke.clj:2: smoke/used A smoke.clj:3: smoke/user "
 
+printf '(ns api)\n(defmacro emit [] nil)\n(emit)\n(defn f [] (made) api/made (api/other))\n' > "$local_clone/api.clj"
+test "$("$ges" -C "$local_clone" code definitions api/made)" = "api.clj:3: (emit) ; seems to define api/made"
+test "$("$ges" -C "$local_clone" code impact api/emit | cut -d: -f1,2 | tr '\n' ' ')" = "1 api.clj:3 2 api.clj:4 "
+rm "$local_clone/api.clj"
+
 # Other languages and documents. Each of these readers is tried, since what works
 # on the JVM may still miss something in the image.
 mkdir -p "$native_source/app" "$native_source/web" "$native_source/docs" "$native_source/src"

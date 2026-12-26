@@ -44,18 +44,37 @@ $ ges code affected --tests --merge-base main  # … for all that a branch did
 $ ges code unused                              # private, and nothing refers to it
 $ ges code unused --since                      # and since which commit
 src/datahike/query/plan.cljc:1002: (defn- build-entity-groups ; unused since 2ad28fdbe7 2026-05-12 fix(query/planner): …
+$ ges code definitions datahike.api/q          # made by a macro, see below
+src/datahike/api.cljc:109: (emit-api) ; seems to define datahike.api/q
+$ ges code unresolved                          # uses names that nothing defines
 ```
 
-`impact` prints the distance in front: 1 for what uses the name itself. It does
-not see calls that go through a protocol. `affected` does the same for all that
+`impact` prints the distance in front: 1 for what uses the name itself. It goes from
+what implements a protocol to all who call the methods in it, and from a fixture to
+the tests of its namespace. `affected` does the same for all that
 changed since a revision, `HEAD` if none is given, with the changed forms first (0).
 `unused` is for Clojure; with `--all` it also lists public definitions, which others
 may use from outside, or a macro. It says so when only tests use one.
 
+How far to trust `affected --tests`: we recorded which methods each test of three
+projects runs on the JVM, and compared that with what a change of a function selects,
+for 300 functions of each.
+
+| | tests | of the tests that run a function, found | functions with all of them found | selected (median) | run it (median) |
+|---|---|---|---|---|---|
+| Geschichte | 434 | more than 99.9% | 299 | 44 | 17 |
+| Datahike | 2,117 | more than 99.9% | 289 | 978 | 44 |
+| Spindel | 2,051 | 99.9% | 283 | 216 | 64 |
+
+It rather selects too much: a name that is used may not be called, and who calls a
+method of a protocol gets there by any type. What it misses is reached through a library
+that calls back, `ns-resolve` and the like, so run all tests before a merge. A changed
+macro is followed like a function, but was not part of this, as it does not run in a test.
+
 `changed` compares as `git diff` does: with nothing for what is not committed, a
 revision, a range like `v1..v2`, `main...` or `--merge-base main` for what was done
 since a branch left `main`. It says what was added (`A`), edited (`M`), moved to
-another file (`R`) or removed (`D`), and what reads as before while its names mean
+another file (`R`) or removed (`D`), also of calls at the top of a Clojure file, and what reads as before while its names mean
 something else (`N`), because the `ns` form requires another namespace, say.
 
 The native `ges` also reads Python, TypeScript, Go, Java, Rust, Markdown and Office
@@ -251,7 +270,17 @@ in Datahike and Simmis; `clojure -M:check-reader ~/project src test` lists the
 differences for a project.
 
 It does not expand macros, so it misses references that a macro creates, and may
-take a name bound by an unknown macro for a var. Methods, fields and the classes
+take a name bound by an unknown macro for a var. What a macro defines is worked out
+from what is there (`geschichte.code.generated`): if code uses `api/q`, there is a
+namespace `api` and nothing in it defines `q`, then a macro that is called there does,
+the one that mentions the name if there is such a call. `definitions` returns that
+call with `:generated? true`. `impact` and `affected` go on through it: when the macro
+or a table that it reads lists `query/q`, or its namespaces require one that defines
+`q`, then `api/q` depends on that one, and else on all that the macro uses. What is
+left are names that nothing explains, for instance because a function calls `intern`.
+`unresolved` lists who uses them, and `impact` and `affected` have those that matter in
+their metadata as `:unknown`, which `ges` prints as a warning. The Datalog rules know
+nothing of all this. Methods, fields and the classes
 of Java are left out. A form that cannot be read keeps its text, and the file
 is listed under `:unreadable`.
 

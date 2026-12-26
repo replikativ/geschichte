@@ -220,12 +220,76 @@
       (code/index! conn)
       (let [impact (fn [var] (mapv (juxt :distance :path :line) (code/impact conn var)))]
         (is (= [[1 "src/a.clj" 3] [1 "src/a.clj" 7] [2 "src/a.clj" 8] [2 "test/b_test.clj" 2]] (impact "a/f")))
-        (is (= [[1 "src/a.clj" 5] [2 "src/a.clj" 11] [3 "src/a.clj" 14]] (impact "a/R")))
+        (is (= [[1 "src/a.clj" 5] [2 "src/a.clj" 11] [3 "src/a.clj" 13] [3 "src/a.clj" 14]] (impact "a/R")))
         (is (= [[1 "src/a.clj" 8]] (impact :a/k)))
         (is (= [[1 "src/a.clj" 9]] (impact "a/loop-b")))
-        (is (= [[1 "src/a.clj" 11] [2 "src/a.clj" 14]] (impact "a/r")))
+        (is (= [[1 "src/a.clj" 11] [2 "src/a.clj" 13] [2 "src/a.clj" 14]] (impact "a/r")) "a hint does not count, what makes one does")
         (is (= [[1 "src/a.clj" 12] [1 "src/a.clj" 13] [1 "src/a.clj" 14]] (impact "a/T")))
         (is (= [] (impact "none/x")))))))
+
+(deftest impact-goes-through-protocols-and-fixtures
+  (with-repository
+    (fn [conn]
+      (commit! conn "one"
+               {"src/a.clj" ["(ns a)" "(defprotocol Shape (area [_]) (sides [_]))" "(defn square [x] (* x x))"
+                             "(extend-type Long Shape (area [x] (square x)))" "(defrecord Line [x] Shape (sides [_] (inc x)))"
+                             "(defn paint [x] (area x))" "(defn setup [f] (f))"]
+                "test/a_test.clj" ["(ns a-test (:require [a]))" "(deftest paint (a/paint 1))" "(deftest sides (a/sides 1))"]
+                "test/b_test.clj" ["(ns b-test (:require [a] [clojure.test :refer :all]))" "(use-fixtures :each a/setup)" "(defn helper [])" "(deftest one)" "(deftest two)"]})
+      (code/index! conn)
+      (let [reached (fn [var] (into #{} (comp (filter (comp code/test-file? :path)) (map :name)) (code/impact conn var)))]
+        (is (= #{"paint"} (reached "a/square")) "who calls the method that uses it")
+        (is (= #{"sides"} (reached "a/Line")))
+        (is (= #{nil "one" "two"} (reached "a/setup")) "all tests of a namespace have its fixtures")))))
+
+(deftest names-that-macros-define
+  (with-repository
+    (fn [conn]
+      (commit! conn "one"
+               {"src/query.clj" ["(ns query)" "(defn plan [])" "(defn q [] (plan))" "(defn pull [])" "(defn stats [])" "(defn only [])" "(defn alone [])"]
+                "src/table.clj" ["(ns table (:require [query]))" "(def operations '{q {:impl query/q} pull {:impl query/pull} info {:impl query/stats}})"]
+                "src/api.clj" ["(ns api (:require [table]))" "(defn- arguments [])"
+                               "(defmacro emit [] (arguments) `(do ~@(for [[n] table/operations] `(def ~n))))" "(emit)"
+                               "(defn check [])" "(check)"]
+                "src/shapes.clj" ["(ns shapes)" "(defmacro defshapes [& names])" "(defshapes circle :circle," "           square :square)" "(defshapes line :line)"]
+                ;; A table without the namespaces.
+                "src/facade.clj" ["(ns facade (:require [query]))" "(defmacro export [])" "(export)"]
+                "src/interned.clj" ["(ns interned)" "(defn f [])"]
+                "test/api_test.clj" ["(ns api-test (:require [api] [shapes] [facade] [interned]))" "(deftest q (api/q))" "(deftest pull (api/pull))"
+                                     "(deftest info (api/info))" "(deftest square shapes/square)" "(deftest line shapes/line)" "(deftest facade (facade/pull) (facade/only))"
+                                     "(deftest gone (interned/g) (interned/f))"]})
+      (code/index! conn)
+      (let [reached (fn [var] (into #{} (comp (filter (comp code/test-file? :path)) (map :name)) (code/impact conn var)))
+            seems (fn [var] (mapv (juxt :path :line :generated?) (code/definitions conn var)))]
+        (is (= [["src/api.clj" 4 true]] (seems "api/q")))
+        (is (= [["src/shapes.clj" 3 true]] (seems "shapes/square")))
+        (is (= [["src/shapes.clj" 5 nil]] (seems "shapes/line")) "by the name of the macro")
+        (is (= [["src/query.clj" 3 nil]] (seems "query/q")))
+        (is (= [] (seems "interned/g") (seems "api/none") (seems "none/x")))
+        (testing "what is behind one of them is not behind the others"
+          (is (= #{"q"} (reached "query/plan") (reached "query/q")))
+          (is (= #{"pull" "facade"} (reached "query/pull"))))
+        (testing "nobody else has the name, so it could be any without one"
+          (is (= #{"info"} (reached "query/stats"))))
+        (testing "all of them come from the macro and the table"
+          (is (= #{"q" "pull" "info"} (reached "api/emit") (reached "api/arguments") (reached "table/operations"))))
+        (is (= #{"square"} (into #{} (map :name) (code/uses conn "shapes/square"))))
+        (testing "what is there without an explanation is said"
+          (is (= [["gone" #{"interned/g"}]] (map (juxt :name :unresolved) (code/unresolved conn))))
+          (is (= #{"interned/g"} (:unknown (meta (code/impact conn "interned/f")))))
+          (is (= #{} (:unknown (meta (code/impact conn "query/q"))))))
+        (testing "a name that is passed on is used"
+          (is (= ["alone"] (into [] (comp (filter (comp #{"src/query.clj"} :path)) (map :name)) (code/unused conn {:all? true}))))))
+      (let [before (:commit (code/index! conn))]
+        (commit! conn "two" {"src/shapes.clj" ["(ns shapes)" "(defmacro defshapes [& names])" "(defshapes circle :circle," "           square :box)" "(defshapes line :line)"]
+                             "src/api.clj" ["(ns api (:require [table]))" "(defn- arguments [])"
+                                            "(defmacro emit [] (arguments) `(do ~@(for [[n] table/operations] `(def ~n))))" "(emit :all)"
+                                            "(defn check [])" "(check)"]})
+        (let [changes (code/changed conn before (:commit (code/index! conn)))]
+          (testing "an edited call is a change, though it has no name"
+            (is (= [[:added "src/api.clj" 4] [:edited "src/shapes.clj" 3] [:removed "src/api.clj" nil]]
+                   (sort-by first (map (juxt :change :path :line) changes)))))
+          (is (= #{"q" "pull" "info" "square"} (into #{} (comp (filter (comp code/test-file? :path)) (map :name)) (code/affected conn changes)))))))))
 
 (deftest rules-for-queries
   (with-repository

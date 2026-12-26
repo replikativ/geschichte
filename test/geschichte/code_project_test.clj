@@ -162,6 +162,28 @@
         ;; The other methods use the multimethod as well.
         (is (= (conj there [1 "area"] [1 "area-test"]) (map (juxt :distance :name) (project/affected project))))))))
 
+(deftest an-index-of-a-later-version
+  (let [root (directory)
+        connect d/connect
+        ;; What an older version says to the database that is there.
+        older (fn [f] (let [known (atom #{})
+                            create d/create-database]
+                        (with-redefs [d/create-database (fn [config] (swap! known conj (get-in config [:store :id])) (create config))
+                                      d/connect (fn [config]
+                                                  (when-not (@known (get-in config [:store :id]))
+                                                    (throw (ex-info "newer" {:type :db-was-written-with-newer-datahike-version})))
+                                                  (connect config))]
+                          (f))))
+        names #(with-open [project (project/open root)] (mapv :name (project/uses project "a/f")))]
+    (git root "init" "-q")
+    (write! root files)
+    (is (= ["g"] (names)))
+    (is (= ["g"] (older names)) "is made anew")
+    (with-open [project (project/open root)]
+      (is (= :newer-index (try (older names) (catch clojure.lang.ExceptionInfo e (:kind (ex-data e))))) "but not while it is in use")
+      (is (= ["g"] (mapv :name (project/uses project "a/f")))))
+    (is (= ["g"] (older names)))))
+
 (deftest a-connection-with-a-worktree
   (let [config {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write}
         _ (d/create-database config)

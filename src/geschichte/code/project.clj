@@ -82,9 +82,10 @@
       (doseq [^Path path (reverse (sort (iterator-seq (.iterator paths))))] (Files/deleteIfExists path)))))
 
 (defn- database-beside!
-  "Connects to the database in `directory`, which it makes if there is none. Where a
-  shallow clone ends is recorded, so that it is made anew after `git fetch --unshallow`."
-  [^File directory {:keys [common-dir]}]
+  "Connects to the database in `directory`, which it makes if there is none, or if
+  `anew?`. Where a shallow clone ends is recorded, so that it is made anew after
+  `git fetch --unshallow`."
+  [^File directory {:keys [common-dir]} anew?]
   (let [marker (io/file directory "index.edn")
         shallow (io/file common-dir "shallow")
         about {:version version :shallow (when (.isFile shallow) (str/split-lines (slurp shallow)))}
@@ -94,7 +95,7 @@
                      (assoc :store {:backend :file :path (.getPath (io/file directory "store")) :id id}
                             ;; It can be made again from what is in Git.
                             :keep-history? false :commit-graph? false)))]
-    (if (= about (dissoc found :id))
+    (if (and (not anew?) (= about (dissoc found :id)))
       (d/connect (config (:id found)))
       (let [id (random-uuid)]
         (delete-tree! (io/file directory "store"))
@@ -144,13 +145,45 @@
                 (try (f) (finally (.release alone))))
               (finally (.close channel)))))))))
 
+(defn- when-alone
+  "Calls `f` and returns true if only one project here has the database in `directory`
+  open, and no other process."
+  [^File directory f]
+  (let [path (.getPath directory)]
+    (locking open-here
+      (let [[times ^FileChannel channel ^FileLock lock] (@open-here path)]
+        (when (= 1 times)
+          (some-> lock .release)
+          (try
+            (when-let [alone (.tryLock channel)]
+              (try (f) true (finally (.release alone))))
+            (finally (swap! open-here assoc-in [path 2] (.lock channel 0 Long/MAX_VALUE true)))))))))
+
+(defn- newer?
+  "Whether a database can't be opened since a later version of Datahike wrote it."
+  [exception]
+  (= :db-was-written-with-newer-datahike-version (:type (ex-data exception))))
+
+(defn- open-beside!
+  "`database-beside!`, which is made anew if a later version of Datahike wrote it."
+  [directory repository lock]
+  (or (lock #(try (database-beside! directory repository false)
+                  (catch clojure.lang.ExceptionInfo e (when-not (newer? e) (throw e)))))
+      (let [conn (promise)]
+        (when-alone directory (fn [] (lock #(deliver conn (database-beside! directory repository true)))))
+        (if (realized? conn)
+          @conn
+          (throw (ex-info "the index of the code is in use by a later version: close that, or update this one"
+                          {:exit 128 :kind :newer-index :directory (str directory)}))))))
+
 (defn- git-project [{:keys [^File work-tree git-dir] :as repository}]
   (when-not work-tree
     (throw (ex-info "a bare Git repository has no files that are edited" {:exit 128 :kind :bare :git-dir (str git-dir)})))
   (let [directory (doto (io/file git-dir "geschichte") .mkdirs)
         lock (locking-file (io/file directory "lock"))
         closed! (in-use! directory)
-        conn (lock #(database-beside! directory repository))
+        conn (try (open-beside! directory repository lock)
+                  (catch Throwable e (closed! (fn [])) (throw e)))
         object-store (local-objects/open conn repository)]
     (map->Project
      {:root work-tree :conn conn :object-store object-store :lock lock
@@ -283,6 +316,11 @@
        :doc "As `geschichte.code/impact`, of the files as they are."}
   impact (ask code/impact))
 
+(defn unresolved
+  "As `geschichte.code/unresolved`, of the files as they are."
+  ([project] (unresolved project nil))
+  ([{:keys [conn] :as project} opts] (code/unresolved conn (current project opts))))
+
 (defn index-history!
   "Read what the commits of the current branch did, as far as that is not known."
   [{:keys [conn object-store lock index-history!]}]
@@ -344,7 +382,7 @@
 (defn affected
   "What the changes since a revision, as in `changed`, may affect in the files as
   they are now, as `geschichte.code/affected` returns it: with `:tests?` only tests,
-  which are those to run."
+  which are those to run. What may be missing is in the metadata, see `impact` there."
   ([project] (affected project "HEAD"))
   ([project revision] (affected project revision nil))
   ([{:keys [conn] :as project} revision {:keys [tests?] :as opts}]
@@ -352,5 +390,5 @@
      (throw (ex-info "what is affected are the files as they are now: name one revision" {:exit 129 :kind :usage :revision revision})))
    (let [opts (current project opts)
          changes (changed project revision opts)]
-     (cond->> (code/affected conn changes opts)
-       tests? (filterv (comp code/test-file? :path))))))
+     (let [rows (code/affected conn changes opts)]
+       (if tests? (into (empty rows) (filter (comp code/test-file? :path)) rows) rows)))))
