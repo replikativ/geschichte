@@ -128,10 +128,10 @@
     :summary "Print logical Geschichte refs as EDN."}
    {:path ["repo" "log"] :category :native :synopsis "repo log"
     :summary "Print reachable commit metadata as EDN."}
-   {:path ["code"] :category :native :synopsis "code (uses|definitions|history|impact|affected|changed|unused) ..."
+   {:path ["code"] :category :native :synopsis "code (uses|definitions|history|impact|affected|changed|unused|unresolved) ..."
     :summary "Find code and documents by the names they define and refer to."
     :children [["code" "uses"] ["code" "definitions"] ["code" "history"]
-               ["code" "impact"] ["code" "affected"] ["code" "changed"] ["code" "unused"]]}
+               ["code" "impact"] ["code" "affected"] ["code" "changed"] ["code" "unused"] ["code" "unresolved"]]}
    {:path ["code" "uses"] :category :native :synopsis "code uses NAME"
     :summary "List what refers to a name, like ns/var, :qualified/keyword, app.model.Task.run or docs/plan.md."}
    {:path ["code" "definitions"] :category :native :synopsis "code definitions NAME"
@@ -146,6 +146,8 @@
     :summary "List the definitions added (A), edited (M), moved (R) or removed (D) since a revision (HEAD), or whose names mean something else (N)."}
    {:path ["code" "unused"] :category :native :synopsis "code unused [--all] [--since]"
     :summary "List private Clojure definitions that nothing uses; with --all, public ones too; with --since, also since which commit."}
+   {:path ["code" "unresolved"] :category :native :synopsis "code unresolved"
+    :summary "List what uses names of Clojure namespaces that nothing defines, which impact and affected can't follow."}
    {:path ["workspace"] :category :native :synopsis "workspace (list|publish|advance)"
     :summary "Inspect and coordinate isolated physical workspaces."
     :children [["workspace" "list"] ["workspace" "publish"]
@@ -535,7 +537,8 @@
        "   or: ges code impact [--tests] NAME\n"
        "   or: ges code affected [--tests] [--merge-base] [REV]\n"
        "   or: ges code changed [--merge-base] [REV[..REV]] [--] [PATH...]\n"
-       "   or: ges code unused [--all] [--since]"))
+       "   or: ges code unused [--all] [--since]\n"
+       "   or: ges code unresolved"))
 
 (defn- code-arguments
   "The arguments of `ges code` as `{:target :flags :paths}`, nil if they are wrong."
@@ -549,7 +552,7 @@
                (case action
                  ("uses" "definitions" "history" "impact") (and target (nil? more))
                  "affected" (nil? more)
-                 "unused" (empty? names)
+                 ("unused" "unresolved") (empty? names)
                  "changed" true
                  false))
       {:target target :flags (set given) :paths (concat more paths)})))
@@ -585,28 +588,38 @@
                       (some #(or (#{"" "." path} %) (str/starts-with? path (str % "/"))) prefixes)))
         merge-base? (contains? flags "--merge-base")
         revision (or target "HEAD")
-        change-of (fn [{:keys [change path line from name defines]}]
+        change-of (fn [{:keys [change path line from name defines before after]}]
                     (str ({:added "A" :edited "M" :moved "R" :removed "D" :retargeted "N"} change) " "
                          path (when line (str ":" line)) ": "
-                         (if (seq defines) (str/join " " defines) name)
+                         (cond (seq defines) (str/join " " defines) name name :else (first-line (or after before)))
                          (when from (str " ; from " from))
                          (when (= :retargeted change) " ; its names mean something else now")))
         distant (fn [{:keys [distance] :as row}] (str distance " " (place row)))
+        reached (case action
+                  "impact" (project/impact project target (options {}))
+                  "affected" (project/affected project revision (options {:tests? (contains? flags "--tests") :merge-base? merge-base?}))
+                  nil)
+        unknown (:unknown (meta reached))
         lines (case action
-                "impact" (map distant (cond->> (project/impact project target (options {}))
-                                        (flags "--tests") (filter (comp code/test-file? :path))))
-                "affected" (map distant (project/affected project revision (options {:tests? (contains? flags "--tests") :merge-base? merge-base?})))
+                "impact" (map distant (cond->> reached (flags "--tests") (filter (comp code/test-file? :path))))
+                "affected" (map distant reached)
+                "unresolved" (map #(str (place %) " ; uses " (str/join " " (:unresolved %))) (project/unresolved project (options {})))
                 "unused" (map use-of (project/unused project (options {:all? (contains? flags "--all") :since? (contains? flags "--since")})))
                 "changed" (map change-of (project/changed project revision (options {:merge-base? merge-base? :wanted? wanted?})))
                 "uses" (map place (project/uses project target (options {})))
-                "definitions" (map place (project/definitions project target (options {})))
+                "definitions" (map #(str (place %) (when (:generated? %) (str " ; seems to define " target)))
+                                   (project/definitions project target (options {})))
                 "history" (map change (project/history project target)))]
     {:stdout (apply str (map #(str % "\n") lines))
      ;; What is in these may be missing from the answer.
      :stderr (apply str (concat (for [[path reason] (take 5 (sort-by key unreadable))]
                                   (str "warning: " path " is not read completely: " (first-line reason) "\n"))
                                 (when (< 5 (count unreadable))
-                                  [(str "warning: nor are " (- (count unreadable) 5) " other files\n")])))
+                                  [(str "warning: nor are " (- (count unreadable) 5) " other files\n")])
+                                (when (seq unknown)
+                                  [(str "warning: what uses " (str/join ", " (take 3 unknown))
+                                        (when (< 3 (count unknown)) (str " and " (- (count unknown) 3) " other names"))
+                                        " may be missing, as nothing seems to define " (if (next unknown) "them" "it") ": see ges code unresolved\n")])))
      :exit (if (seq lines) 0 1)}))
 
 (defn- query-inputs

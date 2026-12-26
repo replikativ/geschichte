@@ -22,6 +22,7 @@
             [clojure.string :as str]
             [datahike.api :as d]
             [geschichte.code.alias :as alias]
+            [geschichte.code.generated :as generated]
             [geschichte.code.read :as read]
             [geschichte.content :as content]
             [geschichte.git.checkout :as checkout]
@@ -1268,6 +1269,67 @@
             (empty? fresh) names
             :else (recur (into names fresh) fresh)))))))
 
+(defn- generated-at
+  "What `geschichte.code.generated` knows of the forms at a ref, those in `places`."
+  [db places listed]
+  (let [clojure? (fn [form] (some (comp read/clojure-file? :path) (places form)))
+        present (into #{} (filter clojure?) (keys places))
+        here (filter (comp present :e))
+        of (memoize (fn [form] (let [{:keys [kind defines ns]} (listed form)] {:kind kind :names (set defines) :ns ns})))
+        uses-of (memoize (fn [form] (into [] (map :v) (d/datoms db :eavt form :code.form/uses))))
+        by-value (fn [attribute] (reduce (fn [found [form value]] (update found value (fnil conj []) form)) {}
+                                         (scan db attribute (comp here (map (juxt :e :v))))))
+        called (by-value :code.form/defines)
+        ns-forms (fn [ns] (filter #(= :ns (:kind (of %))) (called ns)))]
+    (generated/generated
+     {:used (into #{} (scan db :code.form/uses (comp here (map :v) (distinct))))
+      :called called :of of :uses-of uses-of
+      :namespace? (memoize (comp boolean seq ns-forms))
+      :requires (memoize (fn [ns] (into #{} (mapcat uses-of) (ns-forms ns))))
+      :forms-in #(into [] (comp (map :e) (filter present)) (d/datoms db :avet :code.form/ns %))
+      :text (fn [form] (:v (first (d/datoms db :eavt form :code.form/text))))})))
+
+(defn- type-definition?
+  "Whether `kind` is `deftype`, `defrecord` or a macro named after them."
+  [kind]
+  (boolean (and kind (re-find #"^def(type|record)" (name kind)))))
+
+(defn- code-at
+  "The forms at a ref, and who uses whom: `:places` has the `:path` and `:blob` of
+  the files that a form is in, and `:generated`, a delay, what macros are taken to
+  define. The others are functions, which look up what they are asked for: `:about`
+  returns the `:kind`, `:name` and `:ns` of a form, its first line as the `:summary` and
+  the `:names` by which it is used, `:uses-of` the names it uses, and `:text`; `:users`
+  the forms that use any of some names, `:called` those that define a name, and
+  `:forms-in` those in a namespace."
+  [db ref-name]
+  (let [places (places-at db ref-name)
+        meanings (meanings db ref-name)
+        ;; All of them once some were asked for.
+        all (delay (listings db (set (keys places))))
+        asked (atom 0)
+        listed (fn [form] (if (< 20 (long (swap! asked inc))) (@all form) ((listings db #{form}) form)))
+        forms-by (fn [attribute value] (into #{} (comp (map :e) (filter places)) (d/datoms db :avet attribute value)))]
+    {:places places
+     :meaning (or (:meaning meanings) hash-set)
+     :generated (delay (generated-at db places listed))
+     :about (memoize
+             (fn [form]
+               (let [{:keys [kind name ns defines summary]} (listed form)]
+                 {:kind kind :name name :ns ns :summary summary
+                  :names (if (= :defmethod kind)
+                           ;; A method is used through its multimethod.
+                           (into #{} (comp (map :v) (filter #(str/ends-with? % (str "/" name)))) (d/datoms db :eavt form :code.form/uses))
+                           (set defines))})))
+     :called #(forms-by :code.form/defines %)
+     :uses-of (fn [form] (map :v (d/datoms db :eavt form :code.form/uses)))
+     :forms-in #(forms-by :code.form/ns %)
+     :text (fn [form] (:v (first (d/datoms db :eavt form :code.form/text))))
+     :users (fn [names]
+              (into (into #{} (mapcat #(forms-by :code.form/keywords %)) (filter keyword? names))
+                    (mapcat #(forms-by :code.form/uses %))
+                    (names-for meanings (remove keyword? names))))}))
+
 (defn definitions
   "Where `var` (\"namespace/name\", or a namespace) is defined at an indexed ref:
   maps with `:path`, `:line`, `:kind`, `:name`, `:ns`, `:text` and all that the
@@ -1275,12 +1337,37 @@
   package takes over from its modules, is defined where the other one is.
   Options are `:ref` and `:object-store` as in `index!`, `:read` as in
   `index-files!`, and `:brief?`, which is faster for many: then there is no `:text`,
-  but its first line as `:summary`."
+  but its first line as `:summary`.
+
+  Where no form defines a Clojure name, those are returned that may do so with a
+  macro, with `:generated? true`: see `geschichte.code.generated`."
   ([conn var] (definitions conn var nil))
   ([conn var opts]
    (let [name (str var)
-         {:keys [meaning]} (meanings @conn (or (:ref opts) (repo/current-ref conn)))]
-     (forms-with conn :code.form/defines (if meaning (meaning name) [name]) opts))))
+         ref (or (:ref opts) (repo/current-ref conn))
+         {:keys [meaning]} (meanings @conn ref)
+         found (forms-with conn :code.form/defines (if meaning (meaning name) [name]) opts)]
+     (if (or (seq found) (not (str/includes? name "/")) (empty? (d/datoms @conn :avet :code.form/uses name)))
+       found
+       (let [{:keys [places generated]} (code-at @conn ref)
+             makers (into #{} (comp (filter #(contains? (:names %) name)) (map :by)) (:made @generated))]
+         (vec (sort-by (juxt :path :line)
+                       (shown-forms conn places (map #(hash-map :form % :generated? true) makers) opts))))))))
+
+(defn unresolved
+  "The Clojure forms that use names which should be in a namespace here, but which
+  nothing defines, nor any macro that is called there. As in `definitions`, with these
+  names as `:unresolved`. They are wrong, or of what the analysis does not see, such as
+  `intern` in a function: who uses them is then missing in `impact` and `affected`.
+  Takes the options of `definitions`."
+  ([conn] (unresolved conn nil))
+  ([conn opts]
+   (let [db @conn
+         {:keys [places generated]} (code-at db (or (:ref opts) (repo/current-ref conn)))
+         rows (reduce (fn [found [form name]] (update found form (fnil conj (sorted-set)) name)) {}
+                      (for [name (:unknown @generated) {form :e} (d/datoms db :avet :code.form/uses name) :when (places form)] [form name]))]
+     (vec (sort-by (juxt :path :line)
+                   (shown-forms conn places (map (fn [[form names]] {:form form :unresolved names}) rows) opts))))))
 
 (defn uses
   "The top-level forms that refer to `var` (\"namespace/name\", a namespace that
@@ -1407,43 +1494,7 @@
 (defn test-file?
   "Whether `path` is that of a test, by the customs of its language."
   [path]
-  (boolean (re-find #"(^|/)(tests?|__tests__)/|[_.-](test|spec)\.\w+$|(^|/)test_[^/]*$|Tests?\.java$" path)))
-
-(defn- code-at
-  "The forms at a ref, and who uses whom: `:places` has the `:path` and `:blob` of
-  the files that a form is in, `:about` tells its `:kind`, `:name`, first line as
-  the `:summary` and the
-  `:names` by which it is used, `:users` the forms that use any of some names, and `:called`
-  those that define it. The last three are functions, which look up what they are
-  asked for."
-  [db ref-name]
-  (let [places (places-at db ref-name)
-        meanings (meanings db ref-name)
-        ;; All of them once some were asked for.
-        all (delay (listings db (set (keys places))))
-        asked (atom 0)
-        listed (fn [form] (if (< 20 (long (swap! asked inc))) (@all form) ((listings db #{form}) form)))
-        forms-by (fn [attribute value] (into #{} (comp (map :e) (filter places)) (d/datoms db :avet attribute value)))]
-    {:places places
-     :meaning (or (:meaning meanings) hash-set)
-     :about (memoize
-             (fn [form]
-               (let [{:keys [kind name defines summary]} (listed form)]
-                 {:kind kind :name name :summary summary
-                  :names (if (= :defmethod kind)
-                           ;; A method is used through its multimethod.
-                           (into #{} (comp (map :v) (filter #(str/ends-with? % (str "/" name)))) (d/datoms db :eavt form :code.form/uses))
-                           (set defines))})))
-     :called #(forms-by :code.form/defines %)
-     :users (fn [names]
-              (into (into #{} (mapcat #(forms-by :code.form/keywords %)) (filter keyword? names))
-                    (mapcat #(forms-by :code.form/uses %))
-                    (names-for meanings (remove keyword? names))))}))
-
-(defn- type-definition?
-  "Whether `kind` is `deftype`, `defrecord` or a macro named after them."
-  [kind]
-  (boolean (and kind (re-find #"^def(type|record)" (name kind)))))
+  (boolean (re-find #"(^|/)(tests?|__tests__)/|[_.-]test\.\w+$|[_.-]spec\.[cm]?[jt]sx?$|(^|/)test_[^/]*$|Tests?\.java$" path)))
 
 (defn- as-a-whole
   "The names in `names` and those that belong to them: the constructors of a
@@ -1458,27 +1509,73 @@
         names))
 
 (defn- passes-on
-  "The names by which others are affected when what a form uses changes. What
-  mentions a type, such as a type hint, does not depend on how its methods work;
-  what makes one by its function `->Name` does."
-  [{:keys [kind name names]}]
-  (if (type-definition? kind)
-    (remove #(str/ends-with? % (str "/" name)) names)
-    names))
+  "The names by which others are affected when what a form uses changes: those that it
+  defines, and of what implements a protocol that is defined here, the methods in it,
+  since who calls these may get there. What mentions a type, such as a type hint, does
+  not depend on how its methods work; what makes one does, by its function `->Name`, or
+  see `making`."
+  [{:keys [about called uses-of text]} form]
+  (let [{:keys [kind name names]} (about form)
+        type? (type-definition? kind)
+        methods (when (or type? (#{:extend-type :extend-protocol :extend} kind))
+                  (let [methods (into #{} (comp (mapcat called) (map about) (filter (comp #{:defprotocol :definterface} :kind))
+                                            ;; Not the protocol itself, which all that implement it mention.
+                                                (mapcat (fn [{:keys [name names]}] (remove #(str/ends-with? % (str "/" name)) names))))
+                                      (uses-of form))]
+                    (when (seq methods)
+                      (let [there (set (re-seq #"[^\s()\[\]{}\"';:@^`~,]+" (text form)))]
+                        (filter #(there (second (str/split % #"/" 2))) methods)))))]
+    (cond-> (if type? (remove #(str/ends-with? % (str "/" name)) names) names)
+      (seq methods) (into methods))))
+
+(defn- making
+  "The forms that make an instance of the type that `form` defines, as `(Name. 1)`,
+  among those that mention it."
+  [{:keys [about users text]} form]
+  (let [{:keys [kind name names]} (about form)]
+    (when (and name (type-definition? kind))
+      (let [call (re-pattern (str "\\((?:[^\\s()]*[./])?" (java.util.regex.Pattern/quote name) "\\.[\\s)]|\\(new\\s+(?:[^\\s()]*[./])?" (java.util.regex.Pattern/quote name) "[\\s)]"))]
+        (filter #(re-find call (text %)) (users (into #{} (filter #(str/ends-with? % (str "/" name))) names)))))))
+
+(defn- tests-with
+  "The tests that a form gives fixtures: all in the namespace."
+  [{:keys [about forms-in]} form]
+  (let [{:keys [kind ns]} (about form)]
+    (when (= :use-fixtures kind)
+      (filter #(some-> (:kind (about %)) name (str/starts-with? "deftest")) (forms-in ns)))))
+
+(defn- made-of
+  "The names that macros make of what defines one of `names`, or anyhow with one of
+  the forms that are `itself` what changed: `{form names}`, see
+  `geschichte.code.generated`."
+  [{:keys [generated]} names itself]
+  (into {} (for [{:keys [by same forms for-same] made :names} (:made @generated)
+                 :let [any? (fn [forms] (some #(contains? forms %) itself))
+                       made (cond (any? for-same) made
+                                  :else (into (set (when (any? forms) (remove same made)))
+                                              (keep (fn [[name others]] (when (some names others) name)))
+                                              same))]
+                 :when (seq made)]
+             [by made])))
 
 (defn- reached
   "Those that a change of `names` may affect, as `impact` returns them, after the
   `rows` for the forms that are `itself` what changed."
-  [conn {:keys [places about users]} names itself rows opts]
-  (let [prose-only? (fn [form] (every? (comp prose? :path) (places form)))]
-    (loop [distance 1 names names seen-names names seen itself rows (vec rows)]
-      (let [found (into #{} (comp (remove seen) (if (= 1 distance) identity (remove prose-only?)))
-                        (users names))
-            next-names (into #{} (comp (remove prose-only?) (mapcat (comp passes-on about)) (remove seen-names)) found)
+  [conn {:keys [places about users generated] :as code} start itself rows opts]
+  (let [namespace-of #(first (str/split % #"/" 2))
+        prose-only? (fn [form] (every? (comp prose? :path) (places form)))]
+    (loop [distance 1 names (into start (mapcat #(passes-on code %)) itself) seen-names names forms itself seen itself rows (vec rows)]
+      (let [made (made-of code names (when (= 1 distance) itself))
+            found (into #{} (comp cat (remove seen) (if (= 1 distance) identity (remove prose-only?)))
+                        [(users names) (keys made) (mapcat (fn [form] (concat (making code form) (tests-with code form))) forms)])
+            next-names (into #{} (comp cat (remove seen-names))
+                             [(eduction (remove prose-only?) (mapcat #(passes-on code %)) found) (eduction cat (vals made))])
             rows (into rows (map (fn [form] {:form form :distance distance})) found)]
-        (if (seq next-names)
-          (recur (inc distance) next-names (into seen-names next-names) (into seen found) rows)
-          (vec (sort-by (juxt :distance :path :line) (shown-forms conn places rows opts))))))))
+        (if (or (seq found) (seq next-names))
+          (recur (inc distance) next-names (into seen-names next-names) found (into seen found) rows)
+          (let [rows (vec (sort-by (juxt :distance :path :line) (shown-forms conn places rows opts)))
+                namespaces (into (into #{} (map :ns) rows) (map namespace-of) (remove keyword? start))]
+            (with-meta rows {:unknown (into (sorted-set) (filter (comp namespaces namespace-of)) (:unknown @generated))})))))))
 
 (defn impact
   "The forms that a change of `var` may affect: those that `uses` finds, those
@@ -1486,10 +1583,16 @@
   `:distance`, 1 for what uses `var` itself, and the nearest first.
 
   A type includes its constructors, a protocol its methods, and a method of a
-  multimethod affects who calls that. Documentation that mentions `var` is
-  there, but not what refers to it. What calls a function by way of a protocol
-  is not found, only what makes the type that implements it with `->Name`. Takes
-  the options of `definitions`."
+  multimethod affects who calls that. What implements a protocol that is defined here
+  affects who calls the methods in it, by whatever type, and what makes the type, with
+  `->Name` or `(Name. …)`, but not who mentions it, as in a hint. A fixture affects all
+  tests of its namespace. Documentation that mentions `var` is there, but not what
+  refers to it.
+
+  Names that no form defines are taken to be made by a macro that their namespace
+  calls, see `geschichte.code.generated`. Where there is none, as for what a function
+  interns, what uses them may be missing: the metadata of the result has those of the
+  namespaces in it as `:unknown`, see `unresolved`. Takes the options of `definitions`."
   ([conn var] (impact conn var nil))
   ([conn var opts]
    (let [var (if (keyword? var) var (str var))
@@ -1503,7 +1606,7 @@
   those that `impact` finds for all that these and the removed ones define. That a
   namespace or module itself was edited does not count for those that require it,
   only the changes in it and the forms whose names mean something else by that.
-  Takes the options of `definitions`."
+  Has the metadata of `impact`, and takes the options of `definitions`."
   ([conn changes] (affected conn changes nil))
   ([conn changes opts]
    (let [db @conn
@@ -1591,20 +1694,23 @@
   `:time`, `:author`, `:message` and `:path`), nil if there never was one, by the
   history that `index!` has read. `:tests?` says
   that tests still use it, though it is not in one. Mentions in documentation are
-  no uses, and those that only a macro makes are not seen.
+  no uses, and those that only a macro makes are not seen, except for a name that a
+  macro is taken to define anew elsewhere.
 
   Takes the options of `definitions`."
   ([conn] (unused conn nil))
   ([conn {:keys [all? since?] :as opts}]
    (let [db @conn
-         {:keys [places about users]} (code-at db (or (:ref opts) (repo/current-ref conn)))
+         {:keys [places about users generated]} (code-at db (or (:ref opts) (repo/current-ref conn)))
+         ;; Private ones are not.
+         passed-on (if all? (into #{} (comp (mapcat (comp vals :same)) cat) (:made @generated)) #{})
          ;; Without `:defonce`, which is often there for what it does.
          kinds (cond-> #{:defn- :defn :def :defmacro :defmulti}
                  all? (into [:defrecord :deftype :defprotocol]))
          paths (fn [form] (map :path (places form)))
          candidate (fn [form]
                      (let [{:keys [kind names name summary]} (about form)]
-                       (when (and (kinds kind) (seq names)
+                       (when (and (kinds kind) (seq names) (not-any? passed-on names)
                                   (let [annotations (or (annotations summary name)
                                                         (annotations (:v (first (d/datoms db :eavt form :code.form/text))) name)
                                                         "")]
@@ -1636,6 +1742,11 @@
           :when (and old (not (old (meant form))) (not (#{:ns :module} (:kind form))))]
       (cond-> (assoc (shown form) :before text :after text :change :retargeted) line (assoc :line line)))))
 
+(defn- call?
+  "Whether a form without a name does something, rather than set up the reading."
+  [{:keys [kind]}]
+  (and kind (not (#{:ns :in-ns :require :use :import :refer-clojure :comment :quote :declare :set!} kind))))
+
 (defn changed
   "The definitions that differ between two versions of the files. Each is a commit,
   given as its Git OID, nil for an empty tree, or files that are in none, as
@@ -1649,6 +1760,10 @@
     :before   the texts, nil for none
     :after
     :kind, :name, :defines
+
+  Calls at the top of a Clojure file, like `(extend-type T …)` or of a macro that
+  defines something, are there without a `:name`. When edited one was removed and
+  another added.
 
   Reads the files themselves, so the commits need no index. Options are
   `:readers` and `:object-store` as in `index!`, and `:wanted?`, a predicate of
@@ -1682,14 +1797,16 @@
                            (mapcat #(on-threads (fn [[path blob before after]]
                                                   (let [reader (reader-for readers path)
                                                         [old new] (read-versions reader path before after)]
-                                                    (into [] (comp (filter :name) (map (fn [change] (assoc change :path path :blob blob))))
+                                                    (into [] (comp (filter (if (read/clojure-file? path) (some-fn :name call?) :name)) (map (fn [change] (assoc change :path path :blob blob))))
                                                           (concat (:changes (compare-versions reader old new))
                                                                   (when (and old new) (retargeted old new))))))
                                                 %))
                            cat)
                           (sort-by key differing))
                ;; What is gone from one file may be in another.
-               id #(when (seq (:defines %)) [(:kind %) (:defines %)])
+               id (fn [{:keys [kind name defines before after]}]
+                    (cond (seq defines) [kind defines]
+                          (nil? name) [kind (or after before)]))
                gone (into {} (comp (remove :after) (filter id) (map (juxt id identity))) rows)
                came (into #{} (comp (remove :before) (keep id)) rows)
                rows (for [{:keys [before after] :as row} rows
