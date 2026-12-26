@@ -26,7 +26,7 @@ private preparation; no successful checkout should be exposed in that case.
 |---|---|---|
 | Repository | `init`, `clone` | Muschel virtual mounts and standalone `.geschichte/repo.edn` physical projections; existing-file import, cwd discovery, origin/branch selection, `-n`/`--no-checkout`, HTTP/SSH transport, and direct local path/`file:` clone; no Geschichte bare projection |
 | Native import | `ges import-git` | normal, bare, and linked-worktree discovery; loose/packed SHA-1 and SHA-256 objects, packed/loose refs, symbolic HEAD, alternates, useful config, safe in-place opt-in |
-| Inspect | `status`, `diff`, `log`, `show`, `ls-files`, `rev-parse`, `merge-base` | common agent forms, short/porcelain-v1 status, two/three-dot revision ranges, history path filtering, name/stat output, formatted log, commit patches, `REV:path`, and ancestry exit-status checks |
+| Inspect | `status`, `diff`, `log`, `show`, `ls-files`, `rev-parse`, `merge-base` | common agent forms, short/porcelain-v1 status, two/three-dot revision ranges, history path filtering, name/stat output, commit patches, `log` in Git's order with its filters (messages, people, dates, contents, `--follow`), `REV:path`, and ancestry exit-status checks |
 | Stage/commit | `add`, `commit`, `rm`, `mv`, `restore`, `reset`, `clean` | three-tree local workflow, ignores/force-add, tracked `commit -a/-am`, path restore/reset, safe clean force policy |
 | Refs | `branch`, `switch`, `checkout`, `tag`, `merge` | branch start points, lightweight tags, fast-forward and two-parent merges; conflicts leave markers in the files and unmerged paths in the index, settled with `add`, `rm`, or `checkout --ours`/`--theirs`, and concluded with `commit`, `merge --continue`, or `merge --abort` |
 | Configuration | `config`, `remote` | local values/remotes persist in Datahike; host-global values are layered above them |
@@ -49,17 +49,39 @@ Implemented:
 - repeated first/nth parent suffixes: `HEAD~3`, `merge^2`, `HEAD^^`.
 - two-dot reachability and diff ranges: `A..B`;
 - three-dot symmetric history and merge-base diff ranges: `A...B`;
-- omitted range endpoints default to `HEAD`.
+- omitted range endpoints default to `HEAD`;
+- for `log`, several revisions and excluded ones: `A B ^C`.
 
-Next: multiple positive/negative revision operands such as `^REV`, reflog
-selectors, peel/type suffixes, chronological/topological ordering modes, and
-path ambiguity diagnostics matching Git.
+Next: reflog selectors, peel/type suffixes, topological ordering modes, and path
+ambiguity diagnostics matching Git.
+
+## History
+
+`log` walks commits as Git does: next comes the newest of those whose child was
+shown, by the committer's date. Options that select commits apply before
+`-n`, and there is no other limit. With paths, a merge that took them from one of
+its parents is left out together with what its other parents did.
+
+Commits imported from Git, and those pushed to Git, are compared by their Git
+trees. Other commits are compared by the files of their snapshots, which takes
+longer. Neither loads files into the repository.
+
+Differences from Git:
+
+- Times are shown in UTC, and a day in `--since` or `--until` starts at midnight.
+- `--follow` follows renames, but not copies.
+- In Lisps, `@@` lines name the last line that starts with a parenthesis. Git
+  does so when configured with a `diff.<driver>.xfuncname`.
+- `show` of a merge has the diff from the first parent of those files that differ
+  from all parents, where Git combines the diffs.
+- In a repository imported by an older version, commits are ordered by the
+  author's date, as the committer's was not recorded.
 
 ## Deliberately incomplete behavior
 
 - A native commit records one time, used for both the author and the committer.
-  Imported commits keep their exact Git objects, but their native record names
-  only the author.
+  Of imported commits the native record has the committer and their time as well,
+  if they are not the author's.
 - Standalone clone creates storage and a physical projection, but remote
   differential scenarios still need deeper fault injection. A newly created
   failed clone is removed atomically; `--no-checkout` preserves a successfully

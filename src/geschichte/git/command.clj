@@ -12,10 +12,13 @@
             [geschichte.fs :as gfs]
             [geschichte.git.compatibility :as compatibility]
             [geschichte.git.binary-patch :as binary-patch]
+            [geschichte.git.history :as history]
             [geschichte.ignore :as ignore]
             [geschichte.git.object :as object]
             [geschichte.git.revision :as revision]
             [geschichte.git.similarity :as similarity]
+            [geschichte.git.store :as store]
+            [geschichte.git.tree-changes :as tree-changes]
             [geschichte.merge :as merge]
             [geschichte.repo :as repo]
             [geschichte.query :as query])
@@ -24,84 +27,171 @@
            [java.nio.charset CharacterCodingException CodingErrorAction
             StandardCharsets]))
 
-(def ^:private git-date-format
-  (java.time.format.DateTimeFormatter/ofPattern "EEE MMM d HH:mm:ss yyyy Z" java.util.Locale/ENGLISH))
+(defn- commit-dates
+  "What the date placeholder `code`, without its `a` or `c`, stands for."
+  [date code date-mode]
+  (history/date-string date (case code
+                              "d" date-mode "i" "iso" "I" "iso-strict"
+                              "t" "unix" "s" "short" "r" "relative"
+                              "D" "rfc")))
 
-(def ^:private git-iso-like-format
-  (java.time.format.DateTimeFormatter/ofPattern "yyyy-MM-dd HH:mm:ss Z" java.util.Locale/ENGLISH))
+(defn- subject-and-body
+  "A message's first paragraph on one line, and what follows it."
+  [message]
+  (let [[subject body] (str/split (str/replace (str message) #"^\s*\n" "") #"\n[ \t]*\n" 2)]
+    [(str/replace (str/trimr (str subject)) #"\s*\n\s*" " ")
+     (str/replace (str body) #"^\n+" "")]))
 
-(defn- commit-time
-  "The commit's timestamp as a ZonedDateTime in UTC (Geschichte stores an
-   instant, without the author's offset)."
-  ^java.time.ZonedDateTime [commit]
-  (when-let [^java.util.Date time (:geschichte.commit/time commit)]
-    (.atZone (.toInstant time) java.time.ZoneOffset/UTC)))
+(defn- subject [commit]
+  (first (subject-and-body (:geschichte.commit/message commit))))
 
-(defn- commit-date-string [commit code]
-  (if-let [t (commit-time commit)]
-    (case code
-      "d" (.format t git-date-format)
-      "i" (.format t git-iso-like-format)
-      "I" (.format t java.time.format.DateTimeFormatter/ISO_OFFSET_DATE_TIME)
-      "t" (str (.toEpochSecond t)))
-    ""))
+(defn- commit-title
+  "The line that `--oneline` shows."
+  [commit]
+  (str (subs (str (:geschichte.commit/id commit)) 0 8) " " (subject commit)))
 
 (defn expand-commit-format
   "Expand a Git `--format`/`--pretty` placeholder string for one commit.
 
    Supported: `%H` `%h` (abbreviated), `%P` `%p` (parents), `%s` (subject:
-   the message's first line), `%b` (body), `%B` (raw message), `%an` `%ae`
+   the message's first paragraph), `%b` (body), `%B` (raw message), `%an` `%ae`
    (and the `%aN` `%aE` mailmap spellings), the committer spellings `%cn` `%ce`
    `%cN` `%cE` (the author for commits that record no committer), the author
-   dates `%ad` `%ai` `%aI` `%at`, the committer dates `%cd` `%ci` `%cI` `%ct`
-   (Geschichte records one time per commit, so they render the same values),
-   `%n` and `%%`.
+   dates `%ad` `%ai` `%aI` `%at` `%as` `%ar` `%aD`, the same committer dates
+   with `%c` (also the author's if there is no other), `%d` `%D` (refs), `%n`
+   and `%%`.
+
+   Of the options, `:date-mode` is what `--date` said, and `:refs-of` a function
+   from a commit to the names that `%D` shows.
 
    Expansion is a single pass, so text coming from the commit is never
    rescanned for placeholders."
-  [fmt commit]
-  (let [id (str (:geschichte.commit/id commit))
-        message (str (:geschichte.commit/message commit))
-        [subject body] (let [i (str/index-of message "\n")]
-                         (if i
-                           [(subs message 0 i) (str/replace (subs message (inc i)) #"^\n+" "")]
-                           [message ""]))
-        author (str (:geschichte.commit/author commit))
-        name-and-email #(or (next (re-matches #"^(.*?) <(.*?)>$" %)) [% ""])
-        [author-name author-email] (name-and-email author)
-        [committer-name committer-email]
-        (name-and-email (str (or (:geschichte.commit/committer commit) author)))
-        parents (->> (:geschichte.commit/parents commit)
-                     (map #(str (or (:geschichte.commit/id %) %))))]
-    (str/replace fmt #"%(%|n|H|h|P|p|s|b|B|a[nNeEdiIt]|c[nNeEdiIt])"
-                 (fn [[_ code]]
-                   (case code
-                     "%" "%"
-                     "n" "\n"
-                     "H" id
-                     "h" (subs id 0 (min 8 (count id)))
-                     "P" (str/join " " parents)
-                     "p" (str/join " " (map #(subs % 0 (min 8 (count %))) parents))
-                     "s" subject
-                     "b" body
-                     "B" message
-                     ("an" "aN") author-name
-                     ("ae" "aE") author-email
-                     ("cn" "cN") committer-name
-                     ("ce" "cE") committer-email
-                     (commit-date-string commit (subs code 1)))))))
+  ([fmt commit] (expand-commit-format fmt commit nil))
+  ([fmt commit {:keys [date-mode refs-of]}]
+   (let [id (str (:geschichte.commit/id commit))
+         message (str (:geschichte.commit/message commit))
+         [subject body] (subject-and-body message)
+         author (str (:geschichte.commit/author commit))
+         name-and-email #(or (next (re-matches #"^(.*?) <(.*?)>$" %)) [% ""])
+         [author-name author-email] (name-and-email author)
+         [committer-name committer-email]
+         (name-and-email (str (or (:geschichte.commit/committer commit) author)))
+         parents (->> (:geschichte.commit/parents commit)
+                      (map #(str (or (:geschichte.commit/id %) %))))
+         refs (delay (str/join ", " (when refs-of (refs-of commit))))]
+     (str/replace fmt #"%(%|n|H|h|P|p|s|b|B|d|D|a[nNeEdiItsrD]|c[nNeEdiItsrD])"
+                  (fn [[_ code]]
+                    (case code
+                      "%" "%"
+                      "n" "\n"
+                      "H" id
+                      "h" (subs id 0 (min 8 (count id)))
+                      "P" (str/join " " parents)
+                      "p" (str/join " " (map #(subs % 0 (min 8 (count %))) parents))
+                      "s" subject
+                      "b" body
+                      "B" message
+                      "D" @refs
+                      "d" (if (str/blank? @refs) "" (str " (" @refs ")"))
+                      ("an" "aN") author-name
+                      ("ae" "aE") author-email
+                      ("cn" "cN") committer-name
+                      ("ce" "cE") committer-email
+                      (commit-dates (if (str/starts-with? code "a")
+                                      (:geschichte.commit/time commit)
+                                      (repo/commit-date commit))
+                                    (subs code 1) date-mode)))))))
+
+(def ^:private named-formats #{"oneline" "short" "medium" "full" "fuller"})
+
+(defn- parse-format
+  "What a value of `--format` or `--pretty` means: a `:name`d format, or a
+  `:template` whose expansions a newline ends (or, with `:separator?`, only
+  separates)."
+  [value]
+  (cond
+    (nil? value) {:name "medium"}
+    (named-formats value) {:name value}
+    (str/starts-with? value "format:") {:template (subs value 7) :separator? true}
+    (str/starts-with? value "tformat:") {:template (subs value 8)}
+    (or (str/includes? value "%") (= "" value)) {:template value}
+    :else (throw (ex-info (str "invalid --pretty format: " value)
+                          {:exit 128 :kind :usage}))))
+
+(defn- indented-message
+  "The lines of a message as Git shows them: indented, without the white space at
+  their ends, and with tabs that go to every eighth column."
+  [text]
+  (let [expand (fn [line]
+                 (reduce (fn [out part]
+                           (str out (apply str (repeat (- 8 (rem (count out) 8)) " ")) part))
+                         (str/split line #"\t" -1)))]
+    (str/join "\n" (map #(str "    " (expand (str/trimr %))) (str/split text #"\n")))))
+
+(defn- format-commit
+  "The text of a commit in a format from `parse-format`, without the newline that
+  ends its last line."
+  [{:keys [name template]} {:keys [date-mode] :as options} commit]
+  (let [message (str (:geschichte.commit/message commit))
+        person #(str (or (% commit) (:geschichte.commit/author commit)))
+        date #(history/date-string % date-mode)
+        parents (:geschichte.commit/parents commit)
+        head (fn [& lines]
+               (str "commit " (expand-commit-format "%H%n" commit)
+                    (when (next parents) (expand-commit-format "Merge: %p%n" commit))
+                    (apply str (map #(str % "\n") lines))
+                    "\n"))]
+    (case name
+      nil (expand-commit-format template commit options)
+      "oneline" (expand-commit-format "%H %s" commit)
+      "short" (str (head (str "Author: " (person :geschichte.commit/author)))
+                   (indented-message
+                    (first (str/split (str/triml message) #"\n[ \t]*\n" 2))))
+      "medium" (str (head (str "Author: " (person :geschichte.commit/author))
+                          (str "Date:   " (date (:geschichte.commit/time commit))))
+                    (indented-message message))
+      "full" (str (head (str "Author: " (person :geschichte.commit/author))
+                        (str "Commit: " (person :geschichte.commit/committer)))
+                  (indented-message message))
+      "fuller" (str (head (str "Author:     " (person :geschichte.commit/author))
+                          (str "AuthorDate: " (date (:geschichte.commit/time commit)))
+                          (str "Commit:     " (person :geschichte.commit/committer))
+                          (str "CommitDate: " (date (repo/commit-date commit))))
+                    (indented-message message)))))
 
 (defn- git-blob-oid
   "Compute Git's canonical SHA-1 blob ID without assembling chunked content."
-  [conn {:keys [content size]}]
-  (let [^MessageDigest digest (MessageDigest/getInstance "SHA-1")
-        ^bytes header (bytes/utf8 (str "blob " size "\u0000"))]
-    (.update digest header 0 (alength header))
-    (content/consume-by-id!
-     conn content
-     (fn [chunk]
-       (.update digest ^bytes chunk 0 (alength ^bytes chunk))))
-    (object/bytes->hex (.digest digest))))
+  [conn {:keys [content size objects]}]
+  (if objects
+    content
+    (let [^MessageDigest digest (MessageDigest/getInstance "SHA-1")
+          ^bytes header (bytes/utf8 (str "blob " size "\u0000"))]
+      (.update digest header 0 (alength header))
+      (content/consume-by-id!
+       conn content
+       (fn [chunk]
+         (.update digest ^bytes chunk 0 (alength ^bytes chunk))))
+      (object/bytes->hex (.digest digest)))))
+
+(def ^:private gitlink-mode 57344)
+
+(defn- stored-entry
+  "A file of a stored Git tree in the form of the entries of `repo/tree`. Its
+  `:content` is the blob's id in the store `:objects`."
+  [objects {:keys [mode oid]}]
+  (let [mode (Long/parseLong mode 8)]
+    {:content oid :mode mode :objects objects
+     :size (if (= gitlink-mode mode)
+             (count (str "Subproject commit " oid "\n"))
+             (store/stored-size objects (store/object objects oid)))}))
+
+(defn- entry-bytes
+  "The content of a tree entry, or nil."
+  ^bytes [conn {:keys [objects content mode] :as entry}]
+  (cond
+    (nil? objects) (repo/read-entry conn entry)
+    (= gitlink-mode mode) (bytes/utf8 (str "Subproject commit " content "\n"))
+    :else (store/read-payload objects content)))
 
 (defn- ok
   ([] (ok ""))
@@ -725,44 +815,118 @@
 
 (defn- entry-has-nul? [conn entry]
   (when-let [id (:content entry)]
-    (let [remaining (long-array [8000])
-          found (boolean-array 1)]
-      (content/consume-by-id!
-       conn id
-       (fn [^bytes chunk]
-         (let [limit (int (min (aget remaining 0) (alength chunk)))]
-           (loop [index 0]
-             (when (and (< index limit) (not (aget found 0)))
-               (if (zero? (aget chunk index))
-                 (aset found 0 true)
-                 (recur (inc index)))))
-           (aset remaining 0 (- (aget remaining 0) limit))
-           (when (or (aget found 0) (zero? (aget remaining 0)))
-             content/stop-consumption))))
-      (aget found 0))))
+    (if (:objects entry)
+      (let [content (entry-bytes conn entry)
+            limit (min 8000 (alength content))]
+        (loop [index 0]
+          (and (< index limit)
+               (or (zero? (aget content index)) (recur (inc index))))))
+      (let [remaining (long-array [8000])
+            found (boolean-array 1)]
+        (content/consume-by-id!
+         conn id
+         (fn [^bytes chunk]
+           (let [limit (int (min (aget remaining 0) (alength chunk)))]
+             (loop [index 0]
+               (when (and (< index limit) (not (aget found 0)))
+                 (if (zero? (aget chunk index))
+                   (aset found 0 true)
+                   (recur (inc index)))))
+             (aset remaining 0 (- (aget remaining 0) limit))
+             (when (or (aget found 0) (zero? (aget remaining 0)))
+               content/stop-consumption))))
+        (aget found 0)))))
 
 (defn- write-entry! [conn entry ^java.io.OutputStream output]
-  (when-let [id (:content entry)]
-    (content/consume-by-id!
-     conn id #(.write output ^bytes % 0 (alength ^bytes %)))))
+  (if (:objects entry)
+    (.write output (entry-bytes conn entry))
+    (when-let [id (:content entry)]
+      (content/consume-by-id!
+       conn id #(.write output ^bytes % 0 (alength ^bytes %))))))
 
 (defn- streaming-binary-patch [left-conn right-conn before after]
   (binary-patch/patch-streaming
    (long (or (:size before) 0)) #(write-entry! left-conn before %)
    (long (or (:size after) 0)) #(write-entry! right-conn after %)))
 
+(defn- view-changes [left right]
+  (->> (sort (set/union (set (keys (:tree left))) (set (keys (:tree right)))))
+       (keep (fn [path]
+               (let [before (get (:tree left) path)
+                     after (get (:tree right) path)]
+                 (when (not= before after)
+                   {:path path :before before :after after
+                    :kind (cond (nil? before) :added (nil? after) :deleted :else :modified)
+                    :before-db (:db left) :after-db (:db right)}))))
+       vec))
+
 (defn- source-changes [conn left right]
-  (let [left-view (repo/source-view conn left)
-        right-view (repo/source-view conn right)]
-    (->> (sort (set/union (set (keys (:tree left-view))) (set (keys (:tree right-view)))))
-         (keep (fn [path]
-                 (let [before (get (:tree left-view) path)
-                       after (get (:tree right-view) path)]
-                   (when (not= before after)
-                     {:path path :before before :after after
-                      :kind (cond (nil? before) :added (nil? after) :deleted :else :modified)
-                      :before-db (:db left-view) :after-db (:db right-view)}))))
-         vec)))
+  (view-changes (repo/source-view conn left) (repo/source-view conn right)))
+
+(def ^:private kept-views 4)
+
+(defn- commit-files
+  "What `commit-changes` reads commits with. A function from a commit's id to its
+  files: the id of their `:tree` if they are stored in Git's form, else the
+  `:view` of `repo/source-view`. The last views are kept, as commits are mostly
+  compared one after the other."
+  [conn objects]
+  (let [read-commit (repo/commit-reader conn)
+        trees (volatile! {})
+        views (volatile! ())]
+    (fn [id]
+      (or (when-let [tree (@trees id)] {:tree tree})
+          (some (fn [[known files]] (when (= id known) files)) @views)
+          (let [{:geschichte.commit/keys [git-oid]} (read-commit id)]
+            (if-let [payload (when git-oid (store/read-payload objects git-oid))]
+              (let [tree (:tree (object/parse-commit payload))]
+                (vswap! trees assoc id tree)
+                {:tree tree})
+              (let [files {:view (repo/source-view conn id)}]
+                (vswap! views #(cons [id files] (take (dec kept-views) %)))
+                files)))))))
+
+(defn- directory-filter
+  "Whether files below a directory can be among `paths`. True in doubt."
+  [paths]
+  (let [paths (map parse-pathspec paths)]
+    (if (or (empty? paths)
+            (some #(or (:icase? %) (:exclude? %)
+                       (and (not (:literal? %)) (re-find #"[*?]" (:pattern %))))
+                  paths))
+      (constantly true)
+      (fn [directory]
+        (some (fn [{:keys [pattern]}]
+                (or (= "" pattern)
+                    (= pattern directory)
+                    (str/starts-with? directory (str pattern "/"))
+                    (str/starts-with? pattern (str directory "/"))))
+              paths)))))
+
+(defn- commit-changes
+  "What the commit `id` changed of its parent `parent-id`, or of nothing for nil,
+  in the files that `paths` select. Commits stored in Git's form are compared by
+  their trees, without loading their files. `files-of` is a `commit-files`; the
+  changes can be read as long as the store `objects` is open."
+  [conn objects files-of paths parent-id id]
+  (let [new (files-of id)
+        old (when parent-id (files-of parent-id))
+        view (fn [files id]
+               (cond (nil? id) {:tree {}}
+                     (:view files) (:view files)
+                     :else (repo/source-view conn id)))]
+    (if (and (:tree new) (or (:tree old) (nil? parent-id)))
+      (->> (tree-changes/changes objects (:tree old) (:tree new)
+                                 {:file? #(path-selected? paths %)
+                                  :directory? (directory-filter paths)})
+           (sort-by key)
+           (mapv (fn [[path [old new]]]
+                   {:path path
+                    :before (some->> old (stored-entry objects))
+                    :after (some->> new (stored-entry objects))
+                    :kind (cond (nil? old) :added (nil? new) :deleted :else :modified)})))
+      (filterv #(path-selected? paths (:path %))
+               (view-changes (view old parent-id) (view new id))))))
 
 (defn- entry-conn [conn change side]
   (if-let [db (get change (case side :before :before-db :after :after-db))]
@@ -782,9 +946,9 @@
          nul-binary? (or (entry-has-nul? left-conn left-entry)
                          (entry-has-nul? right-conn right-entry))
          left-bytes (when-not nul-binary?
-                      (or (repo/read-entry left-conn left-entry) (bytes/empty-bytes)))
+                      (or (entry-bytes left-conn left-entry) (bytes/empty-bytes)))
          right-bytes (when-not nul-binary?
-                       (or (repo/read-entry right-conn right-entry) (bytes/empty-bytes)))
+                       (or (entry-bytes right-conn right-entry) (bytes/empty-bytes)))
          left-text (when left-bytes (decode-text left-bytes))
          right-text (when right-bytes (decode-text right-bytes))
          old-path (or old-path path)
@@ -832,7 +996,8 @@
        (let [result (diff/diff-text left-text right-text
                                     (when normalize {:normalize normalize}))
              patch-body (diff/unified result {:a-name a-name :b-name b-name
-                                              :context context})]
+                                              :context context
+                                              :heading (diff/heading-pattern path)})]
          {:path path :old-path old-path :kind kind :similarity similarity
           :before before :after after :before-db before-db :after-db after-db
           :header header :full-header full-header
@@ -860,26 +1025,88 @@
         files (count rendered)]
     (when (pos? files)
       (str " " files " file" (when (not= files 1) "s") " changed"
-           (when (pos? added)
+           (when (or (pos? added) (zero? deleted))
              (str ", " added " insertion" (when (not= added 1) "s") "(+)"))
-           (when (pos? deleted)
+           (when (or (pos? deleted) (zero? added))
              (str ", " deleted " deletion" (when (not= deleted 1) "s") "(-)"))
            "\n"))))
 
-(defn- render-stat [rendered]
-  (str
-   (apply str
-          (map (fn [{:keys [path old-path kind added deleted binary? before after]}]
-                 (let [display-path (if (= :renamed kind)
-                                      (str old-path " => " path) path)]
-                   (if binary?
-                     (str " " display-path " | Bin " (or (:size before) 0) " -> "
-                          (or (:size after) 0) " bytes\n")
-                     (str " " display-path " | " (+ added deleted) " "
-                          (apply str (repeat added "+"))
-                          (apply str (repeat deleted "-")) "\n"))))
-               rendered))
-   (render-stat-summary rendered)))
+(defn- renamed-path
+  "`old => new`, with what both have in common written once."
+  [old new]
+  (let [parts #(str/split % #"/" -1)
+        [old-directories new-directories] (map (comp vec butlast parts) [old new])
+        common (count (take-while true? (map = old-directories new-directories)))
+        rest-of #(drop common %)
+        ends (count (take-while true? (map = (reverse (rest-of (parts old)))
+                                           (reverse (rest-of (parts new))))))
+        middle #(str/join "/" (drop-last ends (rest-of (parts %))))
+        prefix (apply str (map #(str % "/") (take common old-directories)))
+        suffix (str/join "/" (take-last ends (parts new)))]
+    (if (and (zero? common) (zero? ends))
+      (str old " => " new)
+      (str prefix "{" (middle old) " => " (middle new) "}"
+           (when (pos? ends) (str "/" suffix))))))
+
+(def ^:private stat-width 80)
+
+(defn- render-stat
+  "Git's diffstat, in the width it has when it does not write to a terminal."
+  [rendered]
+  (let [names (mapv (fn [{:keys [path old-path kind]}]
+                      (if (= :renamed kind) (renamed-path old-path path) path))
+                    rendered)
+        total #(+ (:added %) (:deleted %))
+        digits (comp count str)
+        most (transduce (comp (remove :binary?) (map total)) max 0 rendered)
+        size #(or (:size %) 0)
+        binary-width (transduce (comp (filter :binary?)
+                                      (map #(+ 14 (digits (size (:before %)))
+                                               (digits (size (:after %))))))
+                                max 0 rendered)
+        number-width (max (digits most) (if (pos? binary-width) 3 0))
+        longest (transduce (map count) max 0 names)
+        graph-width (max most (- binary-width 4))
+        free (- stat-width number-width 6)
+        fits? (<= (+ longest graph-width) free)
+        graph-width (if fits?
+                      graph-width
+                      (min graph-width (max 6 (- (quot (* stat-width 3) 8) number-width 6))))
+        name-width (if fits? longest (min longest (- free graph-width)))
+        graph-width (if (or fits? (> longest (- free graph-width)))
+                      graph-width
+                      (- free name-width))
+        scale (fn [n] (if (zero? n) 0 (inc (quot (* n (dec graph-width)) most))))
+        bar (fn [{:keys [added deleted] :as row}]
+              (let [[added deleted]
+                    (if (< most graph-width)
+                      [added deleted]
+                      (let [all (cond-> (scale (total row))
+                                  (and (pos? added) (pos? deleted)) (max 2))]
+                        (if (< added deleted)
+                          [(scale added) (- all (scale added))]
+                          [(- all (scale deleted)) (scale deleted)])))]
+                (str (apply str (repeat added "+")) (apply str (repeat deleted "-")))))
+        shorten (fn [name]
+                  (if (<= (count name) name-width)
+                    name
+                    (let [end (subs name (- (count name) (- name-width 3)))
+                          slash (str/index-of end "/")]
+                      (str "..." (if slash (subs end slash) end)))))
+        pad (fn [width text] (apply str (repeat (- width (count text)) " ")))]
+    (str
+     (apply str
+            (map (fn [name {:keys [binary? before after] :as row}]
+                   (let [name (shorten name)
+                         number (if binary? "Bin" (str (total row)))]
+                     (str " " name (pad name-width name) " | "
+                          (pad number-width number) number
+                          (cond
+                            binary? (str " " (size before) " -> " (size after) " bytes")
+                            (pos? (total row)) (str " " (bar row)))
+                          "\n")))
+                 names rendered))
+     (render-stat-summary rendered))))
 
 (defn- render-numstat [rendered]
   (apply str
@@ -1017,7 +1244,7 @@
                       (let [entry (get change side)
                             id (:content entry)]
                         (or (get @payloads id)
-                            (let [value (repo/read-entry (entry-conn conn change side) entry)]
+                            (let [value (entry-bytes (entry-conn conn change side) entry)]
                               (swap! payloads assoc id value)
                               value))))
             candidates
@@ -1086,8 +1313,8 @@
                          nil)
         whitespace-equivalent?
         (fn [{:keys [before after] :as change}]
-          (let [left (some-> (repo/read-entry (entry-conn conn change :before) before) decode-text)
-                right (some-> (repo/read-entry (entry-conn conn change :after) after) decode-text)]
+          (let [left (some-> (entry-bytes (entry-conn conn change :before) before) decode-text)
+                right (some-> (entry-bytes (entry-conn conn change :after) after) decode-text)]
             (and left right
                  (= (mapv normalize-line (str/split-lines left))
                     (mapv normalize-line (str/split-lines right))))))
@@ -1210,153 +1437,298 @@
              (and exit-code? (or (seq changed) (seq open))) 1
              :else 0)}))
 
-(defn- git-log [conn args]
-  (validate-options! "log" args
-                     {"--oneline" :flag "--stat" :flag "--all" :flag
-                      "-n" :value "--max-count" :value
-                      "--grep" :value "-S" :value
-                      "-i" :flag "--regexp-ignore-case" :flag
-                      "--all-match" :flag "--reverse" :flag
-                      "-p" :flag "--patch" :flag "--follow" :flag
-                      "--name-only" :flag "--name-status" :flag
-                      "--diff-filter" :value}
-                     [#(boolean (re-matches #"-[0-9]+" %))
-                      #(str/starts-with? % "--format=")
-                      #(str/starts-with? % "--pretty=")
-                      #(and (str/starts-with? % "-S") (> (count %) 2))])
-  (let [separator (index-of args "--")
-        before (if (neg? separator) args (subvec args 0 separator))
-        paths (if (neg? separator) [] (subvec args (inc separator)))
-        oneline? (some #{"--oneline"} before)
-        stat? (boolean (some #{"--stat"} args))
-        patch? (boolean (some #{"-p" "--patch"} args))
-        name-only? (boolean (some #{"--name-only"} args))
-        name-status? (boolean (some #{"--name-status"} args))
-        reverse? (boolean (some #{"--reverse"} args))
-        all? (boolean (some #{"--all"} args))
-        format-option (some (fn [arg]
-                              (cond
-                                (str/starts-with? arg "--format=")
-                                (subs arg (count "--format="))
-                                (str/starts-with? arg "--pretty=format:")
-                                (subs arg (count "--pretty=format:"))
-                                (str/starts-with? arg "--pretty=")
-                                (subs arg (count "--pretty=")))) args)
-        grep-patterns (vec (concat
-                            (keep (fn [[a b]] (when (= a "--grep") b))
-                                  (partition-all 2 1 args))
-                            (keep #(when (str/starts-with? % "--grep=")
-                                     (subs % (count "--grep="))) args)))
-        ignore-case? (boolean (some #{"-i" "--regexp-ignore-case"} args))
-        all-match? (boolean (some #{"--all-match"} args))
-        pickaxe (or (option-value args "-S" nil)
-                    (some #(when (and (str/starts-with? % "-S")
-                                      (> (count %) 2))
-                             (subs % 2)) args))
-        diff-filter (option-value args nil "--diff-filter")
-        allowed-kinds (when diff-filter
-                        (set (keep {\A :added \D :deleted \M :modified}
-                                   diff-filter)))
-        limit (some-> (or (option-value args "-n" "--max-count")
-                          (some #(second (re-matches #"-([0-9]+)" %)) args))
-                      parse-long)
-        operands (vec (remove #(str/starts-with? % "-")
-                              (loop [remaining before, out []]
-                                (if-let [arg (first remaining)]
-                                  (if (contains? #{"-n" "--max-count" "--grep"
-                                                   "-S" "--diff-filter"} arg)
-                                    (recur (nnext remaining) out)
-                                    (recur (next remaining) (conj out arg)))
-                                  out))))
-        _ (when (> (count operands) 1)
-            (throw (ex-info "too many revisions for log" {:operands operands})))
-        selection (when-let [expression (first operands)]
-                    (revision/selection conn expression))
-        starts (when all?
-                 (->> (vals (repo/refs conn))
-                      (keep #(repo/commit-by-id conn %))
-                      vec))
-        _ (when (and all? selection)
-            (throw (ex-info "--all cannot be combined with a revision range"
-                            {:operands operands})))
-        selected-starts (or starts (:starts selection))
-        commits (repo/log conn (cond-> {:limit (if (seq paths)
-                                                 Integer/MAX_VALUE
-                                                 (or limit 100))}
-                                 selected-starts (assoc :starts selected-starts)
-                                 selection (assoc :exclude (:exclude selection))))
-        commit-changes
-        (fn [commit]
-          (let [parent-id (get-in commit [:geschichte.commit/parents 0
-                                          :geschichte.commit/id])
-                parent (when parent-id (repo/commit-by-id conn parent-id))]
-            (->> (source-changes conn (or parent :empty) commit)
-                 (filterv #(or (nil? allowed-kinds)
-                               (contains? allowed-kinds (:kind %)))))))
-        pickaxe-match?
-        (fn [change]
-          (let [before (some-> (repo/read-entry (entry-conn conn change :before) (:before change)) decode-text)
-                after (some-> (repo/read-entry (entry-conn conn change :after) (:after change)) decode-text)
-                count-matches (fn [text]
-                                (if text
-                                  (count (re-seq (re-pattern
-                                                  (java.util.regex.Pattern/quote
-                                                   pickaxe)) text))
-                                  0))]
-            (not= (count-matches before) (count-matches after))))
-        message-match?
-        (fn [commit]
-          (let [message (:geschichte.commit/message commit)
-                match (fn [pattern]
-                        (re-find (re-pattern
-                                  (str (when ignore-case? "(?i)") pattern))
-                                 message))]
-            (or (empty? grep-patterns)
-                ((if all-match? every? some) match grep-patterns))))
-        commits (filterv (fn [commit]
-                           (and (message-match? commit)
-                                (or (nil? pickaxe)
-                                    (some pickaxe-match? (commit-changes commit)))))
-                         commits)
-        commits (if (seq paths)
-                  (->> commits
-                       (filter
-                        (fn [commit]
-                          (some #(path-selected? paths (:path %))
-                                (commit-changes commit))))
-                       (take (or limit 100)))
-                  commits)
-        commits (if reverse? (vec (reverse commits)) commits)
-        format-commit
-        (fn [commit]
-          (let [id (str (:geschichte.commit/id commit))
-                message (:geschichte.commit/message commit)
-                author (:geschichte.commit/author commit)]
-            (if format-option
-              (str (expand-commit-format format-option commit) "\n")
-              (if oneline?
-                (str (subs id 0 8) " " message "\n")
-                (str "commit " id "\n"
-                     "Author: " author "\n\n    " message "\n\n")))))
-        commit-body
-        (fn [commit]
-          (let [changes (commit-changes commit)]
-            (cond
-              stat? (render-stat (mapv #(render-file-diff conn %) changes))
-              patch? (apply str (map #(-> (render-file-diff conn %) :text) changes))
-              name-only? (apply str (map #(str (:path %) "\n") changes))
-              name-status? (apply str
-                                  (map #(str ({:added "A" :deleted "D" :modified "M"}
-                                              (:kind %) "M") "\t" (:path %) "\n")
-                                       changes))
-              :else "")))]
-    (ok
-     (apply str
-            (map (fn [commit]
-                   (str (format-commit commit)
-                        (when (or stat? patch? name-only? name-status?)
-                          (commit-body commit))))
-                 commits)))))
+(def ^:private log-flags
+  {"--oneline" {:format "oneline" :short-ids? true}
+   "--abbrev-commit" {:short-ids? true}
+   "--stat" {:stat? true} "-p" {:patch? true} "-u" {:patch? true} "--patch" {:patch? true}
+   "--name-only" {:name-only? true} "--name-status" {:name-status? true}
+   "-s" {:silent? true} "--no-patch" {:silent? true}
+   "--no-renames" {:keep-renames? true}
+   "--reverse" {:reverse? true} "--follow" {:follow? true}
+   "--first-parent" {:first-parent? true}
+   "--merges" {:merges :only} "--no-merges" {:merges :none}
+   "--all" {:refs :all} "--branches" {:refs "refs/heads/"}
+   "--tags" {:refs "refs/tags/"} "--remotes" {:refs "refs/remotes/"}
+   "-i" {:ignore-case? true} "--regexp-ignore-case" {:ignore-case? true}
+   "-E" {:syntax :extended} "--extended-regexp" {:syntax :extended}
+   "-F" {:syntax :fixed} "--fixed-strings" {:syntax :fixed}
+   "--basic-regexp" {:syntax :basic}
+   "--all-match" {:all-match? true} "--invert-grep" {:invert-grep? true}
+   "--no-color" {} "--no-decorate" {}})
+
+(def ^:private log-values
+  ;; The options with a value, and whether it may follow as an argument.
+  {"-n" [:limit true] "--max-count" [:limit true] "--skip" [:skip true]
+   "--grep" [:grep true] "--author" [:author true] "--committer" [:committer true]
+   "-S" [:pickaxe true] "--diff-filter" [:diff-filter true]
+   "--since" [:since true] "--after" [:since true]
+   "--until" [:until true] "--before" [:until true]
+   "--date" [:date-mode true]
+   "--format" [:format false] "--pretty" [:format false]})
+
+(defn- log-options
+  "The options, `:operands` and `:paths` of a `git log` command line."
+  [args]
+  (let [unknown! (fn [arg]
+                   (throw (ex-info (str "unknown option `" arg "'")
+                                   {:command "log" :option arg})))
+        number! (fn [option value]
+                  (or (parse-long value)
+                      (throw (ex-info (str "'" value "': not an integer")
+                                      {:command "log" :option option :exit 128}))))
+        with (fn [options option value]
+               (let [[key] (log-values option)]
+                 (case key
+                   (:grep :author :committer) (update options key (fnil conj []) value)
+                   (:limit :skip) (assoc options key (number! option value))
+                   (:since :until) (assoc options key (history/parse-date value))
+                   ;; `--format` after `--oneline` keeps the short ids.
+                   (assoc options key value))))]
+    (loop [[arg & more] (seq args) options {:operands [] :paths []}]
+      (let [[_ long-option long-value] (when arg (re-matches #"(?s)(--[a-z-]+)=(.*)" arg))
+            [_ short-option short-value] (when arg (re-matches #"(?s)(-[nS])(.+)" arg))]
+        (cond
+          (nil? arg) options
+          (= "--" arg) (assoc options :paths (vec more))
+          (log-flags arg) (recur more (merge options (log-flags arg)))
+          (second (log-values arg))
+          (if (seq more)
+            (recur (rest more) (with options arg (first more)))
+            (throw (ex-info (str "option requires an argument: " arg)
+                            {:command "log" :option arg})))
+          (log-values long-option) (recur more (with options long-option long-value))
+          (log-values short-option) (recur more (with options short-option short-value))
+          (re-matches #"-\d+" arg) (recur more (assoc options :limit (parse-long (subs arg 1))))
+          (str/starts-with? arg "-") (unknown! arg)
+          :else (recur more (update options :operands conj arg)))))))
+
+(defn- log-range
+  "The `:starts` and `:exclude` of what `operands` and `refs` name. Operands that
+  are files and no revisions are `:files`."
+  [conn operands refs]
+  (let [excluded? #(str/starts-with? % "^")
+        revision? #(or (str/includes? % "..")
+                       (some? (revision/resolve conn (if (excluded? %) (subs % 1) %))))
+        [revisions files] (split-with revision? operands)
+        known (when (seq files)
+                (merge (repo/tree conn :worktree) (repo/tree-at conn (repo/head-commit conn))))]
+    (doseq [file files]
+      (when-not (some #(path-selected? [file] %) (keys known))
+        (revision/require conn file)))
+    (let [named (if (= :all refs) "refs/" refs)
+          ref-starts (when named
+                       (for [name (concat (when (= :all refs) ["HEAD"])
+                                          (sort (into (set (keys (repo/refs conn)))
+                                                      (keys (query/git-refs @conn)))))
+                             :when (or (= "HEAD" name) (str/starts-with? name named))
+                             :let [commit (revision/resolve conn name)]
+                             :when commit]
+                         commit))
+          selections (map #(if (excluded? %)
+                             {:exclude (revision/reachable-ids
+                                        conn (revision/require conn (subs % 1)))}
+                             (revision/selection conn %))
+                          revisions)]
+      ;; Not lazy, as resolving a fetched ref may record its history.
+      {:starts (or (seq (into (vec (mapcat :starts selections)) ref-starts))
+                   (some-> (repo/head-commit conn) vector))
+       :exclude (into #{} (mapcat :exclude) selections)
+       :files (vec files)})))
+
+(defn- refs-by-commit
+  "A function from a commit to the names of the refs at it, as `%D` shows them."
+  [conn]
+  (let [head (repo/current-ref conn)
+        short-name (fn [name]
+                     (cond
+                       (str/starts-with? name "refs/tags/") (str "tag: " (subs name 10))
+                       (str/starts-with? name "refs/heads/") (subs name 11)
+                       (str/starts-with? name "refs/remotes/") (subs name 13)
+                       :else name))
+        named (fn [refs] (group-by val refs))
+        logical (named (repo/refs conn))
+        stored (named (into {} (map (fn [[name {:keys [oid peeled]}]] [name (or peeled oid)]))
+                            (query/git-refs @conn)))]
+    (fn [{:geschichte.commit/keys [id git-oid]}]
+      (let [names (distinct (map key (concat (logical id) (when git-oid (stored git-oid)))))]
+        (concat (when (some #{head} names) [(str "HEAD -> " (short-name head))])
+                (map short-name (reverse (sort (remove #{head} names)))))))))
+
+(defn- occurrences [^String text ^String wanted]
+  (loop [from 0 found 0]
+    (let [at (.indexOf text wanted (int from))]
+      (if (neg? at)
+        found
+        (recur (+ at (max 1 (count wanted))) (inc found))))))
+
+(defn- pickaxe
+  "A predicate for changes that alter how often the text `wanted` occurs. It
+  compares bytes, so files need not be text."
+  [conn ^String wanted]
+  (let [latin StandardCharsets/ISO_8859_1
+        wanted (String. ^bytes (bytes/utf8 wanted) latin)
+        ;; The file a commit changed is mostly what the next one made of it.
+        counts (java.util.LinkedHashMap. 16 0.75 true)
+        occurrences-in
+        (fn [change side]
+          (if-let [{:keys [content] :as entry} (get change side)]
+            (or (.get counts content)
+                (let [found (occurrences (String. ^bytes (entry-bytes (entry-conn conn change side) entry)
+                                                  latin)
+                                         wanted)]
+                  (.put counts content found)
+                  (when (< 100000 (.size counts))
+                    (.remove counts (first (keys counts))))
+                  found))
+            0))]
+    #(not= (occurrences-in % :before) (occurrences-in % :after))))
+
+(defn- detect-renames [conn changes]
+  (if (and (some #(= :added (:kind %)) changes) (some #(= :deleted (:kind %)) changes))
+    (->> changes plan-exact-renames (plan-similar-renames conn 50))
+    changes))
+
+(defn- render-changes
+  "What the options of `log` and `show` print of the changes of a commit."
+  [conn {:keys [stat? patch? name-only? name-status?]} changes]
+  (let [rendered (delay (mapv #(render-file-diff conn %) changes))]
+    (cond
+      (empty? changes) ""
+      name-only? (apply str (map #(str (:path %) "\n") changes))
+      name-status? (apply str
+                          (map (fn [{:keys [kind path old-path similarity]}]
+                                 (if (= :renamed kind)
+                                   (str (format "R%03d" similarity) "\t" old-path "\t" path "\n")
+                                   (str ({:added "A" :deleted "D"} kind "M") "\t" path "\n")))
+                               changes))
+      :else (str (when stat? (render-stat @rendered))
+                 (when (and stat? patch?) "\n")
+                 (when patch? (apply str (map :text @rendered)))))))
+
+(defn- git-log [conn repo-relative args]
+  (let [{:keys [operands paths refs limit skip reverse? follow? first-parent? merges
+                grep author committer syntax ignore-case? all-match? invert-grep?
+                diff-filter since until date-mode silent? keep-renames?
+                stat? patch? name-only? name-status? short-ids?]
+         :as options} (log-options args)
+        format (parse-format (:format options))
+        {:keys [starts exclude files]} (log-range conn operands refs)
+        paths (mapv #(resolve-diff-pathspec repo-relative %) (into files paths))
+        _ (when (and follow? (not= 1 (count paths)))
+            (throw (ex-info "--follow requires exactly one pathspec" {:exit 128})))
+        matchers (fn [patterns]
+                   (mapv #(history/matcher % {:syntax (or syntax :basic)
+                                              :ignore-case? ignore-case?})
+                         patterns))
+        grep (matchers grep) author (matchers author) committer (matchers committer)
+        any-of? (fn [matchers text]
+                  (or (empty? matchers) (boolean (some #(% text) matchers))))
+        message? (fn [message]
+                   (cond
+                     (empty? grep) true
+                     all-match? (every? #(% message) grep)
+                     :else (any-of? grep message)))
+        wanted? (fn [{:geschichte.commit/keys [message parents] :as commit}]
+                  (and (case merges :only (next parents) :none (not (next parents)) true)
+                       (or (nil? until) (nil? (repo/commit-date commit))
+                           (not (pos? (compare (repo/commit-date commit) until))))
+                       (any-of? author (:geschichte.commit/author commit))
+                       (any-of? committer (or (:geschichte.commit/committer commit)
+                                              (:geschichte.commit/author commit)))
+                       (cond-> (message? (str message)) invert-grep? not)))
+        kinds (when diff-filter
+                (let [kinds {\A :added \D :deleted \M :modified \R :renamed}]
+                  ;; Small letters exclude.
+                  (reduce (fn [selected letter]
+                            (if-let [kind (kinds letter)]
+                              (conj selected kind)
+                              (disj selected (kinds (Character/toUpperCase ^char letter)))))
+                          (if (re-find #"[A-Z]" diff-filter) #{} (set (vals kinds)))
+                          diff-filter)))
+        shows-diff? (and (not silent?) (or stat? patch? name-only? name-status?))
+        needs-diff? (or kinds (:pickaxe options) follow?)]
+    (store/with-store
+      conn
+      (fn [objects]
+        (let [files-of (commit-files conn objects)
+              changes-of (fn [paths parent commit]
+                           (commit-changes conn objects files-of paths
+                                           (:geschichte.commit/id parent)
+                                           (:geschichte.commit/id commit)))
+              altered? (some->> (:pickaxe options) (pickaxe conn))
+              ;; What `--follow` looks for, further back in history.
+              followed (volatile! paths)
+              follow-rename!
+              (fn [commit parent changes]
+                (if-not (and parent (= [:added] (map :kind changes)))
+                  changes
+                  (if-let [renamed (->> (changes-of [] parent commit)
+                                        (detect-renames conn)
+                                        (some #(when (and (= :renamed (:kind %))
+                                                          (= (:path %) (:path (first changes))))
+                                                 %)))]
+                    (do (vreset! followed [{:pattern (:old-path renamed) :literal? true}])
+                        [renamed])
+                    changes)))
+              ;; As in Git, merges have no diff of their own.
+              diff-of (fn [{:geschichte.commit/keys [parents] :as commit}]
+                        (when (or first-parent? (not (next parents)))
+                          (let [changes (changes-of @followed (first parents) commit)
+                                changes (cond
+                                          follow? (follow-rename! commit (first parents) changes)
+                                          keep-renames? changes
+                                          :else (detect-renames conn changes))]
+                            (cond->> changes
+                              altered? (filter altered?)
+                              kinds (filter #(kinds (:kind %)))
+                              true vec))))
+              commits (->> (history/select
+                            conn (cond-> {:starts starts :exclude exclude :since since
+                                          :first-parent? first-parent?}
+                                   (and (seq paths) (not follow?))
+                                   (assoc :touched? #(seq (changes-of paths %2 %1)))))
+                           (filter wanted?)
+                           ;; Read late: contents of a long history would not fit.
+                           (keep (fn [commit]
+                                   (if needs-diff?
+                                     (let [changes (diff-of commit)]
+                                       (when (seq changes) [commit changes]))
+                                     [commit nil])))
+                           (drop (or skip 0)))
+              commits (cond->> commits limit (take limit))
+              commits (if reverse? (reverse commits) commits)
+              refs-of (when (some-> (:template format) (str/includes? "%"))
+                        (when (re-find #"%[dD]" (:template format)) (refs-by-commit conn)))
+              line-format? (or (:template format) (= "oneline" (:name format)))
+              header (fn [commit]
+                       (let [text (if (and short-ids? (= "oneline" (:name format)))
+                                    (commit-title commit)
+                                    (format-commit format {:date-mode date-mode :refs-of refs-of}
+                                                   commit))]
+                         (if (and short-ids? (nil? (:template format)))
+                           (str/replace-first text #"^commit ([0-9a-f]{8})[0-9a-f-]+" "commit $1")
+                           text)))
+              text (fn [[commit changes]]
+                     (let [header (header commit)
+                           body (when shows-diff?
+                                  (render-changes conn options (or changes (diff-of commit))))]
+                       (str header
+                            (when-not (or (= "" (:template format))
+                                          (and (:separator? format) (str/blank? body)))
+                              "\n")
+                            (when-not (str/blank? body)
+                              (str (when-not (or (= "oneline" (:name format))
+                                                 (= "" (:template format))
+                                                 (:separator? format))
+                                     (if (and stat? patch?) "---\n" "\n"))
+                                   body)))))
+              output (StringBuilder.)]
+          (doseq [[index commit] (map-indexed vector commits)]
+            (when (and (pos? (long index)) (or (not line-format?) (:separator? format)))
+              (.append output "\n"))
+            (let [text (text commit)]
+              (.append output text)))
+          (ok (str output)))))))
 
 (defn- git-ls-files [conn args]
   (validate-options! "ls-files" args
@@ -1520,14 +1892,18 @@
                      {"--tags" :flag "--always" :flag "--abbrev" :value})
   (let [expression (or (first (remove #(str/starts-with? % "-") args)) "HEAD")
         commit (revision/require conn expression)
-        commits (repo/log conn {:start commit :limit Integer/MAX_VALUE})
+        commits (repo/walk conn {:starts [commit]})
         positions (into {} (map-indexed (fn [i c]
                                           [(:geschichte.commit/id c) i]) commits))
         tags (for [[ref id] (repo/refs conn)
                    :when (and (str/starts-with? ref "refs/tags/")
                               (contains? positions id))]
                [(subs ref (count "refs/tags/")) id (get positions id)])
-        [tag tag-id distance] (first (sort-by (juxt #(nth % 2) first) tags))
+        [tag tag-id] (first (sort-by (juxt #(nth % 2) first) tags))
+        distance (when tag
+                   (count (set/difference (set (keys positions))
+                                          (revision/reachable-ids
+                                           conn (repo/commit-by-id conn tag-id)))))
         id (str (:geschichte.commit/id commit))]
     (cond
       (and tag (zero? distance)) (ok (str tag "\n"))
@@ -1987,63 +2363,80 @@
                (map #(str (if dry-run? "Would remove " "Removing ") % "\n")
                     selected)))))
 
+(defn- stored-file
+  "The content of the file `path` in the Git tree `tree`, or nil."
+  [objects tree path]
+  (loop [tree tree [name & more] (str/split path #"/")]
+    (when-let [{:keys [mode oid]} (some #(when (= name (:name %)) %)
+                                        (object/parse-tree (store/read-payload objects tree)))]
+      (cond
+        (and more (= "40000" mode)) (recur oid more)
+        (and (nil? more) (not (#{"40000" "160000"} mode))) (store/read-payload objects oid)))))
+
 (defn- git-show [conn args]
   (validate-options! "show" args
                      {"--no-patch" :flag "-s" :flag "--oneline" :flag
-                      "--stat" :flag "--name-only" :flag
-                      "--diff-filter" :value}
+                      "-p" :flag "--patch" :flag
+                      "--stat" :flag "--name-only" :flag "--name-status" :flag
+                      "--diff-filter" :value "--date" :value}
                      [#(or (str/starts-with? % "--format=")
                            (str/starts-with? % "--pretty="))])
-  (let [options (filter #(str/starts-with? % "-") args)
-        operand (first (remove #(str/starts-with? % "-") args))
+  (let [{:keys [operands stat? patch? name-only? name-status? silent? diff-filter
+                date-mode short-ids?] :as options} (log-options args)
+        operand (first operands)
         [revision path] (when operand (str/split operand #":" 2))
         commit (resolve-commit conn revision)]
     (when-not commit
       (throw (ex-info (str "bad object " (or revision "HEAD")) {})))
-    (if path
-      (if-let [value (repo/read-at conn commit path)]
-        (ok (or (decode-text value)
-                (throw (ex-info "binary object cannot be written to text stdout"
-                                {:path path}))))
-        (throw (ex-info (str "path '" path "' does not exist in '" revision "'") {})))
-      (let [format-option (some #(cond
-                                   (str/starts-with? % "--format=")
-                                   (subs % (count "--format="))
-                                   (str/starts-with? % "--pretty=")
-                                   (subs % (count "--pretty="))) options)
-            message (:geschichte.commit/message commit)
-            header (cond
-                     (some? format-option)
-                     (str (expand-commit-format format-option commit)
-                          (when-not (str/blank? format-option) "\n"))
-                     (some #{"--oneline"} options)
-                     (str (subs (str (:geschichte.commit/id commit)) 0 8)
-                          " " message "\n")
-                     :else
-                     (str "commit " (:geschichte.commit/id commit) "\n"
-                          "Author: " (:geschichte.commit/author commit) "\n\n    "
-                          message "\n"))
-            no-patch? (boolean (some #{"--no-patch" "-s"} options))
-            stat? (boolean (some #{"--stat"} options))
-            name-only? (boolean (some #{"--name-only"} options))
-            diff-filter (option-value args nil "--diff-filter")
-            allowed-kinds (when diff-filter
-                            (set (keep {\A :added \D :deleted \M :modified}
-                                       diff-filter)))
-            parent-id (get-in commit [:geschichte.commit/parents 0
-                                      :geschichte.commit/id])
-            parent (when parent-id (repo/commit-by-id conn parent-id))
-            changes (filterv #(or (nil? allowed-kinds)
-                                  (contains? allowed-kinds (:kind %)))
-                             (source-changes conn (or parent :empty) commit))
-            rendered (when (or stat? (and (not name-only?) (not no-patch?)))
-                       (mapv #(render-file-diff conn %) changes))
-            body (cond
-                   stat? (render-stat rendered)
-                   name-only? (apply str (map #(str (:path %) "\n") changes))
-                   no-patch? ""
-                   :else (apply str (map :text rendered)))]
-        (ok (str header (when (seq body) "\n") body))))))
+    (store/with-store
+      conn
+      (fn [objects]
+        (let [files-of (commit-files conn objects)
+              id (:geschichte.commit/id commit)]
+          (if path
+            (if-let [value (let [{:keys [tree]} (files-of id)]
+                             (if tree
+                               (stored-file objects tree path)
+                               (repo/read-at conn commit path)))]
+              (ok (or (decode-text value)
+                      (throw (ex-info "binary object cannot be written to text stdout"
+                                      {:path path}))))
+              (throw (ex-info (str "path '" path "' does not exist in '" revision "'") {})))
+            (let [format (parse-format (:format options))
+                  header (if (and short-ids? (= "oneline" (:name format)))
+                           (commit-title commit)
+                           (format-commit format {:date-mode date-mode
+                                                  :refs-of #((refs-by-commit conn) %)}
+                                          commit))
+                  kinds (when diff-filter
+                          (set (keep {\A :added \D :deleted \M :modified \R :renamed} diff-filter)))
+                  changes-of #(commit-changes conn objects files-of [] % id)
+                  [parent & others] (map :geschichte.commit/id
+                                         (:geschichte.commit/parents commit))
+                  changes (when-not silent?
+                            (let [changes (changes-of parent)
+                                  ;; Of a merge, Git shows what it did not take
+                                  ;; from one side as it was.
+                                  changes (if (and others (not stat?))
+                                            (let [own (map #(into #{} (map :path) (changes-of %))
+                                                           others)]
+                                              (filterv (fn [{:keys [path]}] (every? #(% path) own))
+                                                       changes))
+                                            changes)]
+                              (cond->> (detect-renames conn changes)
+                                kinds (filterv #(kinds (:kind %))))))
+                  body (render-changes conn (cond-> options
+                                              (not (or stat? name-only? name-status?))
+                                              (assoc :patch? true))
+                                       changes)]
+              (ok (str header (when-not (= "" (:template format)) "\n")
+                       ;; Git ends the message of a merge like this, even if
+                       ;; no change follows.
+                       (when (and others (= "" body) (not silent?)) "\n")
+                       (when-not (or (= "" body) (= "oneline" (:name format))
+                                     (= "" (:template format)))
+                         (if (and stat? patch?) "---\n" "\n"))
+                       body)))))))))
 
 (defn- git-branch [conn args]
   (validate-options! "branch" args
@@ -3018,7 +3411,7 @@
             "add" (git-add conn repo-relative args)
             "commit" (git-commit conn config read-message (separate-message-option args))
             "diff" (git-diff conn repo-relative args)
-            "log" (git-log conn args)
+            "log" (git-log conn repo-relative args)
             "show" (git-show conn args)
             "grep" (git-grep conn args)
             "cat-file" (git-cat-file conn args)

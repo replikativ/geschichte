@@ -35,12 +35,20 @@
    "log" #{"--oneline" "--stat" "--all" "-n" "--max-count" "-<n>"
            "--max-count=<value>" "--format=<value>" "--pretty=<value>"
            "--grep" "--grep=<value>" "-S" "-i" "--regexp-ignore-case"
-           "--all-match" "--reverse" "-p" "--patch" "--follow"
+           "--all-match" "--reverse" "-p" "-u" "--patch" "--follow"
            "--name-only" "--name-status" "--diff-filter"
-           "--diff-filter=<value>"}
+           "--diff-filter=<value>" "--skip" "--skip=<value>"
+           "--author" "--author=<value>" "--committer" "--committer=<value>"
+           "--since" "--since=<value>" "--after" "--after=<value>"
+           "--until" "--until=<value>" "--before" "--before=<value>"
+           "--date" "--date=<value>" "--abbrev-commit" "-s" "--no-patch"
+           "--no-renames" "--first-parent" "--merges" "--no-merges"
+           "--branches" "--tags" "--remotes" "-E" "--extended-regexp"
+           "-F" "--fixed-strings" "--basic-regexp" "--invert-grep"
+           "--no-color" "--no-decorate"}
    "show" #{"--no-patch" "-s" "--oneline" "--stat" "--format=<value>"
-            "--pretty=<value>" "--name-only" "--diff-filter"
-            "--diff-filter=<value>"}
+            "--pretty=<value>" "--name-only" "--name-status" "-p" "--patch"
+            "--date" "--date=<value>" "--diff-filter" "--diff-filter=<value>"}
    "grep" #{"-n" "--line-number" "-E" "--extended-regexp" "-F"
             "--fixed-strings" "-i" "--ignore-case" "-l"
             "--files-with-matches" "-q" "--quiet" "-c" "--count" "-I"

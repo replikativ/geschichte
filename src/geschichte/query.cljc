@@ -75,6 +75,8 @@
     (cond-> pattern
       (contains? installed :geschichte.commit/committer)
       (conj :geschichte.commit/committer)
+      (contains? installed :geschichte.commit/committer-time)
+      (conj :geschichte.commit/committer-time)
       (contains? installed :geschichte.commit/first-parent)
       (conj {:geschichte.commit/first-parent [:geschichte.commit/id]}))))
 

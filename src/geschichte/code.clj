@@ -29,6 +29,7 @@
             [geschichte.git.object :as object]
             [geschichte.git.reachable :as reachable]
             [geschichte.git.store :as store]
+            [geschichte.git.tree-changes :as tree-changes]
             [geschichte.query :as query]
             [geschichte.repo :as repo])
   (:import [java.math MathContext]
@@ -400,38 +401,19 @@
 ;; ---------------------------------------------------------------------------
 ;; Trees
 
-(defn- entries [object-store tree]
-  (if tree
-    (into {} (map (juxt :name identity)) (object/parse-tree (store/read-payload object-store tree)))
-    {}))
-
 (defn changed-files
   "`{path [old-blob new-blob]}` of the files that differ between two trees and
   whose path is `wanted?`. Either tree may be nil."
-  ([object-store wanted? old new] (changed-files object-store wanted? old new ""))
-  ([object-store wanted? old new prefix]
-   (if (= old new)
-     {}
-     (let [old-entries (entries object-store old)
-           new-entries (entries object-store new)
-           oid-if (fn [entry directory?]
-                    (when (and entry (= directory? (= "40000" (:mode entry)))
-                               ;; Links and submodules have no code in them.
-                               (not (#{"120000" "160000"} (:mode entry))))
-                      (:oid entry)))]
-       (reduce
-        (fn [found name]
-          (let [before (old-entries name) after (new-entries name)
-                path (str prefix name)
-                directories [(oid-if before true) (oid-if after true)]
-                files [(oid-if before false) (oid-if after false)]]
-            (cond-> found
-              (not= (first directories) (second directories))
-              (into (changed-files object-store wanted? (first directories)
-                                   (second directories) (str path "/")))
-              (and (not= (first files) (second files)) (wanted? path))
-              (assoc path files))))
-        {} (into (set (keys old-entries)) (keys new-entries)))))))
+  [object-store wanted? old new]
+  (let [blob (fn [{:keys [mode oid]}]
+               ;; Links and submodules have no code in them.
+               (when-not (#{"120000" "160000"} mode) oid))]
+    (into {}
+          (keep (fn [[path [old new]]]
+                  (let [old (blob old) new (blob new)]
+                    ;; Else only the mode differs.
+                    (when (not= old new) [path [old new]]))))
+          (tree-changes/changes object-store old new {:file? wanted?}))))
 
 ;; ---------------------------------------------------------------------------
 ;; History

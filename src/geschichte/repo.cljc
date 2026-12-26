@@ -1256,35 +1256,78 @@
       (await (transact-data conn [[:db/retractEntity (:db/id ref)]]))
       name))))
 
+(def ^:private commit-pattern
+  [:geschichte.commit/id :geschichte.commit/snapshot
+   :geschichte.commit/message :geschichte.commit/author
+   :geschichte.commit/time :geschichte.commit/git-oid
+   {:geschichte.commit/parents
+    [:geschichte.commit/id :geschichte.commit/snapshot]}])
+
+(defn ^:no-doc commit-reader
+  "A function from a commit id to the commit, which reads one database value for
+  all commits. Of imported commits only the newest are recorded at first; the
+  rest are recorded when a walk gets to them."
+  [conn]
+  (let [state (volatile! nil)
+        use! (fn [db]
+               (vreset! state [db (query/with-commit-identity db commit-pattern)]))
+        read-commit (fn [id]
+                      (let [[db pattern] @state]
+                        (query/ordered-parents
+                         (d/pull db pattern [:geschichte.commit/id id]))))]
+    (use! @conn)
+    (fn [id]
+      (let [{:geschichte.commit/keys [git-oid message] :as commit} (read-commit id)]
+        #?(:clj (if (and git-oid (nil? message) (connection? conn)
+                         ((requiring-resolve 'geschichte.git.checkout/record-older!) conn git-oid))
+                  (do (use! @conn) (read-commit id))
+                  commit)
+           :cljs commit)))))
+
+(defn commit-date
+  "When a commit was made. An imported commit may have been written earlier, at
+  its `:geschichte.commit/time`."
+  [commit]
+  (or (:geschichte.commit/committer-time commit) (:geschichte.commit/time commit)))
+
+(defn walk
+  "The commits that can be reached from `:starts`, as a lazy sequence in the
+  order of `git log`: always the newest of those whose child was listed before.
+
+  `:exclude` holds the ids of commits to leave out; it must have all ancestors of
+  those it has. `:follow` is a function from a commit to those of its
+  `:geschichte.commit/parents` to go on with; all of them by default."
+  [conn {:keys [starts exclude follow] :or {exclude #{} follow :geschichte.commit/parents}}]
+  (let [read-commit (commit-reader conn)
+        add (fn [state commits]
+              (reduce (fn [{:keys [seen] :as state} {:geschichte.commit/keys [id]}]
+                        (if (or (seen id) (contains? exclude id))
+                          state
+                          (let [commit (read-commit id)]
+                            (-> state
+                                (update :seen conj id)
+                                ;; Of the same time, the one found first.
+                                (update :queue assoc [(- (if-let [date (commit-date commit)]
+                                                           (inst-ms date)
+                                                           0))
+                                                      (count seen)]
+                                        commit)))))
+                      state commits))
+        step (fn step [{:keys [queue] :as state}]
+               (when-let [[place commit] (first queue)]
+                 (cons commit
+                       (lazy-seq
+                        (step (add (update state :queue dissoc place) (follow commit)))))))]
+    (lazy-seq (step (add {:seen #{} :queue (sorted-map)} starts)))))
+
 (defn log
-  "Return commits reachable from `:start` (or current HEAD), newest first."
+  "Return commits reachable from `:start` (or current HEAD), or from all of
+  `:starts`, in the order of `walk`. At most `:limit`, which is 100 unless given."
   ([conn] (log conn {}))
   ([conn {:keys [limit start starts exclude] :or {limit 100 exclude #{}}}]
    (let [starts (or (seq starts)
-                    (when-let [start (or start (head-commit conn))] [start]))
-         pattern (query/with-commit-identity
-                   @conn
-                   [:geschichte.commit/id :geschichte.commit/snapshot
-                    :geschichte.commit/message :geschichte.commit/author
-                    :geschichte.commit/time
-                    {:geschichte.commit/parents
-                     [:geschichte.commit/id
-                      :geschichte.commit/snapshot]}])]
-     (loop [queue (vec starts)
-            seen #{}
-            result []]
-       (if (or (empty? queue) (>= (count result) limit))
-         result
-         (let [commit (first queue)
-               id (:geschichte.commit/id commit)]
-           (if (or (seen id) (contains? exclude id))
-             (recur (subvec queue 1) seen result)
-             (let [full (query/ordered-parents
-                         (d/pull @conn pattern [:geschichte.commit/id id]))
-                   parents (vec (:geschichte.commit/parents full))]
-               (recur (into (subvec queue 1) parents)
-                      (conj seen id)
-                      (conj result full))))))))))
+                    (when-let [start (or start (head-commit conn))] [start]))]
+     (vec (take limit (walk conn {:starts starts :exclude exclude}))))))
 
 (defn fork-workspace!
   "Create a Datahike workspace branch, distinct from a logical ref."

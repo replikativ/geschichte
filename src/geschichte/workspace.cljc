@@ -237,6 +237,7 @@
                           :geschichte.commit/message
                           :geschichte.commit/author
                           :geschichte.commit/committer
+                          :geschichte.commit/committer-time
                           :geschichte.commit/time
                           :geschichte.commit/git-oid])
       (seq parents) (assoc :geschichte.commit/parents parents)
@@ -346,6 +347,7 @@
       (concat
        ;; An older target may lack attributes the copied commits carry.
        (when (some #(or (:geschichte.commit/committer %)
+                        (:geschichte.commit/committer-time %)
                         (:geschichte.commit/first-parent %))
                    copied-commits)
          (schema/missing-commit-identity (d/schema target)))
