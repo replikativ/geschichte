@@ -151,7 +151,7 @@
     :summary "List what uses names of Clojure namespaces that nothing defines, which impact and affected can't follow."}
    {:path ["code" "check"] :category :native :synopsis "code check [--list] [--tests] [--merge-base] [--python] [REV]"
     :summary "Look for mistakes in Clojure code by following its values, with a revision only for those that are new since then. Checks of your own go into lesart.edn."}
-   {:path ["code" "ask"] :category :native :synopsis "code ask [[--tests] [--python] QUESTION NAME | QUERY [INPUT...]]"
+   {:path ["code" "ask"] :category :native :synopsis "code ask [--tests] [--python] [QUESTION NAME | QUERY [INPUT...]]"
     :summary "Answer a question about what Clojure code does, or a Datalog query. Without arguments, list the questions."}
    {:path ["code" "facts"] :category :native :synopsis "code facts PATH"
     :summary "List what is known of a Clojure file, for writing checks and queries."}
@@ -582,7 +582,8 @@
   "What an answer about what code does says of itself."
   [answer]
   (let [{:keys [light? unread]} (meta answer)]
-    (concat (for [{:keys [path line message]} (take 5 unread)] (str "warning: " path ":" line " is not read: " message "\n"))
+    (concat (for [{:keys [path line message before?]} (take 5 unread)]
+              (str "warning: " path (when line (str ":" line)) " is not read" (when before? ", as it was before") ": " (first (str/split-lines (str message))) "\n"))
             (when (< 5 (count unread)) [(str "warning: nor are " (- (count unread) 5) " other places\n")])
             (when light?
               ["warning: values are not followed in maps and lists from one function to another, as too much can be anywhere in this program\n"]))))

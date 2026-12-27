@@ -251,6 +251,12 @@
           (write! root {"src/d.clj" "(ns d)\n(defn f [] (slurp 1))\n)"})
           (is (= [["src/d.clj" 3]] (map (juxt :path :line) (:unread (meta (project/check project)))) (map (juxt :path :line) (:unread (meta (project/ask project :callers "d/f"))))))
           (is (thrown-with-msg? clojure.lang.ExceptionInfo #"is no Clojure file" (project/facts project "lesart.edn")))
+          (is (= [] (:unread (meta (project/check project "HEAD~1..HEAD")))) "in the versions that are compared")
+          (commit! root "Three")
+          (write! root {"src/d.clj" "(ns d)\n(defn f [] (slurp 1))\n"})
+          (is (= [{:path "src/d.clj" :line 3 :before? true}] (map #(dissoc % :message) (:unread (meta (project/check project "HEAD"))))))
+          (write! root {"src/d.clj" (str "(ns d)\n" (apply str (repeat 1100000 " ")))})
+          (is (= [["src/d.clj" "Larger than 1 MB"]] (map (juxt :path :message) (:unread (meta (project/check project))))))
           (.delete (io/file root "src/d.clj")))
         (testing "that cannot be run"
           (doseq [[query message] {'[:find ?code :in $ % :where [?code :line _]] #"lesart.edn: the check :own reports its example of what it :passes"
@@ -285,6 +291,11 @@
       (is (= [:sql-from-outside] (map :check (project/check project nil {:python? true}))))
       (is (= [] (project/check project)) "which is about Clojure")
       (is (= [false true] (map #(contains? (project/checks project {:python? true}) %) [:weak-hash :sql-from-outside])))
+      (testing "what is not read"
+        (write! root {"back/bad.py" "def f(:\n"})
+        (is (= ["back/bad.py"] (map :path (:unread (meta (project/check project nil {:python? true}))))
+               (map :path (:unread (meta (project/ask project :callers "shop.store.find" {:python? true}))))))
+        (.delete (io/file root "back/bad.py")))
       (testing "where packages begin can change"
         (is (= ["shop.pages.page"] (map :code (project/ask project :callers "shop.store.find" {:python? true}))))
         (.delete (io/file root "back/pyproject.toml"))

@@ -405,15 +405,23 @@
     (into {} (filter (comp wanted? key)) (:files version))
     (update-vals (code/changed-files object-store wanted? nil (when version (:tree (reachable/commit object-store version)))) second)))
 
+(def ^:private longest
+  "Larger files are data, and the index does not read them either."
+  (* 1024 1024))
+
 (defn- text
-  "Of a file that is a `blob` in a version, or nil."
+  "Of a file that is a `blob` in a version, or nil. `:too-large` for one that is."
   [{:keys [object-store]} version path blob]
-  (when-let [^bytes payload (cond (map? version) ((:read version) path)
-                                  blob (store/read-payload object-store blob))]
-    (String. payload "UTF-8")))
+  (let [stored (when (and blob (not (map? version))) (get (store/locate object-store [blob]) blob))]
+    (if (and stored (< (long longest) (long (store/stored-size object-store stored))))
+      :too-large
+      (when-let [^bytes payload (cond (map? version) ((:read version) path)
+                                      blob (store/read-payload object-store blob))]
+        (if (< (long longest) (alength payload)) :too-large (String. payload "UTF-8"))))))
 
 (defn- text-at [project version path]
-  (text project version path (when-not (map? version) (get (files-in project version #(= path %)) path))))
+  (let [found (text project version path (when-not (map? version) (get (files-in project version #(= path %)) path)))]
+    (when-not (= :too-large found) found)))
 
 (defn- kept
   "What `f` returns for `key`. That takes a while for large projects, so the last two
@@ -424,14 +432,25 @@
       (swap! programs #(vec (take 2 (cons entry (remove (comp #{key} first) %)))))
       found)))
 
-(defn- texts [project version files]
-  (for [[path blob] (sort-by first files) :let [text (text project version path blob)] :when text] [path text]))
+(defn- texts
+  "`[path text]` of `files`, `{path blob}`, and in the metadata as `:unread` those that
+  are too large."
+  [project version files]
+  (let [most (:most-bytes checks/*limits*)]
+    (loop [[[path blob] & more :as files] (sort-by first files) found [] unread [] size 0]
+      (cond
+        (empty? files) (with-meta found {:unread unread})
+        (and most (< (long most) size)) (checks/too-much! (str "there are more than " most " characters of code"))
+        :else (let [text (text project version path blob)]
+                (cond (nil? text) (recur more found unread size)
+                      (= :too-large text) (recur more found (conj unread {:path path :message "Larger than 1 MB"}) size)
+                      :else (recur more (conj found [path text]) unread (+ size (count text)))))))))
 
 (defn- analysed
   "The `geschichte.code.checks/program` of a version."
   [project {:keys [options] :as settings} version]
   (let [files (files-in project version clojure/clojure-file?)]
-    (kept project [files options] #(checks/program settings (texts project version files)))))
+    (kept project [files options] #(let [texts (texts project version files)] (checks/program settings texts (:unread (meta texts)))))))
 
 (defn- of-python [name]
   (let [f (symbol "geschichte.code.python" name)]
@@ -491,9 +510,15 @@
   @(of-python "questions"))
 
 (defn- how-read
-  "What to know about answers from these programs, for their metadata."
-  [& programs]
-  {:light? (boolean (some checks/light? programs)) :unread (vec (distinct (mapcat checks/unread programs)))})
+  "What to know about answers from a `program`, for their metadata, and about the one
+  `before` if they compare two: what was not read there seems to be new."
+  [program & [before]]
+  (let [unread (checks/unread program)]
+    {:light? (boolean (some checks/light? (remove nil? [program before])))
+     :unread (into unread (map #(assoc % :before? true)) (some-> before checks/unread))}))
+
+(defn- unread-python [{:keys [unreadable]}]
+  {:unread (vec (for [[path reason] (sort-by key unreadable) :when ((of-python "python-file?") path)] {:path path :message (str reason)}))})
 
 (defn ^:no-doc ask-version [project settings version question inputs]
   (let [program (analysed project settings version)]
@@ -519,8 +544,9 @@
    (when-not python? (checks/require-question! question inputs))
    (let [inputs (if (or (nil? inputs) (sequential? inputs)) inputs [inputs])]
      (if python?
-       (do (current project nil)
-           ((of-python "answers") (python-program project (second (versions project "HEAD" nil))) question (first inputs)))
+       (let [read (refresh! project)]
+         (with-meta ((of-python "answers") (python-program project (second (versions project "HEAD" nil))) question (first inputs))
+           (unread-python read)))
        (do (current project nil)
            (let [[_ now] (versions project "HEAD" nil)]
              (ask-version project (settings project now opts) now question inputs)))))))
@@ -537,14 +563,15 @@
       :else (let [before (found before)] (vec (checks/added before (found now)))))))
 
 (defn ^:no-doc check-versions [project settings before now opts]
-  (let [about (volatile! nil)
+  (let [programs (volatile! nil)
         found (fn [version]
                 (let [program (analysed project settings version)]
-                  (vreset! about (how-read program))
+                  ;; That of `now` is the last one.
+                  (vswap! programs conj program)
                   (checks/findings settings program)))
-        ;; That of `now` is the last one.
         findings (new-findings found #(files-in project % clojure/clojure-file?) before now opts)]
-    (with-meta findings @about)))
+    ;; If nothing differs, no program was looked at.
+    (with-meta findings (some->> @programs (apply how-read)))))
 
 (defn check
   "What the checks find in the Clojure code: maps with the `:check`, its `:path`,
@@ -557,7 +584,8 @@
   does not do what its examples say. For what the checks are about see `:about` in the
   `:checks` in the metadata. `:light?` there tells that the program was too much for the
   exact rules, see `lesart.clojure.rules/light`, and `:unread` has the places that could
-  not be read. So does the metadata of what `ask` returns.
+  not be read, with `:before?` for those of the revision. So does the metadata of what
+  `ask` returns. Neither is there if no file differs from the revision.
 
   With `:python? true` it is about Python instead, with the checks of
   `geschichte.code.python`, of which `lesart.edn` can leave some out. Experimental."
@@ -566,7 +594,8 @@
   ([project revision {:keys [python?] :as opts}]
    (when (and (:merge-base? opts) (nil? revision))
      (throw (ex-info "name the revision to compare with, as in: main" {:exit 129 :kind :usage})))
-   (let [opts (current project opts)
+   (let [read (refresh! project)
+         opts (merge read opts)
          [before now] (versions project (or revision "HEAD") opts)
          before (if revision before :none)]
      (if python?
@@ -574,7 +603,7 @@
              python-file? (of-python "python-file?")]
          (with-meta (new-findings #(filterv (comp checks :check) ((of-python "findings") (python-program project %)))
                                   #(files-in project % python-file?) before now opts)
-           {:checks checks}))
+           (assoc (unread-python read) :checks checks)))
        (let [settings (doto (settings project now opts) checks/require-examples!)]
          (vary-meta (check-versions project settings before now opts) merge (select-keys settings [:checks])))))))
 

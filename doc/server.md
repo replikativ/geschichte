@@ -86,7 +86,7 @@ $ curl -H "Authorization: Bearer $TOKEN" \
 first asked about it, one question at a time, which can take a minute. Until then the
 answer is 503 as well; ask again. They return `findings` and `rows`, with `unread` for places
 that could not be read, and `light` if values were not followed everywhere, as the program
-is too much for that. If it is too much for the server altogether, the answer is 422. The
+is too much for that. Neither is there if no file differs. If it is too much for the server altogether, the answer is 422. The
 settings in `lesart.edn` count, but a repository's own checks do not run on the server.
 
 A revision is an object ID or the name of a branch or tag. The five from `definitions` to

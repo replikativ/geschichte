@@ -27,7 +27,7 @@
 (def ^:dynamic *limits*
   "What a server allows for a question from somebody else: `:cancel`, something to
   `deref` that ends the queries when it is true, `:most`, how much the rules may
-  find, and `:most-bytes` of code."
+  find, `:most-facts` in the code, and `:most-bytes` of it."
   nil)
 
 (defn q
@@ -61,17 +61,19 @@
        (catch Exception e
          (throw (ex-info (str settings-file ": " (ex-message e)) (merge (ex-data e) {:exit 128 :kind :settings}) e)))))
 
+(defn too-much! [message & [cause]]
+  (throw (ex-info message {:exit 128 :kind :too-much} cause)))
+
 (defn program
-  "The database for `files`, `[path text]` for each."
-  [{:keys [options]} files]
-  (when-let [most (:most-bytes *limits*)]
-    (when (< most (transduce (map (comp count second)) + files))
-      (throw (ex-info (str "There are more than " most " characters of Clojure code here, which is too much") {:exit 128 :kind :too-much}))))
-  (try (checks/database api options files)
+  "The database for `files`, `[path text]` for each. `unread` are others that count but
+  are not in there, with why: `{:path :message}`."
+  [{:keys [options]} files unread]
+  (try (cond-> (checks/database api (cond-> options (:most-facts *limits*) (assoc :most (:most-facts *limits*))) files)
+         (seq unread) (d/db-with (for [{:keys [path message]} unread] {:unread/path path :unread/line 1 :unread/message message})))
        (catch clojure.lang.ExceptionInfo e
-         (throw (if (= ::rules/too-much (:type (ex-data e)))
-                  (ex-info "values can get from anywhere to anywhere in this program, which is too much to follow" {:exit 128 :kind :too-much} e)
-                  e)))))
+         (if (= :lesart.clojure/too-much (:type (ex-data e)))
+           (too-much! "values can get from anywhere to anywhere in this program, which is too much to follow" e)
+           (throw e)))))
 
 (defn light?
   "Whether a program was too much for the exact rules, see `lesart.clojure.rules/light`."
@@ -86,7 +88,7 @@
 (defn facts
   "What there is to ask for in one file."
   [settings path text]
-  (checks/facts q (program settings [[path text]])))
+  (checks/facts q (program settings [[path text]] nil)))
 
 (defn require-examples!
   "Refuses checks of a project that do not do what their examples say."

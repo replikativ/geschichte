@@ -229,10 +229,15 @@
              (is (= [false 1] ((juxt :light (comp count :unread)) (ask* "ask" "question" "callers" "name" "app.bad/x" "rev" "feature"))))
              (push {"lesart.edn" "{:library 1}"})
              (is (= [400 "lesart.edn: :library is a map of names, as \"my.db/run\", and what they do, see lesart.clojure.library"] (ask* "check" "to" "feature")))
+             (push {"lesart.edn" "{:parameters {:forbidden-dependency {:layers 5}}}"})
+             (is (= 400 (first (ask* "check" "to" "feature"))))
              (with-redefs [queries/longest-ms -1]
                (push {"lesart.edn" "{}"})
                (is (= [422 "This program is too much for the server. Try `ges code` on your machine."] (ask* "check" "to" "feature"))))
-             (is (= 422 (first (ask* "check" "to" "feature"))) "which is not tried again"))))
+             (is (= 422 (first (ask* "check" "to" "feature"))) "which is not tried again")
+             (push (into {"lesart.edn" ""} (map (fn [i] [(str "src/large" i ".clj") (str "(ns large" i ")" (apply str (repeat 1000000 " ")))])) (range 17)))
+             (is (= [422 "This program is too much for the server: there are more than 16000000 characters of code. Try `ges code` on your machine."]
+                    (ask* "check" "to" "feature"))))))
        (testing "what cannot be answered"
          (are [expected actual] (= expected actual)
            [404 "Unknown question: nonsense"] (ask* "nonsense")

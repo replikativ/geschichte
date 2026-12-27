@@ -240,7 +240,7 @@
   [stopped?]
   (let [end (+ (System/currentTimeMillis) (long longest-ms))]
     {:cancel (reify clojure.lang.IDeref (deref [_] (or @stopped? (< end (System/currentTimeMillis)))))
-     :most 60000000 :most-bytes 16000000}))
+     :most 60000000 :most-facts 5000000 :most-bytes 16000000}))
 
 (defn- outcome
   "What `f` returns as `{:answer}`, or as `{:refused [status message]}` why there is none."
@@ -261,17 +261,18 @@
   `indexed!`, and gets it when it asks again."
   [{:keys [running answers stopped? patience-ms ^ExecutorService questions]} readers key f]
   (when-not readers (refuse! 404 "The code in this repository is not indexed"))
-  (let [task (FutureTask. (fn [] (try (let [found (outcome stopped? f)]
-                                        (when-not @stopped? (swap! answers #(vec (take 50 (cons [key found] %)))))
-                                        found)
+  (let [known (fn [] (some (fn [[k found]] (when (= key k) found)) @answers))
+        task (FutureTask. (fn [] (try (or (known) ; just now
+                                          (let [found (outcome stopped? f)]
+                                            (when-not @stopped? (swap! answers #(vec (take 50 (cons [key found] %)))))
+                                            found))
                                       (finally (swap! running dissoc key)))))
-        known (fn [] (some (fn [[k found]] (when (= key k) found)) @answers))
         wait! (fn [^Future started]
                 (when (identical? task started)
                   (try (.execute questions task)
                        (catch RejectedExecutionException _
                          (swap! running dissoc key)
-                         (refuse! 503 "There are too many questions already. Try again in a while."))))
+                         (refuse! 503 (if @stopped? "The server is about to stop." "There are too many questions already. Try again in a while.")))))
                 (try (.get started (or patience-ms 20000) TimeUnit/MILLISECONDS)
                      (catch TimeoutException _ (refuse! 503 "The code is being read. Try again in a while."))
                      (catch ExecutionException error (throw (ex-cause error)))))
@@ -281,7 +282,7 @@
 (defn- how-read
   "What to know about these answers."
   [found]
-  (let [{:keys [light? unread]} (meta found)] {:light (boolean light?) :unread (vec (take 100 unread))}))
+  (when-let [{:keys [light? unread]} (meta found)] {:light light? :unread (vec (take 100 unread))}))
 
 (defn- check
   "What the checks find in a commit, with `from` only what is new since they parted."
