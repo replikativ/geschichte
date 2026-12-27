@@ -205,6 +205,31 @@
         (is (= "(defn f [x] x)" (:text (first (project/definitions committed "a/f"))))))
       (finally (d/release conn) (d/delete-database config)))))
 
+(deftest files-from-anywhere
+  (let [files (assoc (dissoc files "target/built.clj" ".gitignore")
+                     "test/b_test.clj" "(ns b-test (:require [clojure.test :refer [deftest is]] [a] [b]))\n(deftest h-test (is (b/h 1)))")
+        now (atom files) reads (atom [])
+        ids #(update-vals % (comp str hash))
+        read-in (fn [files] (fn [path] (swap! reads conj path) (some-> (files path) bytes/utf8)))]
+    (with-open [project (project/of-files {:files #(ids @now) :read #((read-in @now) %)
+                                           :revision {"HEAD" {:files (ids files) :read (read-in files)}}})]
+      (is (= ["g"] (mapv :name (project/uses project "a/f"))))
+      (is (= [] (project/changed project) (project/check project "HEAD")))
+      (swap! now assoc "src/a.clj" "(ns a)\n(defn f [x] (dec x))\n(defn g [x] (f x))\n(defn- lone [x] x)\n(defn- other [] 1)")
+      (reset! reads [])
+      (is (= ["g"] (mapv :name (project/uses project "a/f"))))
+      (is (= ["src/a.clj"] (distinct @reads)) "only what has another id")
+      (is (= [[:edited "src/a.clj" "f"] [:added "src/a.clj" "other"]] (map what (project/changed project))))
+      (is (= ["h-test"] (map :name (project/affected project "HEAD" {:tests? true}))))
+      (is (= ["a/other"] (map :code (project/check project "HEAD"))))
+      (is (= ["a/lone" "a/other"] (map :code (project/check project))))
+      (is (= ["a/g"] (map :code (project/ask project :callers "a/f"))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown revision 'main'" (project/changed project "main")))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no merge base" (project/changed project "HEAD" {:merge-base? true})))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no history" (project/history project "a/f"))))
+    (with-open [project (project/of-files {:files #(ids @now) :read #((read-in @now) %)})]
+      (is (= [1 2] [(count (project/ask project :callers "a/f")) (count (project/check project))]) "without anything to compare with"))))
+
 (deftest what-the-code-does
   (doseq [[kind init! commit!] kinds
           :let [root (directory)]]

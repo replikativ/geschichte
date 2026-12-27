@@ -130,6 +130,9 @@ REPL or for an agent. Each question looks for changed files first:
 `(project/of conn)` is about the worktree in a Geschichte database, as
 `repo/write!` leaves it, without a directory.
 
+`(project/of-files {:files … :read … :revision …})` is about files that are anywhere else, such as in
+a filesystem of your own, and keeps its index in memory.
+
 Below that, `geschichte.code` has the index of any ref:
 
 ```clojure
