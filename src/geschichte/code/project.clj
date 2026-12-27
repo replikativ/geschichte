@@ -33,6 +33,7 @@
             [geschichte.repo :as repo]
             [lesart.clojure :as clojure])
   (:import [java.io Closeable File]
+           [java.lang.ref SoftReference]
            [java.nio.channels FileChannel FileLock]
            [java.nio.file Files NoSuchFileException OpenOption Path StandardOpenOption]))
 
@@ -247,6 +248,36 @@
                          :files #(work-tree/files root {:tracked (keys (query/stage @conn))})
                          :read (reading root)})))
 
+(defn of-files
+  "The project of files that are anywhere, such as in a filesystem of one's own:
+
+    :files     a function that returns `{path id}` of all of them, where a file has
+               another id, a string, when it is another one
+    :read      a function of a path that returns the bytes of the file, nil if it is gone
+    :revision  a function of what `changed` calls a revision, that returns
+               `{:files :read}` of that version, `:files` with ids of the same kind, or
+               nil if there is none by that name. Without it nothing can be compared
+
+  Its index is in memory, until the project is closed, and nothing is written
+  anywhere else. It has no history, and versions have nothing in common that
+  `:merge-base?` or `a...b` could find."
+  [{:keys [files read revision root]}]
+  (let [config (assoc (projection/default-config)
+                      :store {:backend :memory :id (random-uuid)} :keep-history? false :commit-graph? false)
+        _ (d/create-database config)
+        conn (d/connect config)]
+    (try
+      (repo/init! conn)
+      (code/install! conn)
+      (let [monitor (Object.)
+            project (of-connection conn {:root (or root "files") :files files :read read
+                                         :lock (fn [f] (locking monitor (f)))
+                                         :commit-oid (or revision (constantly nil))
+                                         :now #(hash-map :files (files) :read read)
+                                         :index-history! #(throw (ex-info "these files have no history" {:exit 128 :kind :no-history}))})]
+        (assoc project :release (fn [] ((:release project)) (d/release conn) (d/delete-database config))))
+      (catch Throwable e (d/release conn) (d/delete-database config) (throw e)))))
+
 ;; ---------------------------------------------------------------------------
 
 (defn- git-above
@@ -301,6 +332,11 @@
   [project opts]
   (if (:ref opts) opts (merge (refresh! project) opts)))
 
+(defn- up-to-date!
+  "What is known of the files from the index, for questions that read them on their own."
+  [{:keys [now] :as project}]
+  (when-not now (refresh! project)))
+
 (defn- about [f]
   (fn asked
     ([project name] (asked project name nil))
@@ -347,13 +383,20 @@
   (or (commit-oid revision)
       (throw (ex-info (str "unknown revision '" revision "'") {:exit 128 :kind :unknown-revision :revision revision}))))
 
+(defn- as-now
+  "The version of the files as they are, see `versions`."
+  [{:keys [conn read committed? now] :as project}]
+  (cond committed? (require-commit project "HEAD")
+        now (now)
+        :else {:files (code/indexed-files @conn worktree) :read read}))
+
 (defn- versions
   "What a `revision` compares, as in `git diff`: a commit with the files as they
   are, `a..b` two commits, and `a...b` the last commit that both have with `b`."
-  [{:keys [conn read object-store committed?] :as project} revision {:keys [merge-base?]}]
+  [{:keys [object-store now] :as project} revision {:keys [merge-base?]}]
   (let [[_ left dots right] (re-matches #"(?s)(.*?)(\.\.\.?)(.*)" revision)
         commit #(require-commit project (if (str/blank? %) "HEAD" %))
-        base (fn [a b] (or (reachable/merge-base object-store a b)
+        base (fn [a b] (or (when-not now (reachable/merge-base object-store a b))
                            (throw (ex-info "no merge base" {:exit 128 :kind :no-merge-base :revision revision}))))]
     (if dots
       (let [[from to] [(commit left) (commit right)]]
@@ -363,7 +406,7 @@
                    (and (= "HEAD" revision) (not ((:commit-oid project) "HEAD"))) nil
                    merge-base? (base (commit revision) (commit "HEAD"))
                    :else (commit revision))]
-        [from (if committed? (commit "HEAD") {:files (code/indexed-files @conn worktree) :read read})]))))
+        [from (as-now project)]))))
 
 (defn changed
   "The definitions that differ from those of a revision, `HEAD` if it is not given,
@@ -425,11 +468,11 @@
 
 (defn- kept
   "What `f` returns for `key`. That takes a while for large projects, so the last two
-  are kept: two versions of one."
+  are kept, two versions of one, as long as there is memory."
   [{:keys [programs]} key f]
   (locking programs
-    (let [[_ found :as entry] (or (some #(when (= key (first %)) %) @programs) [key (f)])]
-      (swap! programs #(vec (take 2 (cons entry (remove (comp #{key} first) %)))))
+    (let [found (or (some (fn [[k ^SoftReference program]] (when (= key k) (.get program))) @programs) (f))]
+      (swap! programs #(vec (take 2 (cons [key (SoftReference. found)] (remove (comp #{key} first) %)))))
       found)))
 
 (defn- texts
@@ -477,8 +520,8 @@
   unless `:tests?`."
   ([project] (program project nil))
   ([project opts]
-   (current project nil)
-   (let [[_ now] (versions project "HEAD" nil)]
+   (up-to-date! project)
+   (let [now (as-now project)]
      (analysed project (settings project now opts) now))))
 
 (defn facts
@@ -487,8 +530,8 @@
   [project path]
   (when-not (clojure/clojure-file? path)
     (throw (ex-info (str "'" path "' is no Clojure file") {:exit 128 :kind :no-clojure :path path})))
-  (current project nil)
-  (let [[_ now] (versions project "HEAD" nil)]
+  (up-to-date! project)
+  (let [now (as-now project)]
     (checks/facts (settings project now {:tests? true}) path
                   (or (text-at project now path) (throw (ex-info (str "no file '" path "'") {:exit 1 :kind :no-file :path path}))))))
 
@@ -500,8 +543,8 @@
   "The checks for this project by name, its own as well, or those of Python code."
   ([project] (checks project nil))
   ([project {:keys [python?]}]
-   (current project nil)
-   (let [{:keys [checks without]} (settings project (second (versions project "HEAD" nil)) nil)]
+   (up-to-date! project)
+   (let [{:keys [checks without]} (settings project (as-now project) nil)]
      (if python? (apply dissoc @(of-python "checks") without) checks))))
 
 (defn python-questions
@@ -545,10 +588,10 @@
    (let [inputs (if (or (nil? inputs) (sequential? inputs)) inputs [inputs])]
      (if python?
        (let [read (refresh! project)]
-         (with-meta ((of-python "answers") (python-program project (second (versions project "HEAD" nil))) question (first inputs))
+         (with-meta ((of-python "answers") (python-program project (as-now project)) question (first inputs))
            (unread-python read)))
-       (do (current project nil)
-           (let [[_ now] (versions project "HEAD" nil)]
+       (do (up-to-date! project)
+           (let [now (as-now project)]
              (ask-version project (settings project now opts) now question inputs)))))))
 
 (defn- new-findings
@@ -594,10 +637,8 @@
   ([project revision {:keys [python?] :as opts}]
    (when (and (:merge-base? opts) (nil? revision))
      (throw (ex-info "name the revision to compare with, as in: main" {:exit 129 :kind :usage})))
-   (let [read (refresh! project)
-         opts (merge read opts)
-         [before now] (versions project (or revision "HEAD") opts)
-         before (if revision before :none)]
+   (let [read (if python? (refresh! project) (up-to-date! project))
+         [before now] (if revision (versions project revision opts) [:none (as-now project)])]
      (if python?
        (let [checks (apply dissoc @(of-python "checks") (:without (settings project now nil)))
              python-file? (of-python "python-file?")]
