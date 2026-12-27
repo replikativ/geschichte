@@ -254,13 +254,6 @@ others, so that you can check code that you do not trust.
 
 ### Python
 
-`ges code check --python` and `ges code ask --python QUESTION NAME` do some of this for
-Python: text from outside that gets into SQL, a command, a page or a file name, weak hashes
-and the like, and `callers`, `callees` and `affected`. `lesart.edn` can leave checks out
-with `:without`.
-
-### Python
-
 With `--python`, `check` follows text from a request to SQL, commands, files and so on, and
 `ask` answers `callers`, `callees` and `affected`, as in
 `ges code ask --python callers shop.store.find`. This needs all of lesart, as the native
