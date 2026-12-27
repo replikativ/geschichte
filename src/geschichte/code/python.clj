@@ -34,11 +34,14 @@
 
 (defn python-file? [path] (str/ends-with? (str path) ".py"))
 
+(defn settings-file? "Those that tell where packages begin." [path]
+  (boolean (re-find #"(^|/)(pyproject\.toml|setup\.py)$" (str path))))
+
 (defn program
-  "`files`, `[path text]` for each, as a database for `findings` and `answers`. The
-  `paths` of all files, not only of Python, tell where packages begin."
+  "`files`, `[path text]` for each, as a database for `findings` and `answers`.
+  `paths` are those of settings files."
   [paths files]
-  (let [opts (:python (project/settings (filter #(re-find #"(^|/)(pyproject\.toml|setup\.py)$" %) paths) (constantly "")))]
+  (let [opts (:python (project/settings paths (constantly "")))]
     {:files (into {} (map (fn [[path text]] [(python/module-name opts path) {:path path :text text}])) files)
      :db (d/db-with (db/empty-db flow/schema {:schema-flexibility :read :keep-history? false})
                     (flow/transaction (taint/facts opts files)))}))

@@ -74,7 +74,7 @@
         result (b/process
                 {:command-args
                  ["native-image" "--initialize-at-build-time" "--no-fallback"
-                  "-Os" "-H:+UnlockExperimentalVMOptions"
+                  "-O2" "-H:+UnlockExperimentalVMOptions"
                   "-H:BuildOutputJSONFile=target/native-build.json"
                   "-R:MaxHeapSize=3221225472"
                   "-H:-UnlockExperimentalVMOptions"

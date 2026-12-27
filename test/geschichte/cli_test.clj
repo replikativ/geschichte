@@ -91,12 +91,14 @@
         (testing "checks and questions"
           (is (= {:exit 0 :stderr "" :stdout ""} (code "check")))
           (is (re-find #"(?m)^unused-private\n    A private definition that nothing uses\.$" (:stdout (code "check" "--list"))))
+          (is (re-find #"(?m)^weak-hash\n" (:stdout (code "check" "--list" "--python"))))
+          (is (= ["affected NAME" "callees NAME" "callers NAME"] (re-seq #"(?m)^\w+ NAME" (:stdout (code "ask" "--python")))))
           (is (re-find #"(?m)^key-reads KEY\n    Where a key" (:stdout (code "ask"))))
           (is (= {:exit 0 :stderr "" :stdout "name a/x ; uses-count 1\n"}
                  (update (code "ask" "[:find ?name ?uses-count :in $ % ?name :where [?c :name ?name] [(+ 0 1) ?uses-count]]" "\"a/x\"") :stdout str)))
           (is (str/includes? (:stdout (code "facts" "a.cljc")) "[\"a/y\" :uses \"a/x\"]"))
           (is (str/includes? (:stderr (code "ask" "callers" "a/none")) "nothing is called 'a/none'"))
-          (doseq [arguments [["check" "a" "b"] ["check" "--all"] ["ask" "who" "a/x"] ["ask" "callers"] ["facts"]]]
+          (doseq [arguments [["check" "a" "b"] ["check" "--all"] ["check" "--merge-base"] ["check" "--list" "HEAD"] ["ask" "who" "a/x"] ["ask" "callers"] ["facts"]]]
             (is (= 129 (:exit (apply code arguments))) arguments))))
       (let [conn (d/connect config)]
         (repo/write! conn "bad.clj" (.getBytes "(ns bad)\n(def x" "UTF-8"))
@@ -105,7 +107,7 @@
         (d/release conn))
       (let [{:keys [exit stdout stderr]} (cli/run ["--repo" (.getPath config-file) "code" "ask" "callers" "a/x"])]
         (is (= [1 ""] [exit stdout]))
-        (is (str/starts-with? stderr "warning: bad.clj is not read completely")))
+        (is (= "warning: bad.clj:2 is not read: Unclosed bracket\n" stderr)))
       (is (re-matches #"warning: bad\.clj is not read completely: .+\n"
                       (:stderr (cli/run ["--repo" (.getPath config-file) "code" "uses" "a/x"])))
           "an answer says what it leaves out")

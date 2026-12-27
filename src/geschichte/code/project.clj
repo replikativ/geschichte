@@ -416,8 +416,8 @@
   (text project version path (when-not (map? version) (get (files-in project version #(= path %)) path))))
 
 (defn- kept
-  "What `f` returns for `key`. That takes a while for large projects, so the last ones
-  are kept: two versions of one, or a few small ones."
+  "What `f` returns for `key`. That takes a while for large projects, so the last two
+  are kept: two versions of one."
   [{:keys [programs]} key f]
   (locking programs
     (let [[_ found :as entry] (or (some #(when (= key (first %)) %) @programs) [key (f)])]
@@ -440,8 +440,9 @@
 
 (defn- python-program [project version]
   (let [files (files-in project version (of-python "python-file?"))
-        paths (if (map? version) (keys ((:files project))) (keys (files-in project version (constantly true))))]
-    (kept project [:python files] #((of-python "program") paths (texts project version files)))))
+        ;; They say where packages begin.
+        paths (filter (of-python "settings-file?") (if (map? version) (keys ((:files project))) (keys (files-in project version (constantly true)))))]
+    (kept project [:python files (sort paths)] #((of-python "program") paths (texts project version files)))))
 
 (defn- settings
   "Of a version. Tests are half of many projects, but what moves in them is seldom asked for:
@@ -465,6 +466,8 @@
   "What a query for `ask` can find in the Clojure file at `path`, as
   `[entity attribute value]`, see `lesart.clojure.checks/facts`."
   [project path]
+  (when-not (clojure/clojure-file? path)
+    (throw (ex-info (str "'" path "' is no Clojure file") {:exit 128 :kind :no-clojure :path path})))
   (current project nil)
   (let [[_ now] (versions project "HEAD" nil)]
     (checks/facts (settings project now {:tests? true}) path
@@ -475,14 +478,26 @@
   checks/questions)
 
 (defn checks
-  "The checks for this project by name, its own as well."
-  [project]
-  (current project nil)
-  (:checks (settings project (second (versions project "HEAD" nil)) nil)))
+  "The checks for this project by name, its own as well, or those of Python code."
+  ([project] (checks project nil))
+  ([project {:keys [python?]}]
+   (current project nil)
+   (let [{:keys [checks without]} (settings project (second (versions project "HEAD" nil)) nil)]
+     (if python? (apply dissoc @(of-python "checks") without) checks))))
+
+(defn python-questions
+  "As `questions`, about Python code."
+  []
+  @(of-python "questions"))
+
+(defn- how-read
+  "What to know about answers from these programs, for their metadata."
+  [& programs]
+  {:light? (boolean (some checks/light? programs)) :unread (vec (distinct (mapcat checks/unread programs)))})
 
 (defn ^:no-doc ask-version [project settings version question inputs]
   (let [program (analysed project settings version)]
-    (with-meta (checks/answers program question inputs) {:light? (checks/light? program)})))
+    (with-meta (checks/answers program question inputs) (how-read program))))
 
 (defn ask
   "Answers a question about what the Clojure code does: one of
@@ -500,6 +515,8 @@
   ([project question] (ask project question nil))
   ([project question inputs] (ask project question inputs nil))
   ([project question inputs {:keys [python?] :as opts}]
+   ;; Before all is read for nothing.
+   (when-not python? (checks/require-question! question inputs))
    (let [inputs (if (or (nil? inputs) (sequential? inputs)) inputs [inputs])]
      (if python?
        (do (current project nil)
@@ -520,13 +537,14 @@
       :else (let [before (found before)] (vec (checks/added before (found now)))))))
 
 (defn ^:no-doc check-versions [project settings before now opts]
-  (let [light? (volatile! false)
+  (let [about (volatile! nil)
         found (fn [version]
                 (let [program (analysed project settings version)]
-                  (when (checks/light? program) (vreset! light? true))
-                  (checks/findings settings program)))]
-    (with-meta (new-findings found #(files-in project % clojure/clojure-file?) before now opts)
-      {:light? @light?})))
+                  (vreset! about (how-read program))
+                  (checks/findings settings program)))
+        ;; That of `now` is the last one.
+        findings (new-findings found #(files-in project % clojure/clojure-file?) before now opts)]
+    (with-meta findings @about)))
 
 (defn check
   "What the checks find in the Clojure code: maps with the `:check`, its `:path`,
@@ -538,13 +556,16 @@
   others it does not want, see `lesart.clojure.checks/project`. Throws if one of its own
   does not do what its examples say. For what the checks are about see `:about` in the
   `:checks` in the metadata. `:light?` there tells that the program was too much for the
-  exact rules, see `lesart.clojure.rules/light`, and so in that of `ask`.
+  exact rules, see `lesart.clojure.rules/light`, and `:unread` has the places that could
+  not be read. So does the metadata of what `ask` returns.
 
   With `:python? true` it is about Python instead, with the checks of
   `geschichte.code.python`, of which `lesart.edn` can leave some out. Experimental."
   ([project] (check project nil))
   ([project revision] (check project revision nil))
   ([project revision {:keys [python?] :as opts}]
+   (when (and (:merge-base? opts) (nil? revision))
+     (throw (ex-info "name the revision to compare with, as in: main" {:exit 129 :kind :usage})))
    (let [opts (current project opts)
          [before now] (versions project (or revision "HEAD") opts)
          before (if revision before :none)]
@@ -570,4 +591,4 @@
   [object-store shared commit opts]
   (let [project {:object-store object-store :programs shared}
         {:keys [own] :as settings} (settings project commit opts)]
-    {:project project :settings (update settings :checks #(apply dissoc % (keys own)))}))
+    {:project project :settings (-> settings (update :checks #(apply dissoc % (keys own))) (update :parameters #(apply dissoc % (keys own))))}))

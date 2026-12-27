@@ -547,7 +547,7 @@
        "   or: ges code unused [--all] [--since]\n"
        "   or: ges code unresolved\n"
        "   or: ges code check [--list] [--tests] [--merge-base] [--python] [REV]\n"
-       "   or: ges code ask [[--tests] [--python] QUESTION NAME | QUERY [INPUT...]]\n"
+       "   or: ges code ask [--tests] [--python] [QUESTION NAME | QUERY [INPUT...]]\n"
        "   or: ges code facts PATH"))
 
 (defn- code-arguments
@@ -562,7 +562,8 @@
                (or (nil? paths) (= "changed" action))
                (case action
                  ("uses" "definitions" "history" "impact" "facts") (and target (nil? more))
-                 ("affected" "check") (nil? more)
+                 "affected" (nil? more)
+                 "check" (if (some #{"--list"} given) (empty? names) (and (nil? more) (or target (not-any? #{"--merge-base"} given))))
                  "ask" true
                  ("unused" "unresolved") (empty? names)
                  "changed" true
@@ -577,9 +578,14 @@
           (when (< 5 (count unreadable))
             [(str "warning: nor are " (- (count unreadable) 5) " other files\n")])))
 
-(defn- light-warning [answer]
-  (when (:light? (meta answer))
-    ["warning: values are not followed in maps and lists from one function to another, as too much can be anywhere in this program\n"]))
+(defn- warnings-of
+  "What an answer about what code does says of itself."
+  [answer]
+  (let [{:keys [light? unread]} (meta answer)]
+    (concat (for [{:keys [path line message]} (take 5 unread)] (str "warning: " path ":" line " is not read: " message "\n"))
+            (when (< 5 (count unread)) [(str "warning: nor are " (- (count unread) 5) " other places\n")])
+            (when light?
+              ["warning: values are not followed in maps and lists from one function to another, as too much can be anywhere in this program\n"]))))
 
 (defn- at-place [{:keys [path line code]}]
   (str path (when line (str ":" line)) (when code (str ": " code))))
@@ -592,7 +598,7 @@
 
 (defn- run-check [project {:keys [target flags]}]
   (if (flags "--list")
-    {:stdout (list-of (project/checks project)) :exit 0}
+    {:stdout (list-of (project/checks project {:python? (contains? flags "--python")})) :stderr "" :exit 0}
     (let [found (project/check project target {:tests? (contains? flags "--tests") :merge-base? (contains? flags "--merge-base")
                                                :python? (contains? flags "--python")})
           {:keys [checks]} (meta found)]
@@ -609,13 +615,13 @@
                                               ;; Both ends are there already.
                                               (apply str (for [step (butlast (rest way))] (str "    to " (at-place step) "\n")))
                                               (when (seq then) (str "    and then " (count then) " more\n"))))))))
-       :warnings (light-warning found)
+       :stderr (apply str (warnings-of found))
        ;; As a test that fails.
        :exit (if (seq found) 1 0)})))
 
 (defn- run-ask [project {:keys [flags target paths]}]
   (if (nil? target)
-    {:stdout (list-of project/questions) :exit 0}
+    {:stdout (list-of (if (contains? flags "--python") (project/python-questions) project/questions)) :stderr "" :exit 0}
     (let [query? (str/starts-with? target "[")
           python? (contains? flags "--python")
           rows (if (and python? (or query? (not= 1 (count paths))))
@@ -627,7 +633,7 @@
                                 :let [more (for [[k v] (sort (dissoc row :path :line :code :at))] (str (name k) " " v))
                                       more (cond-> more (:at row) (concat [(str "at " (at-place (:at row)))]))]]
                             (str (str/join " ; " (cond->> more (or path (:code row)) (cons (at-place row)))) "\n")))
-       :warnings (light-warning rows)
+       :stderr (apply str (warnings-of rows))
        :exit (if (seq rows) 0 1)})))
 
 (defn- run-names [project [action & arguments]]
@@ -694,10 +700,8 @@
 (defn- run-code [project [action & arguments]]
   (let [{:keys [target] :as given} (or (code-arguments action arguments) (throw (ex-info code-usage {:exit 129 :kind :usage})))]
     (case action
-      ("check" "ask") (let [{:keys [unreadable]} (project/refresh! project)
-                            {:keys [warnings] :as answer} (if (= "ask" action) (run-ask project given) (run-check project given))]
-                        (assoc (dissoc answer :warnings)
-                               :stderr (apply str (concat (unread-warnings unreadable) warnings))))
+      "check" (run-check project given)
+      "ask" (run-ask project given)
       "facts" {:stdout (apply str (map #(str (pr-str %) "\n") (project/facts project target))) :stderr "" :exit 0}
       (run-names project (cons action arguments)))))
 

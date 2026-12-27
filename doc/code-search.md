@@ -182,9 +182,11 @@ path-from-outside: Text from a request names a file. With `../` it can name any 
 $ ges code check --list                # what the checks are about
 ```
 
-`check` exits with 1 if it finds something, like a test that fails. What is only in
-tests counts with `--tests`, which reads them as well and takes longer. A finding is a place to look at: read the way that the value took, and if one step of it
-is wrong, so is the finding.
+`check` exits with 1 if it finds something, like a test that fails. With a revision it
+compares by name: neither lines nor files that move make a finding new. What is only in
+tests counts with `--tests`, which reads them as well and takes longer. A finding is a
+place to look at: read the way that the value took, and if one step of it is wrong, so
+is the finding. The shorter the way, the surer it is.
 
 ```console
 $ ges code ask                         # the questions
@@ -196,8 +198,9 @@ $ ges code ask '[:find ?library ?code ?site :in $ % ?effect
 ```
 
 In some programs, like interpreters, any value can get anywhere. `ges` then warns that it
-follows none in maps and lists from one function to another. Who calls whom is found as well as before,
-but some text from outside is lost.
+follows none in maps and lists from one function to another. Who calls whom is found as
+well as before, but some text from outside is lost. It also names each place that it could
+not read, like a bracket too much: nothing is known about what is there.
 
 `affected` here is stricter than `ges code impact`: that one follows names, and so also
 what mentions a function without calling it. To choose tests use `ges code affected --tests`,
@@ -205,8 +208,8 @@ which was measured for it and takes less time.
 
 Tests do not count here either, without `--tests`.
 
-These two read the whole program, each time that `ges` is called: TIMES. In a REPL the result is kept until a file changes, and a question
-takes milliseconds:
+These two read the whole program each time that `ges` is called: TIMES. In a REPL the
+result is kept until a file changes, and a question takes milliseconds:
 
 ```clojure
 (project/check p)                              ; :check :path :line :code :from :way
@@ -248,6 +251,13 @@ The [documentation of lesart](https://github.com/replikativ/lesart/blob/main/doc
 explains the attributes, the rules, and what else the file can say. Queries can call
 the functions of `clojure.core` and `clojure.string` that have no effects, and no
 others, so that you can check code that you do not trust.
+
+### Python
+
+`ges code check --python` and `ges code ask --python QUESTION NAME` do some of this for
+Python: text from outside that gets into SQL, a command, a page or a file name, weak hashes
+and the like, and `callers`, `callees` and `affected`. `lesart.edn` can leave checks out
+with `:without`.
 
 ### Python
 

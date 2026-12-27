@@ -24,16 +24,23 @@
 
 (resolve/register-fn! `checks/nearly? checks/nearly?)
 
+(def ^:dynamic *limits*
+  "What a server allows for a question from somebody else: `:cancel`, something to
+  `deref` that ends the queries when it is true, `:most`, how much the rules may
+  find, and `:most-bytes` of code."
+  nil)
+
 (defn q
   "`datahike.api/q` for queries that come with a project."
-  [& arguments]
+  [query & arguments]
   (binding [resolve/*symbol-resolver* resolve/safe-symbol-resolver]
-    (apply d/q arguments)))
+    (d/q (cond-> {:query query :args (vec arguments)}
+           (:cancel *limits*) (assoc :cancel (:cancel *limits*))))))
 
 (defn- bounded
   "As `q`, or nil if there is more to work out than `limit`."
   [limit & arguments]
-  (try (binding [resource/*max-intermediate-slots* limit] (apply q arguments))
+  (try (binding [resource/*max-intermediate-slots* (min limit (:most *limits* limit))] (apply q arguments))
        (catch Exception e (when-not (resource/limit-exceeded? e) (throw e)))))
 
 (def ^:private config {:schema-flexibility :read :keep-history? false})
@@ -57,12 +64,24 @@
 (defn program
   "The database for `files`, `[path text]` for each."
   [{:keys [options]} files]
-  (checks/database api options files))
+  (when-let [most (:most-bytes *limits*)]
+    (when (< most (transduce (map (comp count second)) + files))
+      (throw (ex-info (str "There are more than " most " characters of Clojure code here, which is too much") {:exit 128 :kind :too-much}))))
+  (try (checks/database api options files)
+       (catch clojure.lang.ExceptionInfo e
+         (throw (if (= ::rules/too-much (:type (ex-data e)))
+                  (ex-info "values can get from anywhere to anywhere in this program, which is too much to follow" {:exit 128 :kind :too-much} e)
+                  e)))))
 
 (defn light?
   "Whether a program was too much for the exact rules, see `lesart.clojure.rules/light`."
   [program]
   (checks/light? q program))
+
+(defn unread
+  "What could not be read, see `lesart.clojure.checks/unread`."
+  [program]
+  (checks/unread q program))
 
 (defn facts
   "What there is to ask for in one file."
@@ -84,7 +103,7 @@
 (defn findings
   "What the checks find in a `program`."
   [{:keys [checks parameters]} program]
-  (vec (checks/run q program checks parameters)))
+  (checks/run q program checks parameters))
 
 (defn added
   "The findings that were not there `before`."
@@ -98,18 +117,25 @@
         near (take 5 (sort (q '[:find [?n ...] :in $ ?end :where [?e :line _] [?e :name ?n] [(clojure.string/ends-with? ?n ?end)]] program end)))]
     (throw (ex-info (str "nothing is called '" asked "'" (when (seq near) (str ", but " (str/join ", " near)))) {:exit 1 :kind :unknown-name :name asked}))))
 
+(defn require-question!
+  "Refuses a question by a name that is not there, or with other inputs than it takes."
+  [question inputs]
+  (when (keyword? question)
+    (let [{:keys [in]} (or (questions question)
+                           (throw (ex-info (str "unknown question '" (name question) "', there are "
+                                                (str/join ", " (map name (sort (keys questions)))))
+                                           {:exit 129 :kind :usage})))]
+      (when (not= (count in) (count (if (or (nil? inputs) (sequential? inputs)) inputs [inputs])))
+        (throw (ex-info (str "the question '" (name question) "' takes " (str/join ", " (map name in))) {:exit 129 :kind :usage}))))))
+
 (defn answers
   "To one of `lesart.clojure.checks/questions` by its name, or to a query of one's
   own with `:in $ %` and names for the `inputs`."
   [program question inputs]
+  (require-question! question inputs)
   (if (keyword? question)
-    (let [{:keys [in] :as known} (or (questions question)
-                                     (throw (ex-info (str "unknown question '" (name question) "', there are "
-                                                          (str/join ", " (map name (sort (keys questions)))))
-                                                     {:exit 129 :kind :usage})))
+    (let [{:keys [in] :as known} (questions question)
           parameters (zipmap in (map str inputs))]
-      (when (not= (count in) (count inputs))
-        (throw (ex-info (str "the question '" (name question) "' takes " (str/join ", " (map name in))) {:exit 129 :kind :usage})))
       (when (and (:name parameters) (empty? (q '[:find ?e :in $ ?n :where [?e :name ?n]] program (:name parameters))))
         (unknown-name! program (:name parameters)))
       (vec (checks/ask q program known parameters)))

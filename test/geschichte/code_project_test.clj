@@ -238,6 +238,20 @@
           (is (= [[:slurp 3]] (map (juxt :check :line) (filter (comp #{:slurp} :check) (project/check project)))))
           (is (= [] (project/check project "HEAD")) "are run on both versions")
           (is (contains? (project/checks project) :slurp)))
+        (testing "what a change adds"
+          (write! root {"lesart.edn" "" "src/c.clj" "(ns c)\n(defn- away [q] q)\n(defn store [{:keys [params]}] (away (:p params)) (slurp (:p params)))"})
+          (commit! root "Two")
+          (write! root {"src/c.clj" "(ns c (:require [clojure.java.io :as io]))\n(defn- away [q] (io/delete-file q))\n(defn store [{:keys [params]}] (away (:p params)) (slurp (:p params)))"})
+          (is (= [:path-from-outside] (map :check (project/check project "HEAD"))) "also where the same text did harm before")
+          (.delete (io/file root "src/c.clj"))
+          (write! root {"src/c.cljc" "(ns c)\n\n(defn- away [q] q)\n(defn store [{:keys [params]}] (away (:p params)) (slurp (:p params)))"})
+          (is (= [] (project/check project "HEAD")) "a file can move")
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"name the revision" (project/check project nil {:merge-base? true}))))
+        (testing "what is not read"
+          (write! root {"src/d.clj" "(ns d)\n(defn f [] (slurp 1))\n)"})
+          (is (= [["src/d.clj" 3]] (map (juxt :path :line) (:unread (meta (project/check project)))) (map (juxt :path :line) (:unread (meta (project/ask project :callers "d/f"))))))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"is no Clojure file" (project/facts project "lesart.edn")))
+          (.delete (io/file root "src/d.clj")))
         (testing "that cannot be run"
           (doseq [[query message] {'[:find ?code :in $ % :where [?code :line _]] #"lesart.edn: the check :own reports its example of what it :passes"
                                    '[:find ?code :in $ % :where [?code :line 7]] #"lesart.edn: the check :own finds nothing in its example of what it :reports"
@@ -269,4 +283,10 @@
         (is (= "Text from a request gets into an SQL statement. Give it as a parameter." (get-in (meta found) [:checks :sql-from-outside :about]))))
       (write! root {"lesart.edn" "{:without [:weak-hash]}"})
       (is (= [:sql-from-outside] (map :check (project/check project nil {:python? true}))))
-      (is (= [] (project/check project)) "which is about Clojure"))))
+      (is (= [] (project/check project)) "which is about Clojure")
+      (is (= [false true] (map #(contains? (project/checks project {:python? true}) %) [:weak-hash :sql-from-outside])))
+      (testing "where packages begin can change"
+        (is (= ["shop.pages.page"] (map :code (project/ask project :callers "shop.store.find" {:python? true}))))
+        (.delete (io/file root "back/pyproject.toml"))
+        (is (= ["back.shop.pages.page"] (map :code (project/ask project :callers "back.shop.store.find" {:python? true})))
+            "the imports are found next to the file")))))

@@ -82,13 +82,15 @@ $ curl -H "Authorization: Bearer $TOKEN" \
     'http://127.0.0.1:8080/ada/datahike/-/affected?from=main&to=my-feature&tests=true'
 ```
 
-`check` and `ask` are experimental, read all Clojure code of a commit when they are first asked about
-it, and keep the last two. The settings in `lesart.edn` count, but a repository's own
-checks do not run on the server, as they can take any time.
+`check` and `ask` are experimental. They read all Clojure code of a commit when they are
+first asked about it, one question at a time, which can take a minute. Until then the
+answer is 503 as well; ask again. They return `findings` and `rows`, with `unread` for places
+that could not be read, and `light` if values were not followed everywhere, as the program
+is too much for that. If it is too much for the server altogether, the answer is 422. The
+settings in `lesart.edn` count, but a repository's own checks do not run on the server.
 
-A revision is an object ID or the name of a branch or tag. The five from `definitions` to `history`, whose `ref`
-or `to` is a branch or tag, use the
-index of [`geschichte.code`](code-search.md), for Clojure and what lesart reads:
+A revision is an object ID or the name of a branch or tag. The five from `definitions` to
+`history`, whose `ref` or `to` is a branch or tag, use the index of [`geschichte.code`](code-search.md), for Clojure and what lesart reads:
 Python, TypeScript, Go, Java, Rust, Office documents and Markdown, and PDF files
 if `org.apache.pdfbox/pdfbox` is there, too (the `:pdf` alias). The current branch is indexed after
 each push, another one when it is first asked about. Until a new repository is
