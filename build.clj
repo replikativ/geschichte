@@ -74,6 +74,11 @@
         result (b/process
                 {:command-args
                  ["native-image" "--initialize-at-build-time" "--no-fallback"
+                  ;; Not -O1 or -O2, although they run a third faster: with
+                  ;; GraalVM 25.0.2 a program crashes if there is a collection
+                  ;; while a new array of more than 64 KB gets filled with
+                  ;; objects, as the memory of a parser is. 25.6.5.1 has no such
+                  ;; mistake, but there is none for Macs with Intel processors.
                   "-Os" "-H:+UnlockExperimentalVMOptions"
                   "-H:BuildOutputJSONFile=target/native-build.json"
                   "-R:MaxHeapSize=3221225472"

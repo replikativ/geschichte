@@ -87,12 +87,27 @@
         (is (= "a.cljc:4: (def y [x ::k]) ; never used\na.cljc:5: #?(:clj ; a/z ; never used\n" (:stdout (code "unused" "--all" "--since"))))
         (is (= {:exit 1 :stderr "" :stdout ""} (code "changed" "HEAD")))
         (doseq [arguments [["uses"] ["impact" "--all" "a/x"] ["unused" "a/x"] ["changed" "--all"] ["uses" "a/x" "--" "a"] ["other" "a/x"]]]
-          (is (= 129 (:exit (apply code arguments))) arguments)))
+          (is (= 129 (:exit (apply code arguments))) arguments))
+        (testing "checks and questions"
+          (is (= {:exit 0 :stderr "" :stdout ""} (code "check")))
+          (is (re-find #"(?m)^unused-private\n    A private definition that nothing uses\.$" (:stdout (code "check" "--list"))))
+          (is (re-find #"(?m)^weak-hash\n" (:stdout (code "check" "--list" "--python"))))
+          (is (= ["affected NAME" "callees NAME" "callers NAME"] (re-seq #"(?m)^\w+ NAME" (:stdout (code "ask" "--python")))))
+          (is (re-find #"(?m)^key-reads KEY\n    Where a key" (:stdout (code "ask"))))
+          (is (= {:exit 0 :stderr "" :stdout "name a/x ; uses-count 1\n"}
+                 (update (code "ask" "[:find ?name ?uses-count :in $ % ?name :where [?c :name ?name] [(+ 0 1) ?uses-count]]" "\"a/x\"") :stdout str)))
+          (is (str/includes? (:stdout (code "facts" "a.cljc")) "[\"a/y\" :uses \"a/x\"]"))
+          (is (str/includes? (:stderr (code "ask" "callers" "a/none")) "nothing is called 'a/none'"))
+          (doseq [arguments [["check" "a" "b"] ["check" "--all"] ["check" "--merge-base"] ["check" "--list" "HEAD"] ["ask" "who" "a/x"] ["ask" "callers"] ["facts"]]]
+            (is (= 129 (:exit (apply code arguments))) arguments))))
       (let [conn (d/connect config)]
         (repo/write! conn "bad.clj" (.getBytes "(ns bad)\n(def x" "UTF-8"))
         (repo/stage-all! conn)
         (repo/commit! conn {:message "Add bad" :author "Ada <ada@example.org>"})
         (d/release conn))
+      (let [{:keys [exit stdout stderr]} (cli/run ["--repo" (.getPath config-file) "code" "ask" "callers" "a/x"])]
+        (is (= [1 ""] [exit stdout]))
+        (is (= "warning: bad.clj:2 is not read: Unclosed bracket\n" stderr)))
       (is (re-matches #"warning: bad\.clj is not read completely: .+\n"
                       (:stderr (cli/run ["--repo" (.getPath config-file) "code" "uses" "a/x"])))
           "an answer says what it leaves out")
@@ -100,6 +115,13 @@
         (is (= "A bad.clj:1: bad\n" (changed "HEAD~1") (changed "HEAD~1..HEAD" "bad.clj") (changed "HEAD~1" ".")))
         (is (= "" (changed "HEAD~1" "bad") (changed "HEAD~1" "a.cljc")))
         (is (= "D bad.clj: bad\n" (changed "HEAD..HEAD~1"))))
+      (let [conn (d/connect config)]
+        (repo/write! conn "b.clj" (.getBytes "(ns b (:require [a :as other]))\n(defn- lone [{:keys [params]}]\n  (slurp (str other/y\n    (:file params))))" "UTF-8"))
+        (repo/stage-all! conn)
+        (repo/commit! conn {:message "Add b" :author "Ada <ada@example.org>"})
+        (d/release conn))
+      (is (re-matches #"(?s)path-from-outside: Text .+\n  b.clj:3: b/lone\n    :params from b.clj:2: b/lone\n(    to b.clj:\d: b/lone\n)*\nunused-private: A .+\n  b.clj:2: b/lone\n"
+                      (:stdout (cli/run ["--repo" (.getPath config-file) "code" "check" "HEAD~1"]))))
       (finally
         (when (d/database-exists? config) (d/delete-database config))))))
 

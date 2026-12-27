@@ -4,6 +4,7 @@
   (:gen-class)
   (:require [geschichte.cli :as cli]
             [geschichte.code.lesart]
+            [geschichte.code.python]
             [lesart.markdown]))
 
 (defn -main [& arguments]

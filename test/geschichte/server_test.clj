@@ -208,6 +208,36 @@
            (with-redefs [code/changed (fn [& args] @six (apply changed args))]
              (is (= [["adds" 0]] (keep (fn [{:keys [name distance]}] (when name [name distance]))
                                        (:rows (ask* "affected" "to" "feature" "tests" "true"))))))))
+       (testing "what the code does"
+         (let [write #(commit! work {"src/app/web.clj" (str "(ns app.web (:require [app.total :as t]))\n(defn show [{:keys [params]}] " % ")\n")} "web")]
+           (write "(t/total)")
+           (git work "push" "-q" (url "ada" "/ada/app") "feature:refs/heads/safe")
+           (let [unsafe (write "(slurp (:name params))")]
+             (commit! work {"lesart.edn" "{:checks {:any {:about \"All\" :query [:find ?code :in $ % :where [?code :line _]] :reports \"(ns a) (def x 1)\" :passes \"(ns a)\"}} :without [:unused-private]}"} "own checks")
+             (git work "push" "-q" (url "ada" "/ada/app") "feature")
+             (let [{:keys [findings checks]} (ask* "check" "from" "safe" "to" "feature")]
+               (is (= [["path-from-outside" "src/app/web.clj" 2]] (map (juxt :check :path :line) findings)) "and not the check of the repository")
+               (is (str/includes? (:path-from-outside checks) "names a file")))
+             (is (= [] (:findings (ask* "check" "to" "safe"))))
+             (is (= [] (:findings (ask* "check" "from" unsafe "to" "feature")))))
+           (is (= ["app.total/total" "app.web/show"]
+                  (filter #{"app.total/total" "app.web/show"} (map :code (:rows (ask* "ask" "question" "affected" "name" "app.core/sum" "rev" "safe")))))))
+         (testing "with what is missing, and settings that are wrong"
+           (let [push (fn [files] (let [oid (commit! work files "more")] (git work "push" "-q" (url "ada" "/ada/app") "feature") oid))]
+             (push {"src/app/bad.clj" "(ns app.bad)\n(def x 1))" "lesart.edn" ""})
+             (is (= [["src/app/bad.clj" 2]] (map (juxt :path :line) (:unread (ask* "check" "to" "feature")))))
+             (is (= [false 1] ((juxt :light (comp count :unread)) (ask* "ask" "question" "callers" "name" "app.bad/x" "rev" "feature"))))
+             (push {"lesart.edn" "{:library 1}"})
+             (is (= [400 "lesart.edn: :library is a map of names, as \"my.db/run\", and what they do, see lesart.clojure.library"] (ask* "check" "to" "feature")))
+             (push {"lesart.edn" "{:parameters {:forbidden-dependency {:layers 5}}}"})
+             (is (= 400 (first (ask* "check" "to" "feature"))))
+             (with-redefs [queries/longest-ms -1]
+               (push {"lesart.edn" "{}"})
+               (is (= [422 "This program is too much for the server. Try `ges code` on your machine."] (ask* "check" "to" "feature"))))
+             (is (= 422 (first (ask* "check" "to" "feature"))) "which is not tried again")
+             (push (into {"lesart.edn" ""} (map (fn [i] [(str "src/large" i ".clj") (str "(ns large" i ")" (apply str (repeat 1000000 " ")))])) (range 17)))
+             (is (= [422 "This program is too much for the server: there are more than 16000000 characters of code. Try `ges code` on your machine."]
+                    (ask* "check" "to" "feature"))))))
        (testing "what cannot be answered"
          (are [expected actual] (= expected actual)
            [404 "Unknown question: nonsense"] (ask* "nonsense")
@@ -218,11 +248,29 @@
            [404 "Unknown ref: nowhere"] (ask* "uses" "name" "x" "ref" "nowhere")
            [400 "The parameter 'name' is missing"] (ask* "uses")
            [404 "Unknown ref: nowhere"] (ask* "affected" "to" "nowhere")
+           [404 "nothing is called 'nothing'"] (ask* "ask" "question" "callers" "name" "nothing")
+           [400 "The parameter 'question' is one of affected, callees, callers, comes-from, does, ends-up, key-reads, key-writes"] (ask* "ask" "name" "x")
            [404 "Unknown revision: nowhere"] (ask* "affected" "from" "nowhere")))
        (testing "in EDN"
          (let [{:keys [type body]} (ask server "bob" "/ada/app/-/uses?name=app.core/add" "application/edn")]
            (is (= "application/edn; charset=utf-8" type))
            (is (= :defn (:kind (first (edn/read-string body)))))))))))
+
+(deftest questions-about-code-do-not-hold-the-index
+  (let [indexer (assoc (queries/indexer) :patience-ms 50)
+        started (promise) go (promise) runs (atom 0)
+        ask (fn [key f] (try (@#'queries/worked-out! indexer (constantly {}) key f) (catch clojure.lang.ExceptionInfo e (:status (ex-data e)))))]
+    (try
+      (is (= 503 (ask :slow #(do (swap! runs inc) (deliver started true) @go :done))) "it takes too long to wait for it")
+      @started
+      (is (= 503 (ask :slow #(swap! runs inc))))
+      (is (= (repeat 20 503) (doall (for [i (range 20)] (ask i (constantly i))))))
+      (is (= 16 (.size (.getQueue ^java.util.concurrent.ThreadPoolExecutor (:questions indexer)))) "nor do others pile up")
+      (is (= 1 (.get ^java.util.concurrent.Future (.submit ^java.util.concurrent.ExecutorService (:threads indexer) ^Callable (constantly 1)) 5 java.util.concurrent.TimeUnit/SECONDS)))
+      (deliver go true)
+      (is (= :done (loop [n 0] (let [found (ask :slow #(swap! runs inc))] (if (and (= 503 found) (< n 100)) (recur (inc n)) found)))))
+      (is (= 1 @runs) "the answer is kept")
+      (finally (deliver go true) (queries/close! indexer)))))
 
 (deftest a-slow-index-does-not-hold-the-client
   (let [slow (promise)

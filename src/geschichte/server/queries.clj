@@ -6,6 +6,8 @@
   (:require [clojure.string :as str]
             [geschichte.code :as code]
             [geschichte.code.available :as available]
+            [geschichte.code.checks :as checks]
+            [geschichte.code.project :as project]
             [geschichte.diff :as diff]
             [geschichte.git.ls-refs :as ls-refs]
             [geschichte.git.object :as object]
@@ -13,8 +15,8 @@
             [geschichte.git.store :as store]
             [geschichte.repo :as repo])
   (:import [java.util Date HashSet PriorityQueue]
-           [java.util.concurrent ExecutorService Executors ThreadFactory TimeUnit TimeoutException
-            ExecutionException Future FutureTask]))
+           [java.util.concurrent ArrayBlockingQueue ExecutionException ExecutorService Executors Future
+            FutureTask RejectedExecutionException ThreadFactory ThreadPoolExecutor TimeUnit TimeoutException]))
 
 (defn- refuse! [status message]
   (throw (ex-info message {:type ::refused :status status})))
@@ -149,21 +151,32 @@
   [conn ref object-store]
   (available/readers conn {:ref ref :object-store object-store}))
 
+(defn- daemons ^ThreadFactory [name]
+  (reify ThreadFactory
+    (newThread [_ task] (doto (Thread. task ^String name) (.setDaemon true)))))
+
 (defn indexer
   "What keeps the indexes of many repositories up to date in the background, two
   refs at a time. Close it with `close!`."
   []
-  {:running (atom {}) ; [conn ref] -> FutureTask
+  {:running (atom {}) ; [conn ref] -> FutureTask, and what is worked out
+   :answers (atom []) ; the last of these, `[key answer]`
+   :stopped? (atom false)
+   ;; These take long, so there is one at a time, beside the index.
+   :questions (ThreadPoolExecutor. 1 1 0 TimeUnit/SECONDS (ArrayBlockingQueue. 16) (daemons "geschichte-questions"))
    :current (atom {}) ; [conn ref] -> the commit that is indexed
-   :threads (Executors/newFixedThreadPool
-             2 (reify ThreadFactory
-                 (newThread [_ task] (doto (Thread. task "geschichte-index") (.setDaemon true)))))})
+   :programs (project/shared)
+   :threads (Executors/newFixedThreadPool 2 (daemons "geschichte-index"))})
 
 (defn close!
   "Stop indexing and wait for what is being written. An index that is not done
   continues where it stopped, next time. Repositories can be closed after this."
-  [{:keys [^ExecutorService threads]}]
+  [{:keys [stopped? ^ExecutorService threads ^ExecutorService questions]}]
+  (reset! stopped? true)
+  (.shutdownNow questions)
   (.shutdownNow threads)
+  ;; It reads the repositories as well, but has nothing to finish.
+  (.awaitTermination questions 60 TimeUnit/SECONDS)
   (when-not (.awaitTermination threads 60 TimeUnit/SECONDS)
     (throw (ex-info "The index is still being written" {:type ::still-indexing}))))
 
@@ -218,6 +231,85 @@
     {:from base :to tip :unknown (:unknown (meta rows))
      :rows (if (= "true" tests) (filterv (comp code/test-file? :path) rows) rows)}))
 
+(def ^:private longest-ms
+  "How long a server works on one question about what code does."
+  (* 5 60 1000))
+
+(defn- limits
+  "For a question from somebody else, about code that can be made to take any time."
+  [stopped?]
+  (let [end (+ (System/currentTimeMillis) (long longest-ms))]
+    {:cancel (reify clojure.lang.IDeref (deref [_] (or @stopped? (< end (System/currentTimeMillis)))))
+     :most 60000000 :most-facts 5000000 :most-bytes 16000000}))
+
+(defn- outcome
+  "What `f` returns as `{:answer}`, or as `{:refused [status message]}` why there is none."
+  [stopped? f]
+  (try {:answer (binding [checks/*limits* (limits stopped?)] (f))}
+       (catch Exception e
+         (let [{:keys [kind] :datahike/keys [canceled]} (ex-data e)]
+           (cond
+             (= :settings kind) {:refused [400 (ex-message e)]}
+             (= :unknown-name kind) {:refused [404 (ex-message e)]}
+             (or canceled (= :too-much kind))
+             {:refused [422 (str "This program is too much for the server" (when-not canceled (str ": " (ex-message e))) ". Try `ges code` on your machine.")]}
+             :else (throw e))))))
+
+(defn- worked-out!
+  "What `f` returns, once for all that ask with the same `key`: that has the commits it
+  is about, so the answer stays the same. A client does not wait for longer than in
+  `indexed!`, and gets it when it asks again."
+  [{:keys [running answers stopped? patience-ms ^ExecutorService questions]} readers key f]
+  (when-not readers (refuse! 404 "The code in this repository is not indexed"))
+  (let [known (fn [] (some (fn [[k found]] (when (= key k) found)) @answers))
+        task (FutureTask. (fn [] (try (or (known) ; just now
+                                          (let [found (outcome stopped? f)]
+                                            (when-not @stopped? (swap! answers #(vec (take 50 (cons [key found] %)))))
+                                            found))
+                                      (finally (swap! running dissoc key)))))
+        wait! (fn [^Future started]
+                (when (identical? task started)
+                  (try (.execute questions task)
+                       (catch RejectedExecutionException _
+                         (swap! running dissoc key)
+                         (refuse! 503 (if @stopped? "The server is about to stop." "There are too many questions already. Try again in a while.")))))
+                (try (.get started (or patience-ms 20000) TimeUnit/MILLISECONDS)
+                     (catch TimeoutException _ (refuse! 503 "The code is being read. Try again in a while."))
+                     (catch ExecutionException error (throw (ex-cause error)))))
+        {:keys [answer refused]} (or (known) (wait! (get (swap! running #(if (% key) % (assoc % key task))) key)))]
+    (if refused (refuse! (first refused) (second refused)) answer)))
+
+(defn- how-read
+  "What to know about these answers."
+  [found]
+  (when-let [{:keys [light? unread]} (meta found)] {:light light? :unread (vec (take 100 unread))}))
+
+(defn- check
+  "What the checks find in a commit, with `from` only what is new since they parted."
+  [object-store {:keys [programs] :as indexer} readers {:strs [from to tests]}]
+  (let [to (commit-of object-store to)
+        from (when from
+               (let [from (commit-of object-store from)]
+                 (or (reachable/merge-base object-store from to) (refuse! 400 (str "Nothing in common with " from)))))
+        tests? (= "true" tests)]
+    (worked-out! indexer readers [::check from to tests?]
+                 (fn []
+                   (let [{:keys [project settings]} (project/of-commit object-store programs to {:tests? tests?})
+                         found (project/check-versions project settings (or from :none) to {:tests? tests?})]
+                     (merge (how-read found)
+                            {:from from :to to :findings found
+                             :checks (update-vals (select-keys (:checks settings) (map :check found)) :about)}))))))
+
+(defn- ask [object-store {:keys [programs] :as indexer} readers question name rev]
+  (when-not (checks/questions (keyword question))
+    (refuse! 400 (str "The parameter 'question' is one of " (str/join ", " (sort (map clojure.core/name (keys checks/questions)))))))
+  (let [commit (commit-of object-store rev)]
+    (worked-out! indexer readers [::ask commit question name]
+                 (fn []
+                   (let [{:keys [project settings]} (project/of-commit object-store programs commit nil)
+                         rows (project/ask-version project settings commit (keyword question) [name])]
+                     (merge (how-read rows) {:rows rows}))))))
+
 (defn- number [text default maximum]
   (min maximum (or (some-> text parse-long (max 0)) default)))
 
@@ -238,6 +330,13 @@
                                   it left `from` may affect, or those since the first
                                   parent of `to`. Only tests for \"true\"
     history     name ref          the commits that changed its definition
+    check       from to tests     what the checks of `geschichte.code.checks` find in the
+                                  Clojure code at `to`, as `:findings`, or only what
+                                  is new since it left `from`. `:light` and `:unread` tell
+                                  what can be missing, see `geschichte.code.project/check`
+    ask         question name rev the answers to one of its questions, as
+                                  \"affected\", or \"key-reads\" with a key as `name`, in
+                                  `:rows`, also with `:light` and `:unread`
 
   Forms have their first line as `:summary`, or all of the `:text` when that is
   \"true\", and in `definitions`. `impact` and `affected` return them as `:rows`, and
@@ -272,4 +371,6 @@
       "affected" (affected object-store indexer readers parameters opts)
       "history" (let [name (asked) ref (indexed! indexer object-store readers ref)]
                   (vec (code/history @conn name {:ref ref :readers (readers-of ref)})))
+      "check" (check object-store indexer readers parameters)
+      "ask" (do (asked) (ask object-store indexer readers (get parameters "question") name rev))
       (refuse! 404 (str "Unknown question: " what)))))
