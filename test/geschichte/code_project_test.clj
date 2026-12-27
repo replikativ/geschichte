@@ -6,6 +6,7 @@
             [datahike.api :as d]
             [geschichte.bytes :as bytes]
             [geschichte.cli :as cli]
+            [geschichte.code.checks :as checks]
             [geschichte.code.project :as project]
             [geschichte.repo :as repo]))
 
@@ -229,6 +230,14 @@
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no history" (project/history project "a/f"))))
     (with-open [project (project/of-files {:files #(ids @now) :read #((read-in @now) %)})]
       (is (= [1 2] [(count (project/ask project :callers "a/f")) (count (project/check project))]) "without anything to compare with"))))
+
+(deftest questions-of-somebody-else
+  (let [program (checks/program (checks/settings nil nil) [["a.clj" (str "(ns a)\n" (apply str (for [n (range 40)] (str "(defn f" n " [x] x)\n"))))]] nil)
+        all-pairs '[:find ?a ?b :where [?x :name ?a] [?y :name ?b] [(not= ?a ?b)]]]
+    (is (< 1000 (count (checks/q all-pairs program))))
+    (binding [checks/*limits* {:most 1000}]
+      (is (= :too-much (try (checks/q all-pairs program) (catch clojure.lang.ExceptionInfo e (:kind (ex-data e)))))
+          "and not all memory of a server"))))
 
 (deftest what-the-code-does
   (doseq [[kind init! commit!] kinds

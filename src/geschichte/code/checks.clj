@@ -30,17 +30,27 @@
   find, `:most-facts` in the code, and `:most-bytes` of it."
   nil)
 
-(defn q
-  "`datahike.api/q` for queries that come with a project."
-  [query & arguments]
+(defn too-much! [message & [cause]]
+  (throw (ex-info message {:exit 128 :kind :too-much} cause)))
+
+(defn- run [query arguments]
   (binding [resolve/*symbol-resolver* resolve/safe-symbol-resolver]
     (d/q (cond-> {:query query :args (vec arguments)}
            (:cancel *limits*) (assoc :cancel (:cancel *limits*))))))
 
+(defn q
+  "`datahike.api/q` for queries that come with a project."
+  [query & arguments]
+  (if-let [most (:most *limits*)]
+    (try (binding [resource/*max-intermediate-slots* most] (run query arguments))
+         (catch Exception e
+           (if (resource/limit-exceeded? e) (too-much! "there is too much to work out for this question" e) (throw e))))
+    (run query arguments)))
+
 (defn- bounded
   "As `q`, or nil if there is more to work out than `limit`."
   [limit & arguments]
-  (try (binding [resource/*max-intermediate-slots* (min limit (:most *limits* limit))] (apply q arguments))
+  (try (binding [resource/*max-intermediate-slots* (min limit (:most *limits* limit))] (run (first arguments) (rest arguments)))
        (catch Exception e (when-not (resource/limit-exceeded? e) (throw e)))))
 
 (def ^:private config {:schema-flexibility :read :keep-history? false})
@@ -60,9 +70,6 @@
   (try (checks/project text others)
        (catch Exception e
          (throw (ex-info (str settings-file ": " (ex-message e)) (merge (ex-data e) {:exit 128 :kind :settings}) e)))))
-
-(defn too-much! [message & [cause]]
-  (throw (ex-info message {:exit 128 :kind :too-much} cause)))
 
 (defn program
   "The database for `files`, `[path text]` for each. `unread` are others that count but
