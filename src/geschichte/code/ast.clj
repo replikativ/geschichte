@@ -18,7 +18,7 @@
   resolution passes run — structural analysis needs none."
   (:require [clojure.tools.analyzer.jvm :as ana]
             [clojure.tools.analyzer.ast :as ast]
-            [geschichte.code.read :as read]
+            [lesart.clojure :as read]
             [datahike.api :as d]))
 
 (def ^:private sandbox

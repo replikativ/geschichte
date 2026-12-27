@@ -128,10 +128,11 @@
     :summary "Print logical Geschichte refs as EDN."}
    {:path ["repo" "log"] :category :native :synopsis "repo log"
     :summary "Print reachable commit metadata as EDN."}
-   {:path ["code"] :category :native :synopsis "code (uses|definitions|history|impact|affected|changed|unused|unresolved) ..."
+   {:path ["code"] :category :native :synopsis "code (uses|definitions|history|impact|affected|changed|unused|unresolved|check|ask|facts) ..."
     :summary "Find code and documents by the names they define and refer to."
     :children [["code" "uses"] ["code" "definitions"] ["code" "history"]
-               ["code" "impact"] ["code" "affected"] ["code" "changed"] ["code" "unused"] ["code" "unresolved"]]}
+               ["code" "impact"] ["code" "affected"] ["code" "changed"] ["code" "unused"] ["code" "unresolved"]
+               ["code" "check"] ["code" "ask"] ["code" "facts"]]}
    {:path ["code" "uses"] :category :native :synopsis "code uses NAME"
     :summary "List what refers to a name, like ns/var, :qualified/keyword, app.model.Task.run or docs/plan.md."}
    {:path ["code" "definitions"] :category :native :synopsis "code definitions NAME"
@@ -148,6 +149,12 @@
     :summary "List private Clojure definitions that nothing uses; with --all, public ones too; with --since, also since which commit."}
    {:path ["code" "unresolved"] :category :native :synopsis "code unresolved"
     :summary "List what uses names of Clojure namespaces that nothing defines, which impact and affected can't follow."}
+   {:path ["code" "check"] :category :native :synopsis "code check [--list] [--tests] [--merge-base] [--python] [REV]"
+    :summary "Look for mistakes in Clojure code by following its values, with a revision only for those that are new since then. Checks of your own go into lesart.edn."}
+   {:path ["code" "ask"] :category :native :synopsis "code ask [[--tests] [--python] QUESTION NAME | QUERY [INPUT...]]"
+    :summary "Answer a question about what Clojure code does, or a Datalog query. Without arguments, list the questions."}
+   {:path ["code" "facts"] :category :native :synopsis "code facts PATH"
+    :summary "List what is known of a Clojure file, for writing checks and queries."}
    {:path ["workspace"] :category :native :synopsis "workspace (list|publish|advance)"
     :summary "Inspect and coordinate isolated physical workspaces."
     :children [["workspace" "list"] ["workspace" "publish"]
@@ -538,28 +545,94 @@
        "   or: ges code affected [--tests] [--merge-base] [REV]\n"
        "   or: ges code changed [--merge-base] [REV[..REV]] [--] [PATH...]\n"
        "   or: ges code unused [--all] [--since]\n"
-       "   or: ges code unresolved"))
+       "   or: ges code unresolved\n"
+       "   or: ges code check [--list] [--tests] [--merge-base] [--python] [REV]\n"
+       "   or: ges code ask [[--tests] [--python] QUESTION NAME | QUERY [INPUT...]]\n"
+       "   or: ges code facts PATH"))
 
 (defn- code-arguments
   "The arguments of `ges code` as `{:target :flags :paths}`, nil if they are wrong."
   [action arguments]
   (let [flags ({"impact" #{"--tests"} "affected" #{"--tests" "--merge-base"}
+                "check" #{"--list" "--tests" "--merge-base" "--python"} "ask" #{"--tests" "--python"}
                 "changed" #{"--merge-base"} "unused" #{"--all" "--since"}} action)
         [given names] (split-with #(and (str/starts-with? % "--") (not= "--" %)) arguments)
         [[target & more :as names] [_ & paths]] (split-with #(not= "--" %) names)]
     (when (and (every? (or flags #{}) given)
                (or (nil? paths) (= "changed" action))
                (case action
-                 ("uses" "definitions" "history" "impact") (and target (nil? more))
-                 "affected" (nil? more)
+                 ("uses" "definitions" "history" "impact" "facts") (and target (nil? more))
+                 ("affected" "check") (nil? more)
+                 "ask" true
                  ("unused" "unresolved") (empty? names)
                  "changed" true
                  false))
       {:target target :flags (set given) :paths (concat more paths)})))
 
-(defn- run-code [project [action & arguments]]
+(defn- unread-warnings
+  "What is in these files may be missing from the answer."
+  [unreadable]
+  (concat (for [[path reason] (take 5 (sort-by key unreadable))]
+            (str "warning: " path " is not read completely: " (first (str/split-lines (str reason))) "\n"))
+          (when (< 5 (count unreadable))
+            [(str "warning: nor are " (- (count unreadable) 5) " other files\n")])))
+
+(defn- light-warning [answer]
+  (when (:light? (meta answer))
+    ["warning: values are not followed in maps and lists from one function to another, as too much can be anywhere in this program\n"]))
+
+(defn- at-place [{:keys [path line code]}]
+  (str path (when line (str ":" line)) (when code (str ": " code))))
+
+(defn- list-of
+  "Checks or questions with what they are about."
+  [named]
+  (apply str (for [[k {:keys [about in]}] (sort-by key named)]
+               (str (name k) (when (seq in) (str " " (str/join " " (map #(str/upper-case (name %)) in)))) "\n    " about "\n"))))
+
+(defn- run-check [project {:keys [target flags]}]
+  (if (flags "--list")
+    {:stdout (list-of (project/checks project)) :exit 0}
+    (let [found (project/check project target {:tests? (contains? flags "--tests") :merge-base? (contains? flags "--merge-base")
+                                               :python? (contains? flags "--python")})
+          {:keys [checks]} (meta found)]
+      {:stdout (str/join "\n"
+                         (for [[check found] (sort-by key (group-by :check found))]
+                           (str (name check) ": " (:about (checks check)) "\n"
+                                (apply str
+                                       (for [{:keys [from way then] :as finding} found]
+                                         (str "  " (at-place finding)
+                                              (apply str (for [[k v] (sort (dissoc finding :check :path :line :code :at :from :way :then))] (str " ; " (name k) " " v)))
+                                              (when-let [at (:at finding)] (when (not= (select-keys finding [:path :line]) at) (str " ; at " (at-place at))))
+                                              "\n"
+                                              (when from (str "    " (:key from) " from " (at-place from) "\n"))
+                                              ;; Both ends are there already.
+                                              (apply str (for [step (butlast (rest way))] (str "    to " (at-place step) "\n")))
+                                              (when (seq then) (str "    and then " (count then) " more\n"))))))))
+       :warnings (light-warning found)
+       ;; As a test that fails.
+       :exit (if (seq found) 1 0)})))
+
+(defn- run-ask [project {:keys [flags target paths]}]
+  (if (nil? target)
+    {:stdout (list-of project/questions) :exit 0}
+    (let [query? (str/starts-with? target "[")
+          python? (contains? flags "--python")
+          rows (if (and python? (or query? (not= 1 (count paths))))
+                 (throw (ex-info code-usage {:exit 129 :kind :usage}))
+                 (project/ask project (if query? (edn/read-string target) (keyword target))
+                              (if query? (mapv edn/read-string paths) paths)
+                              {:python? python? :tests? (contains? flags "--tests")}))]
+      {:stdout (apply str (for [{:keys [path] :as row} rows
+                                :let [more (for [[k v] (sort (dissoc row :path :line :code :at))] (str (name k) " " v))
+                                      more (cond-> more (:at row) (concat [(str "at " (at-place (:at row)))]))]]
+                            (str (str/join " ; " (cond->> more (or path (:code row)) (cons (at-place row)))) "\n")))
+       :warnings (light-warning rows)
+       :exit (if (seq rows) 0 1)})))
+
+(defn- run-names [project [action & arguments]]
   (let [{:keys [target flags paths]}
-        (or (code-arguments action arguments) (throw (ex-info code-usage {:exit 129 :kind :usage})))
+        (code-arguments action arguments)
         {:keys [unreadable] :as current} (project/refresh! project)
         ;; The files are looked at once.
         options #(merge (select-keys current [:ref :read]) {:brief? true} %)
@@ -611,16 +684,22 @@
                                    (project/definitions project target (options {})))
                 "history" (map change (project/history project target)))]
     {:stdout (apply str (map #(str % "\n") lines))
-     ;; What is in these may be missing from the answer.
-     :stderr (apply str (concat (for [[path reason] (take 5 (sort-by key unreadable))]
-                                  (str "warning: " path " is not read completely: " (first-line reason) "\n"))
-                                (when (< 5 (count unreadable))
-                                  [(str "warning: nor are " (- (count unreadable) 5) " other files\n")])
+     :stderr (apply str (concat (unread-warnings unreadable)
                                 (when (seq unknown)
                                   [(str "warning: what uses " (str/join ", " (take 3 unknown))
                                         (when (< 3 (count unknown)) (str " and " (- (count unknown) 3) " other names"))
                                         " may be missing, as nothing seems to define " (if (next unknown) "them" "it") ": see ges code unresolved\n")])))
      :exit (if (seq lines) 0 1)}))
+
+(defn- run-code [project [action & arguments]]
+  (let [{:keys [target] :as given} (or (code-arguments action arguments) (throw (ex-info code-usage {:exit 129 :kind :usage})))]
+    (case action
+      ("check" "ask") (let [{:keys [unreadable]} (project/refresh! project)
+                            {:keys [warnings] :as answer} (if (= "ask" action) (run-ask project given) (run-check project given))]
+                        (assoc (dissoc answer :warnings)
+                               :stderr (apply str (concat (unread-warnings unreadable) warnings))))
+      "facts" {:stdout (apply str (map #(str (pr-str %) "\n") (project/facts project target))) :stderr "" :exit 0}
+      (run-names project (cons action arguments)))))
 
 (defn- query-inputs
   "What a query gets for its `:in` after `$`: the `inputs`, and for `%` the rules

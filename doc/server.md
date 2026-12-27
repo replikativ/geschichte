@@ -63,6 +63,8 @@ Below `/-/` of a repository are answers in JSON, or in EDN with
 | `impact` | `name`, `ref`, `text` | what refers to it, what refers to that, and so on |
 | `affected` | `from`, `to`, `tests`, `text` | what the changes on a branch may affect: those since `to` left `from`, or in its last commit |
 | `history` | `name`, `ref` | the commits that changed its definition |
+| `check` | `from`, `to`, `tests` | what the [checks](code-search.md#mistakes-and-what-code-does) find in the Clojure code at `to`, or only what is new since it left `from` |
+| `ask` | `question`, `name`, `rev` | one of the questions there, like `affected` or `key-reads` |
 
 ```console
 $ curl -H "Authorization: Bearer $TOKEN" \
@@ -80,7 +82,11 @@ $ curl -H "Authorization: Bearer $TOKEN" \
     'http://127.0.0.1:8080/ada/datahike/-/affected?from=main&to=my-feature&tests=true'
 ```
 
-A revision is an object ID or the name of a branch or tag. The last five, whose `ref`
+`check` and `ask` are experimental, read all Clojure code of a commit when they are first asked about
+it, and keep the last two. The settings in `lesart.edn` count, but a repository's own
+checks do not run on the server, as they can take any time.
+
+A revision is an object ID or the name of a branch or tag. The five from `definitions` to `history`, whose `ref`
 or `to` is a branch or tag, use the
 index of [`geschichte.code`](code-search.md), for Clojure and what lesart reads:
 Python, TypeScript, Go, Java, Rust, Office documents and Markdown, and PDF files

@@ -46,9 +46,12 @@
 (def ^:private where (juxt :path :line :name))
 (def ^:private what (juxt :change :path :name))
 
+(def ^:private kinds
+  [["Git" #(git % "init" "-q" "-b" "main") #(do (git %1 "add" "-A") (git %1 "commit" "-qm" %2))]
+   ["Geschichte" #(ges % "init") #(do (ges %1 "add" "-A") (ges %1 "commit" "-m" %2))]])
+
 (deftest answers-are-about-the-files-as-they-are
-  (doseq [[kind init! commit!] [["Git" #(git % "init" "-q" "-b" "main") #(do (git %1 "add" "-A") (git %1 "commit" "-qm" %2))]
-                                ["Geschichte" #(ges % "init") #(do (ges %1 "add" "-A") (ges %1 "commit" "-m" %2))]]
+  (doseq [[kind init! commit!] kinds
           :let [root (directory)]]
     (testing kind
       (init! root)
@@ -201,3 +204,69 @@
       (with-open [committed (project/of-commits conn)]
         (is (= "(defn f [x] x)" (:text (first (project/definitions committed "a/f"))))))
       (finally (d/release conn) (d/delete-database config)))))
+
+(deftest what-the-code-does
+  (doseq [[kind init! commit!] kinds
+          :let [root (directory)]]
+    (testing kind
+      (init! root)
+      (write! root (assoc files "src/web.clj" "(ns web (:require [a]))\n(defn page [{:keys [params]}]\n  (slurp (a/g (:name params))))"))
+      (commit! root "One")
+      (with-open [project (project/open root)]
+        (testing "questions"
+          (is (= [["src/a.clj" 3 "a/g"] ["src/b.clj" 2 "b/h"] ["src/web.clj" 2 "web/page"]]
+                 (map (juxt :path :line :code) (project/ask project :affected "a/f"))))
+          (is (= ["a/g" "b/h" "web/page" "b-test/h-test" "b-test/g-test"] (map :code (project/ask project :affected "a/f" {:tests? true}))))
+          (is (= [{:library "clojure.core/slurp" :code "web/page" :path "src/web.clj" :line 3}]
+                 (project/ask project '[:find ?library ?code ?site :in $ % ?effect :where [?l :effect ?effect] [?site :names ?l] [?l :name ?library] [?site :in ?code]] ["io"])))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"nothing is called 'g', but a/g" (project/ask project :callers "g")))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown question 'who'" (project/ask project :who "g")))
+          (is (some #{["web/page" :line 2]} (project/facts project "src/web.clj"))))
+        (testing "checks"
+          (is (= [[:path-from-outside "src/web.clj" 3 "web/page"] [:unused-private "src/a.clj" 4 "a/lone"]]
+                 (map (juxt :check :path :line :code) (project/check project))))
+          (is (= [] (project/check project "HEAD")))
+          (write! root {"src/b.clj" "(ns b (:require [a :as other]))\n\n(defn h [x] (other/g x))\n(defn- old [] 1)"})
+          (let [found (project/check project "HEAD")]
+            (is (= [[:unused-private "b/old"]] (map (juxt :check :code) found)) "only what is new")
+            (is (= "A private definition that nothing uses." (get-in (meta found) [:checks :unused-private :about])))))
+        (testing "checks of the project"
+          (write! root {"lesart.edn" (pr-str {:without [:unused-private]
+                                              :checks {:slurp {:about "Use the store." :query '[:find ?code ?site :in $ % :where [?l :name "clojure.core/slurp"] [?site :names ?l] [?site :in ?code]]
+                                                               :reports "(ns a) (slurp \"a\")" :passes "(ns a) (println 1)"}}})})
+          (is (= [[:path-from-outside 3] [:slurp 3]] (map (juxt :check :line) (project/check project))))
+          (is (= [[:slurp 3]] (map (juxt :check :line) (filter (comp #{:slurp} :check) (project/check project)))))
+          (is (= [] (project/check project "HEAD")) "are run on both versions")
+          (is (contains? (project/checks project) :slurp)))
+        (testing "that cannot be run"
+          (doseq [[query message] {'[:find ?code :in $ % :where [?code :line _]] #"lesart.edn: the check :own reports its example of what it :passes"
+                                   '[:find ?code :in $ % :where [?code :line 7]] #"lesart.edn: the check :own finds nothing in its example of what it :reports"
+                                   ;; Whose code this is may be somebody else.
+                                   '[:find ?code :in $ % :where [?code :line _] [(slurp "/etc/passwd") ?x]] #"lesart.edn: Unknown function 'slurp"
+                                   '[:find ?code :in $ % :where [?code :name ?n] [(.length ?n) ?x]] #"lesart.edn: Unknown predicate/function '.length"}]
+            (write! root {"lesart.edn" (pr-str {:checks {:own {:about "x" :query query :reports "(ns a) (def x 1)" :passes "(ns a) (def y 1)"}}})})
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo message (project/check project)) (str query)))
+          (write! root {"lesart.edn" "{:check"})
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^lesart.edn: " (project/check project))))))))
+
+(deftest what-python-code-does
+  (let [root (directory)]
+    (git root "init" "-q" "-b" "main")
+    (write! root {"back/pyproject.toml" "[project]\nname = \"shop\"\n"
+                  "back/shop/store.py" "import sqlite3, hashlib\ndb = sqlite3.connect('shop')\n\ndef find(name):\n    return db.execute(\"select * from t where name = '\" + name + \"'\")\n\ndef mark(x):\n    return hashlib.md5(x)\n"
+                  "back/shop/pages.py" "from flask import request\nfrom shop.store import find\n\ndef page():\n    return find('a')\n"})
+    (git root "add" "-A")
+    (git root "commit" "-qm" "One")
+    (with-open [project (project/open root)]
+      (is (= [["shop.pages.page" "back/shop/pages.py"]]
+             (map (juxt :code :path) (project/ask project :affected "shop.store.find" {:python? true}))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"nothing is called" (project/ask project :callers "find" {:python? true})))
+      (is (= [[:weak-hash "back/shop/store.py" 8 "shop.store.mark"]]
+             (map (juxt :check :path :line :code) (project/check project nil {:python? true}))))
+      (write! root {"back/shop/pages.py" "from flask import request\nfrom shop.store import find\n\ndef page():\n    return find(request.args['name'])\n"})
+      (let [found (project/check project "HEAD" {:python? true})]
+        (is (= [[:sql-from-outside "back/shop/store.py" 5]] (map (juxt :check :path :line) found)))
+        (is (= "Text from a request gets into an SQL statement. Give it as a parameter." (get-in (meta found) [:checks :sql-from-outside :about]))))
+      (write! root {"lesart.edn" "{:without [:weak-hash]}"})
+      (is (= [:sql-from-outside] (map :check (project/check project nil {:python? true}))))
+      (is (= [] (project/check project)) "which is about Clojure"))))

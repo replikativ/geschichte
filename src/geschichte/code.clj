@@ -7,7 +7,7 @@
   files and commits contain it. For each commit the index has the forms it
   added and removed; for each indexed ref, the forms its files have now.
 
-  Names are resolved from the source (see `geschichte.code.read`): nothing is
+  Names are resolved from the source (see `lesart.clojure`): nothing is
   loaded or evaluated, so code of others can be indexed. That a macro or a
   computed symbol refers to a var goes unnoticed.
 
@@ -23,7 +23,7 @@
             [datahike.api :as d]
             [geschichte.code.alias :as alias]
             [geschichte.code.generated :as generated]
-            [geschichte.code.read :as read]
+            [lesart.clojure :as read]
             [geschichte.content :as content]
             [geschichte.git.checkout :as checkout]
             [geschichte.git.ls-refs :as ls-refs]

@@ -18,6 +18,7 @@
             [datahike.api :as d]
             [geschichte.code :as code]
             [geschichte.code.available :as available]
+            [geschichte.code.checks :as checks]
             [geschichte.content :as content]
             [geschichte.git.checkout :as checkout]
             [geschichte.git.local :as local]
@@ -29,7 +30,8 @@
             [geschichte.git.work-tree :as work-tree]
             [geschichte.projection :as projection]
             [geschichte.query :as query]
-            [geschichte.repo :as repo])
+            [geschichte.repo :as repo]
+            [lesart.clojure :as clojure])
   (:import [java.io Closeable File]
            [java.nio.channels FileChannel FileLock]
            [java.nio.file Files NoSuchFileException OpenOption Path StandardOpenOption]))
@@ -186,7 +188,7 @@
                   (catch Throwable e (closed! (fn [])) (throw e)))
         object-store (local-objects/open conn repository)]
     (map->Project
-     {:root work-tree :conn conn :object-store object-store :lock lock
+     {:root work-tree :conn conn :object-store object-store :lock lock :programs (atom [])
       :object-format (local/object-format (local/read-config repository))
       :files #(work-tree/files work-tree {:tracked (work-tree/tracked repository) :exclusions (work-tree/exclusions repository)})
       :read (reading work-tree)
@@ -217,7 +219,7 @@
 (defn- of-connection [conn more]
   (let [object-store (store/open conn)]
     (map->Project
-     (merge {:conn conn :object-store object-store :lock (fn [f] (f)) :index-history! (fn [])
+     (merge {:conn conn :object-store object-store :lock (fn [f] (f)) :index-history! (fn []) :programs (atom [])
              :commit-oid #(logical-commit-oid conn object-store %)
              :release (fn [] (store/close! object-store))}
             more))))
@@ -299,22 +301,22 @@
   [project opts]
   (if (:ref opts) opts (merge (refresh! project) opts)))
 
-(defn- ask [f]
-  (fn ask
-    ([project name] (ask project name nil))
+(defn- about [f]
+  (fn asked
+    ([project name] (asked project name nil))
     ([{:keys [conn] :as project} name opts] (f conn name (current project opts)))))
 
 (def ^{:arglists '([project name] [project name opts])
        :doc "As `geschichte.code/definitions`, of the files as they are."}
-  definitions (ask code/definitions))
+  definitions (about code/definitions))
 
 (def ^{:arglists '([project name] [project name opts])
        :doc "As `geschichte.code/uses`, of the files as they are."}
-  uses (ask code/uses))
+  uses (about code/uses))
 
 (def ^{:arglists '([project name] [project name opts])
        :doc "As `geschichte.code/impact`, of the files as they are."}
-  impact (ask code/impact))
+  impact (about code/impact))
 
 (defn unresolved
   "As `geschichte.code/unresolved`, of the files as they are."
@@ -392,3 +394,180 @@
          changes (changed project revision opts)]
      (let [rows (code/affected conn changes opts)]
        (if tests? (into (empty rows) (filter (comp code/test-file? :path)) rows) rows)))))
+
+;; ---------------------------------------------------------------------------
+;; What values do in Clojure code
+
+(defn- files-in
+  "`{path blob}` of the files in a version, as `versions` returns it, that are `wanted?`."
+  [{:keys [object-store]} version wanted?]
+  (if (map? version)
+    (into {} (filter (comp wanted? key)) (:files version))
+    (update-vals (code/changed-files object-store wanted? nil (when version (:tree (reachable/commit object-store version)))) second)))
+
+(defn- text
+  "Of a file that is a `blob` in a version, or nil."
+  [{:keys [object-store]} version path blob]
+  (when-let [^bytes payload (cond (map? version) ((:read version) path)
+                                  blob (store/read-payload object-store blob))]
+    (String. payload "UTF-8")))
+
+(defn- text-at [project version path]
+  (text project version path (when-not (map? version) (get (files-in project version #(= path %)) path))))
+
+(defn- kept
+  "What `f` returns for `key`. That takes a while for large projects, so the last ones
+  are kept: two versions of one, or a few small ones."
+  [{:keys [programs]} key f]
+  (locking programs
+    (let [[_ found :as entry] (or (some #(when (= key (first %)) %) @programs) [key (f)])]
+      (swap! programs #(vec (take 2 (cons entry (remove (comp #{key} first) %)))))
+      found)))
+
+(defn- texts [project version files]
+  (for [[path blob] (sort-by first files) :let [text (text project version path blob)] :when text] [path text]))
+
+(defn- analysed
+  "The `geschichte.code.checks/program` of a version."
+  [project {:keys [options] :as settings} version]
+  (let [files (files-in project version clojure/clojure-file?)]
+    (kept project [files options] #(checks/program settings (texts project version files)))))
+
+(defn- of-python [name]
+  (let [f (symbol "geschichte.code.python" name)]
+    (or (available/optional f)
+        (throw (ex-info "for Python the library org.replikativ/lesart is needed with all its dependencies" {:exit 128 :kind :no-python})))))
+
+(defn- python-program [project version]
+  (let [files (files-in project version (of-python "python-file?"))
+        paths (if (map? version) (keys ((:files project))) (keys (files-in project version (constantly true))))]
+    (kept project [:python files] #((of-python "program") paths (texts project version files)))))
+
+(defn- settings
+  "Of a version. Tests are half of many projects, but what moves in them is seldom asked for:
+  unless `:tests?` only their names count."
+  [project version {:keys [tests?]}]
+  (cond-> (checks/settings (text-at project version checks/settings-file) (keys (some-> (available/optional 'geschichte.code.python/checks) deref)))
+    (not tests?) (assoc-in [:options :names-only] code/test-file?)))
+
+(defn program
+  "The Clojure code as a database of what calls what and where values go, for
+  queries of one's own with `lesart.clojure.checks/rules`. What there is to ask for is
+  in the documentation of lesart about Clojure. Tests are in it by their names only,
+  unless `:tests?`."
+  ([project] (program project nil))
+  ([project opts]
+   (current project nil)
+   (let [[_ now] (versions project "HEAD" nil)]
+     (analysed project (settings project now opts) now))))
+
+(defn facts
+  "What a query for `ask` can find in the Clojure file at `path`, as
+  `[entity attribute value]`, see `lesart.clojure.checks/facts`."
+  [project path]
+  (current project nil)
+  (let [[_ now] (versions project "HEAD" nil)]
+    (checks/facts (settings project now {:tests? true}) path
+                  (or (text-at project now path) (throw (ex-info (str "no file '" path "'") {:exit 1 :kind :no-file :path path}))))))
+
+(def questions
+  "Those that `ask` answers by their names: what each is about, and what it takes."
+  checks/questions)
+
+(defn checks
+  "The checks for this project by name, its own as well."
+  [project]
+  (current project nil)
+  (:checks (settings project (second (versions project "HEAD" nil)) nil)))
+
+(defn ^:no-doc ask-version [project settings version question inputs]
+  (let [program (analysed project settings version)]
+    (with-meta (checks/answers program question inputs) {:light? (checks/light? program)})))
+
+(defn ask
+  "Answers a question about what the Clojure code does: one of
+  `questions` by its name, or a query with `:in $ %` and more
+  `inputs`. For instance
+
+    (ask project :affected \"app.core/start\")
+    (ask project :key-reads \":user/name\")
+    (ask project '[:find ?code :in $ % ?name :where …] [\"app.core/start\"])
+
+  Tests do not count, unless `:tests?`; for those that a change affects see
+  `affected`. With `:python? true` it is about Python, with the questions of
+  `geschichte.code.python`: `:callers`, `:callees` and `:affected`, as in
+  `(ask project :callers \"shop.store.find\" {:python? true})`. Experimental."
+  ([project question] (ask project question nil))
+  ([project question inputs] (ask project question inputs nil))
+  ([project question inputs {:keys [python?] :as opts}]
+   (let [inputs (if (or (nil? inputs) (sequential? inputs)) inputs [inputs])]
+     (if python?
+       (do (current project nil)
+           ((of-python "answers") (python-program project (second (versions project "HEAD" nil))) question (first inputs)))
+       (do (current project nil)
+           (let [[_ now] (versions project "HEAD" nil)]
+             (ask-version project (settings project now opts) now question inputs)))))))
+
+(defn- new-findings
+  "What `found` returns for the version `now`, but not for the one `before` unless that is
+  `:none`, or they have the same `files`."
+  [found files before now {:keys [tests?]}]
+  (let [in-test? (fn [{:keys [path from]}] (some #(some-> % code/test-file?) [path (:path from)]))
+        found #(cond->> (found %) (not tests?) (into [] (remove in-test?)))]
+    (cond
+      (= :none before) (found now)
+      (= (files before) (files now)) []
+      :else (let [before (found before)] (vec (checks/added before (found now)))))))
+
+(defn ^:no-doc check-versions [project settings before now opts]
+  (let [light? (volatile! false)
+        found (fn [version]
+                (let [program (analysed project settings version)]
+                  (when (checks/light? program) (vreset! light? true))
+                  (checks/findings settings program)))]
+    (with-meta (new-findings found #(files-in project % clojure/clojure-file?) before now opts)
+      {:light? @light?})))
+
+(defn check
+  "What the checks find in the Clojure code: maps with the `:check`, its `:path`,
+  `:line` and `:code`, see `lesart.clojure.checks/run`. With a revision, as in
+  `changed`, only what was not there before. What is found in tests, or comes
+  from them, is left out unless `:tests?`.
+
+  The file `lesart.edn` in the project can have checks of its own and says which
+  others it does not want, see `lesart.clojure.checks/project`. Throws if one of its own
+  does not do what its examples say. For what the checks are about see `:about` in the
+  `:checks` in the metadata. `:light?` there tells that the program was too much for the
+  exact rules, see `lesart.clojure.rules/light`, and so in that of `ask`.
+
+  With `:python? true` it is about Python instead, with the checks of
+  `geschichte.code.python`, of which `lesart.edn` can leave some out. Experimental."
+  ([project] (check project nil))
+  ([project revision] (check project revision nil))
+  ([project revision {:keys [python?] :as opts}]
+   (let [opts (current project opts)
+         [before now] (versions project (or revision "HEAD") opts)
+         before (if revision before :none)]
+     (if python?
+       (let [checks (apply dissoc @(of-python "checks") (:without (settings project now nil)))
+             python-file? (of-python "python-file?")]
+         (with-meta (new-findings #(filterv (comp checks :check) ((of-python "findings") (python-program project %)))
+                                  #(files-in project % python-file?) before now opts)
+           {:checks checks}))
+       (let [settings (doto (settings project now opts) checks/require-examples!)]
+         (vary-meta (check-versions project settings before now opts) merge (select-keys settings [:checks])))))))
+
+(defn ^:no-doc shared
+  "What `of-commit` needs beside the object store, for as many repositories as one
+  likes."
+  []
+  (atom []))
+
+(defn ^:no-doc of-commit
+  "A project and its settings for `check-versions` and `ask-version`, for a server. The
+  settings are without checks of its own: they come from somebody else and can take
+  any time."
+  [object-store shared commit opts]
+  (let [project {:object-store object-store :programs shared}
+        {:keys [own] :as settings} (settings project commit opts)]
+    {:project project :settings (update settings :checks #(apply dissoc % (keys own)))}))

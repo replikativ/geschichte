@@ -3,7 +3,7 @@
   those of lesart for which there are the libraries (`geschichte.code.lesart`)."
   (:require [geschichte.code :as code]))
 
-(defn- optional
+(defn ^:no-doc optional
   "What `symbol` names, or nil where its libraries are missing."
   [symbol]
   (try (requiring-resolve symbol)

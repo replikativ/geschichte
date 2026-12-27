@@ -79,6 +79,20 @@ test "$("$ges" -C "$local_clone" code definitions api/made)" = "api.clj:3: (emit
 test "$("$ges" -C "$local_clone" code impact api/emit | cut -d: -f1,2 | tr '\n' ' ')" = "1 api.clj:3 2 api.clj:4 "
 rm "$local_clone/api.clj"
 
+# What the code does: queries over the whole program, with the values followed.
+printf '(ns web (:require [next.jdbc :as jdbc]))\n(defn find-by [db id] (jdbc/execute! db [(str "select " id)]))\n(defn page [{:keys [db params]}] (find-by db (:id params)))\n' > "$local_clone/web.clj"
+if "$ges" -C "$local_clone" code check > "$local_clone/check.log"; then echo "code check found nothing" >&2; exit 1; fi
+grep -q 'web.clj:2: web/find-by' "$local_clone/check.log"
+grep -q 'params from web.clj:3: web/page' "$local_clone/check.log"
+test "$("$ges" -C "$local_clone" code ask callers web/find-by)" = "web.clj:3: web/page"
+test "$("$ges" -C "$local_clone" code ask '[:find ?code :in $ % ?name :where [?f :name ?name] (reaches ?code ?f)]' '"web/find-by"')" = "web.clj:3: web/page"
+# The checks of a project are data too, and are read by the program itself.
+printf '{:checks {:no-print {:about "Use the log." :query [:find ?code ?site :where [?l :name "clojure.core/println"] [?site :names ?l] [?site :in ?code]] :reports "(ns a) (defn f [] (println 1))" :passes "(ns a) (defn f [] 1)"}}}\n' > "$local_clone/lesart.edn"
+printf '(ns b)\n(defn g [] (println 2))\n' > "$local_clone/b.clj"
+"$ges" -C "$local_clone" code check > "$local_clone/check.log" || true
+grep -q 'b.clj:2: b/g' "$local_clone/check.log"
+rm "$local_clone/web.clj" "$local_clone/b.clj" "$local_clone/lesart.edn" "$local_clone/check.log"
+
 # Other languages and documents. Each of these readers is tried, since what works
 # on the JVM may still miss something in the image.
 mkdir -p "$native_source/app" "$native_source/web" "$native_source/docs" "$native_source/src"

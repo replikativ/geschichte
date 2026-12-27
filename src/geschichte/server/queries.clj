@@ -6,6 +6,8 @@
   (:require [clojure.string :as str]
             [geschichte.code :as code]
             [geschichte.code.available :as available]
+            [geschichte.code.checks :as checks]
+            [geschichte.code.project :as project]
             [geschichte.diff :as diff]
             [geschichte.git.ls-refs :as ls-refs]
             [geschichte.git.object :as object]
@@ -155,6 +157,7 @@
   []
   {:running (atom {}) ; [conn ref] -> FutureTask
    :current (atom {}) ; [conn ref] -> the commit that is indexed
+   :programs (project/shared)
    :threads (Executors/newFixedThreadPool
              2 (reify ThreadFactory
                  (newThread [_ task] (doto (Thread. task "geschichte-index") (.setDaemon true)))))})
@@ -218,6 +221,47 @@
     {:from base :to tip :unknown (:unknown (meta rows))
      :rows (if (= "true" tests) (filterv (comp code/test-file? :path) rows) rows)}))
 
+(defn- worked-out!
+  "What `f` returns, once for all that ask at the same time with the same `key`. A client
+  does not wait for longer than in `indexed!`. When it asks again, most is there."
+  [{:keys [running patience-ms ^ExecutorService threads]} readers key f]
+  (when-not readers (refuse! 404 "The code in this repository is not indexed"))
+  (let [task (FutureTask. (fn [] (try (f) (finally (swap! running dissoc key)))))
+        ^Future started (get (swap! running #(if (% key) % (assoc % key task))) key)]
+    (when (identical? task started) (.execute threads task))
+    (try (.get started (or patience-ms 20000) TimeUnit/MILLISECONDS)
+         (catch TimeoutException _ (refuse! 503 "The code is being read. Try again in a while."))
+         (catch ExecutionException error
+           (let [cause (ex-cause error)]
+             (case (:kind (ex-data cause))
+               :settings (refuse! 400 (ex-message cause))
+               :unknown-name (refuse! 404 (ex-message cause))
+               (throw cause)))))))
+
+(defn- check
+  "What the checks find in a commit, with `from` only what is new since they parted."
+  [object-store {:keys [programs] :as indexer} readers {:strs [from to tests]}]
+  (let [to (commit-of object-store to)
+        from (when from
+               (let [from (commit-of object-store from)]
+                 (or (reachable/merge-base object-store from to) (refuse! 400 (str "Nothing in common with " from)))))
+        tests? (= "true" tests)]
+    (worked-out! indexer readers [::check from to tests?]
+                 (fn []
+                   (let [{:keys [project settings]} (project/of-commit object-store programs to {:tests? tests?})
+                         found (project/check-versions project settings (or from :none) to {:tests? tests?})]
+                     {:from from :to to :findings found :light (boolean (:light? (meta found)))
+                      :checks (update-vals (select-keys (:checks settings) (map :check found)) :about)})))))
+
+(defn- ask [object-store {:keys [programs] :as indexer} readers question name rev]
+  (when-not (checks/questions (keyword question))
+    (refuse! 400 (str "The parameter 'question' is one of " (str/join ", " (sort (map clojure.core/name (keys checks/questions)))))))
+  (let [commit (commit-of object-store rev)]
+    (worked-out! indexer readers [::ask commit question name]
+                 (fn []
+                   (let [{:keys [project settings]} (project/of-commit object-store programs commit nil)]
+                     (project/ask-version project settings commit (keyword question) [name]))))))
+
 (defn- number [text default maximum]
   (min maximum (or (some-> text parse-long (max 0)) default)))
 
@@ -238,6 +282,11 @@
                                   it left `from` may affect, or those since the first
                                   parent of `to`. Only tests for \"true\"
     history     name ref          the commits that changed its definition
+    check       from to tests     what the checks of `geschichte.code.checks` find in the
+                                  Clojure code at `to`, as `:findings`, or only what
+                                  is new since it left `from`
+    ask         question name rev the answers to one of its questions, as
+                                  \"affected\", or \"key-reads\" with a key as `name`
 
   Forms have their first line as `:summary`, or all of the `:text` when that is
   \"true\", and in `definitions`. `impact` and `affected` return them as `:rows`, and
@@ -272,4 +321,6 @@
       "affected" (affected object-store indexer readers parameters opts)
       "history" (let [name (asked) ref (indexed! indexer object-store readers ref)]
                   (vec (code/history @conn name {:ref ref :readers (readers-of ref)})))
+      "check" (check object-store indexer readers parameters)
+      "ask" (do (asked) (ask object-store indexer readers (get parameters "question") name rev))
       (refuse! 404 (str "Unknown question: " what)))))

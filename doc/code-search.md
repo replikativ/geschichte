@@ -13,6 +13,7 @@ refers to, and which commits changed it.
 | … for Word, Excel, PowerPoint and LibreOffice | the same | `:lesart` alias |
 | … for Markdown | the same | `:lesart` and `:markdown` aliases |
 | … for PDF files | the same | `:lesart` and `:pdf` aliases |
+| what does this do, is anything wrong with it? | `geschichte.code.project` | |
 | what has this *structure*? | `geschichte.code.ast` | `:ast` alias |
 
 The answers combine with each other and with the commits in one Datalog query.
@@ -103,6 +104,9 @@ tree, which can be deleted at any time. Git's objects are read where they are.
 $ ges db query '[:find [?name ...] :in $ % :where (uses "worktree" ?form "clojure.core/eval") [?form :code.form/name ?name]]'
 ```
 
+[Mistakes, and what code does](#mistakes-and-what-code-does) has `ges code check` and
+`ges code ask`.
+
 A Geschichte repository has the index in its own database. Without files in a
 directory, as on a server (`--repo`), the answers are about what is committed. The
 commands exit with 1 when they find nothing.
@@ -160,6 +164,98 @@ out. Nothing is loaded or evaluated.
 
 It adds about 150 MB and takes one to two minutes for the 2,050 commits of Datahike, 1 MB
 and 4 seconds for Geschichte's own.
+
+## Mistakes, and what code does
+
+*Experimental, for Clojure.* The index knows which names a form refers to. lesart can
+also [follow values](https://github.com/replikativ/lesart/blob/main/doc/clojure.md):
+which function a call runs when it was passed in as an argument, and how a
+parameter of a request gets into a query, five functions later.
+
+```console
+$ ges code check                       # all that it finds
+$ ges code check main --merge-base     # … that this branch adds
+path-from-outside: Text from a request names a file. With `../` it can name any file. …
+  src/shop/store.clj:12: shop.store/image
+    :params from src/shop/web.clj:31: shop.web/show
+    to src/shop/web.clj:33: shop.web/show
+$ ges code check --list                # what the checks are about
+```
+
+`check` exits with 1 if it finds something, like a test that fails. What is only in
+tests counts with `--tests`, which reads them as well and takes longer. A finding is a place to look at: read the way that the value took, and if one step of it
+is wrong, so is the finding.
+
+```console
+$ ges code ask                         # the questions
+$ ges code ask affected shop.store/image       # all that calls it, at any distance
+$ ges code ask does shop.core/start            # what it writes, prints, waits for
+$ ges code ask key-reads :item/price           # and who reads this key
+$ ges code ask '[:find ?library ?code ?site :in $ % ?effect
+                 :where [?l :effect ?effect] [?site :names ?l] [?l :name ?library] [?site :in ?code]]' '"io"'
+```
+
+In some programs, like interpreters, any value can get anywhere. `ges` then warns that it
+follows none in maps and lists from one function to another. Who calls whom is found as well as before,
+but some text from outside is lost.
+
+`affected` here is stricter than `ges code impact`: that one follows names, and so also
+what mentions a function without calling it. To choose tests use `ges code affected --tests`,
+which was measured for it and takes less time.
+
+Tests do not count here either, without `--tests`.
+
+These two read the whole program, each time that `ges` is called: TIMES. In a REPL the result is kept until a file changes, and a question
+takes milliseconds:
+
+```clojure
+(project/check p)                              ; :check :path :line :code :from :way
+(project/check p "main" {:merge-base? true})   ; what is new
+(project/ask p :affected "shop.store/image")
+(project/program p)                            ; a database for d/q, with lesart.clojure.checks/rules
+```
+
+### Checks of your own
+
+What holds in one project only is worth a check more than anything else: that only one
+namespace talks to the database, that nobody asks the clock. They go into the file
+`lesart.edn` at the root of the repository:
+
+```clojure
+{:checks
+ {:clock
+  {:about   "Take the time as an argument, so that tests can set it."
+   :query   [:find ?code ?site :in $ %
+             :where [?library :name "System/currentTimeMillis"]
+                    [?site :names ?library]
+                    [?site :in ?code]]
+   :reports "(ns a) (defn f [] (System/currentTimeMillis))"
+   :passes  "(ns a) (defn f [now] now)"}}
+ :parameters {:forbidden-dependency {:layers [["shop.core" "shop.web"]]}}
+ :without    [:misspelled-key]}
+```
+
+This works well for an agent, too, which can write the check before it repairs the code:
+
+1. Write the code to report into `:reports` and the code that is fine into `:passes`.
+   `ges code check` refuses a check that does not agree with its examples.
+2. Put an example into a file and look at `ges code facts example.clj`. These are the
+   `[entity attribute value]` that a query can find.
+3. Try the query with `ges code ask`, on the whole project.
+4. Look through what it finds. What is fine there belongs into `:passes`.
+
+The [documentation of lesart](https://github.com/replikativ/lesart/blob/main/doc/clojure.md)
+explains the attributes, the rules, and what else the file can say. Queries can call
+the functions of `clojure.core` and `clojure.string` that have no effects, and no
+others, so that you can check code that you do not trust.
+
+### Python
+
+With `--python`, `check` follows text from a request to SQL, commands, files and so on, and
+`ask` answers `callers`, `callees` and `affected`, as in
+`ges code ask --python callers shop.store.find`. This needs all of lesart, as the native
+`ges` has it, and knows Flask but not yet Django or FastAPI.
+[How good it is](https://github.com/replikativ/lesart/blob/main/doc/taint.md) depends on the project.
 
 ## What is stored
 
@@ -260,7 +356,7 @@ It asks the index as it is. Any `ges code` command brings it up to date.
 
 ## How names are resolved
 
-`geschichte.code.read` reads each form without evaluating it and resolves names
+`lesart.clojure` reads each form without evaluating it and resolves names
 with the aliases and refers of the file's `ns` form, leaving out local names. A
 `.cljc` file is read for Clojure and for ClojureScript, whose core functions
 both count as `clojure.core`. A type or protocol is found by its name,

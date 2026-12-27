@@ -1,5 +1,5 @@
 (ns geschichte.check-reader
-  "Compare what `geschichte.code.read` finds in a project with clj-kondo:
+  "Compare what `lesart.clojure` finds in a project with clj-kondo:
 
     clojure -M:check-reader ~/project src test
 
@@ -9,7 +9,7 @@
   (:require [clj-kondo.core :as kondo]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [geschichte.code.read :as read]))
+            [lesart.clojure :as read]))
 
 (def ^:private named-differently
   "Special forms, and what both name differently: `#(f %)` is `fn*` to one."

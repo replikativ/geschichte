@@ -38,7 +38,9 @@ which became replikativ.
 - 🔎 **[Clojure code as data](doc/code-search.md)** — ask who uses a var or a
   database attribute, and which commits changed a definition, with `ges code` or
   Datalog, for any branch and without loading the code — or which tests to run for
-  what you just edited, in any Git checkout. Also for Python, TypeScript, Go, Java
+  what you just edited, in any Git checkout. `ges code check main` follows values
+  through Clojure code and reports the mistakes that a branch adds, also by rules that
+  you write yourself. Definitions and uses are there for Python, TypeScript, Go, Java
   and Rust, sections of documents and cells of workbooks.
 - 🌿 **[Workspaces, not worktrees](doc/workspaces.md)** — many isolated
   worktrees may independently share one logical branch name, and every write is

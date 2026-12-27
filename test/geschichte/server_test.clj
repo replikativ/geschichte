@@ -208,6 +208,20 @@
            (with-redefs [code/changed (fn [& args] @six (apply changed args))]
              (is (= [["adds" 0]] (keep (fn [{:keys [name distance]}] (when name [name distance]))
                                        (:rows (ask* "affected" "to" "feature" "tests" "true"))))))))
+       (testing "what the code does"
+         (let [write #(commit! work {"src/app/web.clj" (str "(ns app.web (:require [app.total :as t]))\n(defn show [{:keys [params]}] " % ")\n")} "web")]
+           (write "(t/total)")
+           (git work "push" "-q" (url "ada" "/ada/app") "feature:refs/heads/safe")
+           (let [unsafe (write "(slurp (:name params))")]
+             (commit! work {"lesart.edn" "{:checks {:any {:about \"All\" :query [:find ?code :in $ % :where [?code :line _]] :reports \"(ns a) (def x 1)\" :passes \"(ns a)\"}} :without [:unused-private]}"} "own checks")
+             (git work "push" "-q" (url "ada" "/ada/app") "feature")
+             (let [{:keys [findings checks]} (ask* "check" "from" "safe" "to" "feature")]
+               (is (= [["path-from-outside" "src/app/web.clj" 2]] (map (juxt :check :path :line) findings)) "and not the check of the repository")
+               (is (str/includes? (:path-from-outside checks) "names a file")))
+             (is (= [] (:findings (ask* "check" "to" "safe"))))
+             (is (= [] (:findings (ask* "check" "from" unsafe "to" "feature")))))
+           (is (= ["app.total/total" "app.web/show"]
+                  (filter #{"app.total/total" "app.web/show"} (map :code (ask* "ask" "question" "affected" "name" "app.core/sum" "rev" "safe")))))))
        (testing "what cannot be answered"
          (are [expected actual] (= expected actual)
            [404 "Unknown question: nonsense"] (ask* "nonsense")
@@ -218,6 +232,8 @@
            [404 "Unknown ref: nowhere"] (ask* "uses" "name" "x" "ref" "nowhere")
            [400 "The parameter 'name' is missing"] (ask* "uses")
            [404 "Unknown ref: nowhere"] (ask* "affected" "to" "nowhere")
+           [404 "nothing is called 'nothing'"] (ask* "ask" "question" "callers" "name" "nothing")
+           [400 "The parameter 'question' is one of affected, callees, callers, comes-from, does, ends-up, key-reads, key-writes"] (ask* "ask" "name" "x")
            [404 "Unknown revision: nowhere"] (ask* "affected" "from" "nowhere")))
        (testing "in EDN"
          (let [{:keys [type body]} (ask server "bob" "/ada/app/-/uses?name=app.core/add" "application/edn")]
