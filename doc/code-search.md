@@ -208,7 +208,8 @@ which was measured for it and takes less time.
 
 Tests do not count here either, without `--tests`.
 
-These two read the whole program each time that `ges` is called: TIMES. In a REPL the
+These two read the whole program each time that `ges` is called. That takes 15 seconds for
+25,000 lines and a minute for 130,000, tests not counted. In a REPL the
 result is kept until a file changes, and a question takes milliseconds:
 
 ```clojure
