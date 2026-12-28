@@ -206,6 +206,38 @@
 (defn- content [conn path]
   (content/info conn (get-in (repo/worktree conn) [path :content])))
 
+(deftest checkout-decodes-blobs-only-as-the-writer-consumes-them
+  ;; Cross a Clojure sequence chunk and a transaction boundary. Counting
+  ;; reads ahead of consumption makes this independent of heap size and GC.
+  (let [cfg (config)
+        graph (commit-files (into {} (for [n (range 260)] [(str n) (utf8 (str n))])))
+        read-object store/read-object
+        transact content/transact-content-batch!
+        pending (atom 0)
+        peak (atom 0)
+        batches (atom 0)]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (try
+        (repo/init! conn)
+        (store/persist-graph! conn graph)
+        (with-redefs [store/read-object
+                      (fn [& args]
+                        (let [obj (apply read-object args)]
+                          (when (= :blob (:geschichte.git.object/type obj))
+                            (swap! peak max (swap! pending inc)))
+                          obj))
+                      content/transact-content-batch!
+                      (fn [conn items]
+                        (swap! batches inc)
+                        (transact conn (eduction (map (fn [item] (swap! pending dec) item)) items) nil))]
+          (is (= 260 (:files (checkout/materialize! conn (:oid graph))))))
+        (is (= 2 @batches))
+        (is (= 1 @peak))
+        (is (zero? @pending))
+        (is (= "259" (String. ^bytes (repo/read conn "259") "UTF-8")))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
 (deftest checked-out-files-stay-in-their-pack
   (let [cfg (config)
         text (str/join (map #(str "line " % "\n") (range 100)))
