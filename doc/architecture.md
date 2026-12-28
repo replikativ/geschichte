@@ -249,8 +249,13 @@ not a requirement for preserving or pushing its Git OID.
 Fetched refs live in a separate Git ref catalog (`refs/remotes/...`) and point at
 OIDs. On checkout, Geschichte parses the selected commit/tree graph, creates
 lightweight logical metadata for its ancestors, writes only the selected tree into
-the versioned filesystem, and pins that one Datahike checkpoint. The first read
-of another commit's files fills in its snapshot without changing its Git mapping:
+the versioned filesystem, and pins that one Datahike checkpoint. The JVM writer
+batches up to 256 file descriptions per transaction. It decodes each blob on
+demand as the transaction is built, so the batch retains metadata and the
+pack caches can evict decoded bytes. Individual blobs still have to fit in memory.
+
+The first read of another commit's files fills in its snapshot without changing
+its Git mapping:
 a temporary workspace writes what differs from the current commit, and its
 Datahike commit becomes merge ancestry. A remote-tracking ref whose commit has no
 logical metadata yet gets it when a revision expression first names it.

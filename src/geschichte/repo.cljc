@@ -1130,25 +1130,27 @@
                         :directories (sort (distinct (map first directories)))})
     {:index index-after :work work-after}))
 
+#?(:clj
+   (defn- work-item [[path {:keys [mode] ::keys [read-content] :as entry}]]
+     (let [{:keys [bytes git]} (if read-content (read-content) entry)
+           path (normalize-path path)
+           size (long (bytes/length bytes))
+           mode (long (or mode default-mode))]
+       {:value bytes
+        :base-id nil
+        :git git
+        :tx-fn (fn [id] [[:db.fn/call write-work-tx path id size mode]])})))
+
 (defn- write-files!
-  "Write `[path entry]` pairs to the worktree in bounded batches. An entry has
-  `:bytes`, a `:mode`, and `:git` for `content/transact-content-batch!`."
+  "Write `[path entry]` pairs to the worktree in bounded batches. A Git checkout
+  supplies ::read-content to load :bytes and :git only as each item is consumed."
   [conn files]
   (platform-async
    #?(:clj
       (doseq [batch (partition-all 256 files)]
-        (content/transact-content-batch!
-         conn
-         (mapv (fn [[path {:keys [bytes mode git]}]]
-                 (let [path (normalize-path path)
-                       mode (or mode default-mode)]
-                   {:value bytes
-                    :base-id nil
-                    :git git
-                    :tx-fn
-                    (fn [id]
-                      [[:db.fn/call write-work-tx path id (long (bytes/length bytes)) (long mode)]])}))
-               batch)))
+        ;; Reduce inside the transaction builder. Neither a realized sequence
+        ;; nor the transaction functions should retain the decoded blobs.
+        (content/transact-content-batch! conn (eduction (map work-item) batch)))
       :cljs
       (doseq [[path {:keys [bytes mode]}] files]
         (await (write! conn path bytes {:mode (or mode default-mode)}))))))

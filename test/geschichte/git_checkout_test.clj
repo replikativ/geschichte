@@ -206,8 +206,43 @@
 (defn- content [conn path]
   (content/info conn (get-in (repo/worktree conn) [path :content])))
 
-(deftest checked-out-files-stay-in-their-pack
+(deftest checkout-decodes-blobs-only-as-the-writer-consumes-them
+  ;; Cross a Clojure sequence chunk and a transaction boundary. Counting
+  ;; reads ahead of consumption makes this independent of heap size and GC.
   (let [cfg (config)
+        graph (commit-files (into {} (for [n (range 260)] [(str n) (utf8 (str n))])))
+        read-object store/read-object
+        transact content/transact-content-batch!
+        pending (atom 0)
+        peak (atom 0)
+        batches (atom 0)]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (try
+        (repo/init! conn)
+        (store/persist-graph! conn graph)
+        (with-redefs [store/read-object
+                      (fn [& args]
+                        (let [obj (apply read-object args)]
+                          (when (= :blob (:geschichte.git.object/type obj))
+                            (swap! peak max (swap! pending inc)))
+                          obj))
+                      content/transact-content-batch!
+                      (fn [conn items]
+                        (swap! batches inc)
+                        (transact conn (eduction (map (fn [item] (swap! pending dec) item)) items) nil))]
+          (is (= 260 (:files (checkout/materialize! conn (:oid graph))))))
+        (is (= 2 @batches))
+        (is (= 1 @peak))
+        (is (zero? @pending))
+        (is (= "259" (String. ^bytes (repo/read conn "259") "UTF-8")))
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest checked-out-files-stay-in-their-pack
+  ;; Storage GC needs flushed indices. The memory backend cannot mark them.
+  (let [id (random-uuid)
+        path (java.io.File. (System/getProperty "java.io.tmpdir") (str "geschichte-checkout-" id))
+        cfg (assoc (config) :store {:backend :file :id id :path (str path)})
         text (str/join (map #(str "line " % "\n") (range 100)))
         binary (byte-array (map unchecked-byte (range -128 128)))
         large (byte-array (* 5 1024 1024) (byte 7))]
@@ -239,7 +274,7 @@
         (repo/write! conn "a.txt" (utf8 (str text "one more\n")))
         (is (= :line-delta (:geschichte.content/kind (content conn "a.txt"))))
         (is (= (str text "one more\n") (String. ^bytes (repo/read conn "a.txt") "UTF-8")))
-        (async/<!! (d/gc-storage conn (java.util.Date.)))
+        (is (set? (async/<!! (d/gc-storage conn (java.util.Date.)))))
         (is (= (str text "one more\n") (String. ^bytes (repo/read conn "a.txt") "UTF-8")))
         (is (Arrays/equals binary ^bytes (repo/read conn "b.bin")))
         (finally (d/release conn) (d/delete-database cfg))))))

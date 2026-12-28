@@ -47,12 +47,19 @@
     (case mode
       ("40000" "040000") (tree-files object-store path oid object-format opts (inc depth))
       "160000" (throw (ex-info "Gitlinks require submodule policy" {:path path :oid oid}))
-      (let [_ (budget/charge! (:import-budget opts) :checkout-files 1)
-            {bytes :payload pack :geschichte.git.object/pack} (stored-metadata object-store oid :blob opts)]
-        (budget/charge! (:import-budget opts) :checkout-bytes (alength ^bytes bytes))
-        [[path (cond-> {:bytes bytes :mode (mode-long mode)}
-                 (not (:copy-contents? opts))
-                 (assoc :git {:oid oid :pack (:geschichte.git.pack/id pack)}))]]))))
+      (do
+        (budget/charge! (:import-budget opts) :checkout-files 1)
+        ;; Sequence traversal and batching can realize many entries ahead of
+        ;; the writer. Keep just a reader per path, never a memoized payload.
+        [[path {:mode (mode-long mode)
+                ::repo/read-content
+                (fn []
+                  (let [{bytes :payload pack :geschichte.git.object/pack}
+                        (stored-metadata object-store oid :blob opts)]
+                    (budget/charge! (:import-budget opts) :checkout-bytes (alength ^bytes bytes))
+                    (cond-> {:bytes bytes}
+                      (not (:copy-contents? opts))
+                      (assoc :git {:oid oid :pack (:geschichte.git.pack/id pack)}))))}]]))))
 
 (defn- tree-files
   ([object-store tree-oid object-format opts]
