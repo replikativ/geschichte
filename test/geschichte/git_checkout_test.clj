@@ -239,7 +239,10 @@
         (finally (d/release conn) (d/delete-database cfg))))))
 
 (deftest checked-out-files-stay-in-their-pack
-  (let [cfg (config)
+  ;; Storage GC needs flushed indices. The memory backend cannot mark them.
+  (let [id (random-uuid)
+        path (java.io.File. (System/getProperty "java.io.tmpdir") (str "geschichte-checkout-" id))
+        cfg (assoc (config) :store {:backend :file :id id :path (str path)})
         text (str/join (map #(str "line " % "\n") (range 100)))
         binary (byte-array (map unchecked-byte (range -128 128)))
         large (byte-array (* 5 1024 1024) (byte 7))]
@@ -271,7 +274,7 @@
         (repo/write! conn "a.txt" (utf8 (str text "one more\n")))
         (is (= :line-delta (:geschichte.content/kind (content conn "a.txt"))))
         (is (= (str text "one more\n") (String. ^bytes (repo/read conn "a.txt") "UTF-8")))
-        (async/<!! (d/gc-storage conn (java.util.Date.)))
+        (is (set? (async/<!! (d/gc-storage conn (java.util.Date.)))))
         (is (= (str text "one more\n") (String. ^bytes (repo/read conn "a.txt") "UTF-8")))
         (is (Arrays/equals binary ^bytes (repo/read conn "b.bin")))
         (finally (d/release conn) (d/delete-database cfg))))))
