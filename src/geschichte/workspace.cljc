@@ -352,8 +352,11 @@
                    copied-commits)
          (schema/missing-commit-identity (d/schema target)))
        (when git-content?
-         (concat (schema/missing-git-content (d/schema target))
-                 (missing-packs content-source target)))
+         (schema/missing-git-content (d/schema target)))
+       ;; An imported ancestor may have only an OID until its first checkout,
+       ;; even when the tip needs no new file contents from Git.
+       (when (or git-content? (some :geschichte.commit/git-oid copied-commits))
+         (missing-packs content-source target))
        ;; Establish identities before any base/parent lookup refs resolve.
        (map (fn [entity]
               {:geschichte.content/id (:geschichte.content/id entity)})
