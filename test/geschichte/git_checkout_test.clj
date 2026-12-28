@@ -278,3 +278,22 @@
         (is (= "from Git" (String. ^bytes (repo/read conn "a.txt") "UTF-8")))
         (is (= :git (:geschichte.content/kind (content conn "a.txt"))))
         (finally (d/release conn) (d/delete-database cfg))))))
+
+(deftest advancing-brings-git-history-even-without-new-file-contents
+  (let [cfg (config)]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (try
+        (repo/init! conn)
+        (workspace/fork! conn "reader")
+        (let [reader (d/connect (assoc cfg :branch (workspace/branch-key "reader")))
+              graph (commit-files {})]
+          (try
+            (store/persist-graph! conn graph)
+            (checkout/materialize! conn (:oid graph) {:ref "refs/heads/main" :force? true})
+            (workspace/advance! conn reader)
+            (let [tip (:geschichte.commit/id (repo/head-commit reader))]
+              (is (= (:oid graph) (:geschichte.commit/git-oid (repo/commit-by-id reader tip)))))
+            (is (= :commit (:geschichte.git.object/type (store/read-object reader (:oid graph)))))
+            (finally (d/release reader))))
+        (finally (d/release conn) (d/delete-database cfg))))))
