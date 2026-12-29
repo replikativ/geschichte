@@ -260,6 +260,26 @@
         (d/transact conn [{:db/id one :geschichte.chunk/index (index two)} {:db/id two :geschichte.chunk/index (index one)}])
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"hash mismatch" (content/blob-oid conn content)))))))
 
+(deftest a-file-that-changes-while-it-is-saved
+  (with-repository
+    (fn [conn]
+      (let [path (java.io.File/createTempFile "geschichte-large-" "")]
+        (try
+          (io/copy (noise 100000 25) path)
+          (is (= ::content/file-changed
+                 (:type (ex-data (is (thrown? clojure.lang.ExceptionInfo
+                                              (repo/write-file! conn "video" (proxy [java.io.File] [(str path)] (length [] 100001))
+                                                                small-chunks)))))))
+          (is (nil? (content-of conn "video")))
+          (repo/write-file! conn "video" path small-chunks)
+          (repo/stage-all! conn)
+          (repo/commit! conn {:message "Video"})
+          (let [id (content-of conn "video")]
+            (is (string? (content/blob-oid conn id)))
+            (d/transact conn [{:geschichte.content/id id :geschichte.content/size 100001}])
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"size mismatch" (content/blob-oid conn id))))
+          (finally (io/delete-file path)))))))
+
 (deftest a-long-history-of-large-files-is-stored-in-batches
   (with-repository
     (fn [conn]

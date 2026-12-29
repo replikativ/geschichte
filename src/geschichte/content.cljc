@@ -274,9 +274,12 @@
      (let [{:geschichte.content/keys [size blob-oid] :as entity} (info conn id)]
        (or blob-oid
            (let [^MessageDigest digest (git-object/digest :sha1 :blob size)
+                 counted (volatile! 0)
                  values (.iterator ^Iterable
-                         (eduction (map #(ByteArrayInputStream.
-                                          (checked-payload conn (:geschichte.chunk/payload %) execution/default-opts)))
+                         (eduction (map (fn [{:geschichte.chunk/keys [payload]}]
+                                          (let [value ^bytes (checked-payload conn payload execution/default-opts)]
+                                            (vswap! counted + (alength value))
+                                            (ByteArrayInputStream. value))))
                                    (ordered-chunks entity)))
                  in (DigestInputStream. (SequenceInputStream. (reify Enumeration
                                                                 (hasMoreElements [_] (.hasNext values))
@@ -285,6 +288,8 @@
                  actual (blob/blob-id in)]
              (when-not (= id actual)
                (throw (ex-info "Reconstructed content hash mismatch" {:expected id :actual actual})))
+             (when-not (= size @counted)
+               (throw (ex-info "Reconstructed content size mismatch" {:content id :expected size :actual @counted})))
              (git-object/bytes->hex (.digest digest)))))))
 
 (defn- range-integer? [value]
@@ -830,7 +835,11 @@
                             [in flush!] (chunking-input-stream
                                          conn source compiled opts)
                             id (blob/blob-id in)]
-                        [id compiled (flush!)]))]
+                        [id compiled (flush!)]))
+                    size (transduce (map :geschichte.chunk/size) + chunks)]
+                (when-not (= logical-size size)
+                  (throw (ex-info "The file changed while it was read"
+                                  {:type ::file-changed :file file :expected logical-size :actual size})))
                 (if (content-entity @conn id)
                   (do (transact-data conn (vec (tx-fn id)) opts) id)
                   (let [entity (merge
