@@ -83,7 +83,7 @@
 (defn- sweep!
   "Remove what no file has from the store, and look whether that of erased files is
   gone. No `put!` may be under way, and no other process writes here."
-  [{:keys [conn failed]}]
+  [{:keys [conn leftovers]}]
   (let [result (d/gc-storage conn (Date.) {:min-age-ms 0})]
     (when (instance? clojure.lang.IDeref result)
       (let [found (deref result)] (when (instance? Throwable found) (throw found)))))
@@ -94,15 +94,15 @@
     (when (seq left)
       (throw (ex-info "Parts of erased files are still in the store" {:type ::not-erased :parts (count left)}))))
   (retract-remains! conn)
-  (reset! failed false))
+  (reset! leftovers false))
 
 (defn- end-uploads!
   "After an upload. If others are under way, the last of them does this."
-  [{:keys [conn failed ^ReentrantReadWriteLock lock] :as store}]
+  [{:keys [conn leftovers ^ReentrantReadWriteLock lock] :as store}]
   (when (seq (remains @conn))
     (let [lock (.writeLock lock)]
       (when (.tryLock lock)
-        (try (if (or @failed (seq (d/datoms @conn :aevt :geschichte.lfs/erasing))) (sweep! store) (retract-remains! conn))
+        (try (if (or @leftovers (seq (d/datoms @conn :aevt :geschichte.lfs/erasing))) (sweep! store) (retract-remains! conn))
              (finally (.unlock lock)))))))
 
 (defn- put-tx [db oid content size]
@@ -111,7 +111,7 @@
     [{:geschichte.lfs/oid oid :geschichte.lfs/size (long size) :geschichte.lfs/added (Date.)
       :geschichte.lfs/content [:geschichte.content/id content]}]))
 
-(defn- write! [{:keys [conn failed]} in size {:keys [oid] :as opts}]
+(defn- write! [{:keys [conn leftovers]} in size {:keys [oid] :as opts}]
   (let [digest (MessageDigest/getInstance "SHA-256")
         found (volatile! nil)]
     ;; For `open!`, if this process stops.
@@ -124,11 +124,13 @@
          (vreset! found (object/bytes->hex (.digest digest)))
          (when-not (= @found (or oid @found))
            (throw (ex-info "These bytes are not that file" {:type ::mismatch :oid oid :actual @found})))
+         ;; Its chunks need not be the ones that are there.
+         (when (entity @conn @found) (reset! leftovers true))
          [[:db.fn/call put-tx @found content size]])
        (dissoc opts :oid))
       {:oid @found :size size}
       ;; Its chunks are in the store by now.
-      (catch Throwable error (reset! failed true) (throw error)))))
+      (catch Throwable error (reset! leftovers true) (throw error)))))
 
 (defn put!
   "Store the `size` bytes of `in`, a chunk at a time. Returns the `:oid` and `:size`
@@ -196,7 +198,7 @@
   (let [config (assoc config :schema-flexibility :write :keep-history? false :commit-graph? false)]
     (when-not (d/database-exists? config) (d/create-database config))
     (let [conn (d/connect config)
-          store {:conn conn :lock (ReentrantReadWriteLock.) :failed (atom false)}]
+          store {:conn conn :lock (ReentrantReadWriteLock.) :leftovers (atom false)}]
       (try
         (when (some #(% (:config @conn)) [:keep-history? :commit-graph?])
           (throw (ex-info "A store of large files must keep no history" {})))

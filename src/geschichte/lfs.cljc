@@ -27,7 +27,7 @@
   "Git LFS still reads the pointers that it wrote under its first name, Hawser, and those
   with lines of its extensions."
   (re-pattern (str "version https://(?:git-lfs|hawser)\\.github\\.com/spec/v1\\r?\\n"
-                   "(?:ext-[0-9]-\\w+ sha256:[0-9a-f]{64}\\r?\\n)*"
+                   "(?:ext-[0-9]-\\S+ sha256:[0-9a-f]{64}\\r?\\n)*"
                    "oid sha256:([0-9a-f]{64})\\r?\\n"
                    "size (0|[1-9][0-9]*)(?:\\r?\\n)?")))
 

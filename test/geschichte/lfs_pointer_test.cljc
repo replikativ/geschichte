@@ -10,7 +10,7 @@
     (is (= file (lfs/parse-pointer text) (lfs/read-pointer (bytes/utf8 text))
            (lfs/parse-pointer (str/replace text "\n" "\r\n"))
            (lfs/parse-pointer (str/replace text "git-lfs" "hawser"))))
-    (is (= file (lfs/parse-pointer (str/replace text "oid" (str "ext-0-foo sha256:" (:oid file) "\noid")))))
+    (is (= file (lfs/parse-pointer (str/replace text "oid" (str "ext-0-foo-bar sha256:" (:oid file) "\noid")))))
     (doseq [other ["" "version 1\n" (str/replace text "aaaa" "xyz") (str/replace text "12345" "-1")
                    (str text "size 12345\n") (str text "more\n") (str/replace text "size 12345" "size 99999999999999999999")
                    (str text (apply str (repeat 1024 " ")))]]

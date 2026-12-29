@@ -54,11 +54,16 @@
             files (store/open! config)
             one (noise 200000 1)
             two (byte-array (concat (take 150000 one) (noise 50000 2)))
-            {:keys [oid] :as stored} (put! files one)
+            {:keys [oid] :as stored-file} (put! files one)
             other (delay (put! files two))]
         (try
-          (is (= {:oid oid :size 200000} stored (put! files one) (put! files one {:oid oid})))
+          (is (= {:oid oid :size 200000} stored-file (put! files one) (put! files one {:oid oid})))
           (is (same? one (.readAllBytes (store/open-stream files oid))))
+          (testing "again in other chunks, which do not stay"
+            (let [stored #(count (filter (fn [^java.io.File file] (.isFile file)) (file-seq directory))) before (stored)]
+              (is (= stored-file (put! files one {:chunk-min-size 1024 :chunk-size 2048 :chunk-max-size 4096})))
+              (is (<= (stored) before))
+              (is (same? one (.readAllBytes (store/open-stream files oid))))))
           (testing "in parts"
             (doseq [[from length] [[0 1] [0 0] [199999 1] [200000 0] [7 100000] [32768 32768]]]
               (is (same? (Arrays/copyOfRange ^bytes one (int from) (int (+ from length)))
