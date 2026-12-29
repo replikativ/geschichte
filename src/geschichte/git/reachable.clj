@@ -41,6 +41,12 @@
         (store/read-object object-store oid)]
     (when type {:type type :payload payload})))
 
+(defn- read-named
+  "As `read-stored`, but a blob, which may be huge, without its `:payload`."
+  [object-store oid]
+  (when-let [{:geschichte.git.object/keys [type]} (store/object object-store oid)]
+    (if (= :blob type) {:type type} (read-stored object-store oid))))
+
 (defn- incomplete! [oid expected found]
   (throw (ex-info "Git history is incomplete"
                   {:type ::missing-object :oid oid :expected expected :found found})))
@@ -73,7 +79,7 @@
   "The annotated `:tags` passed from `oid`, and the `:oid` and `:type` of the
   object they name. Nil when any of these is not stored."
   [object-store oid]
-  (dissoc (peel (partial read-stored object-store) oid) :payload))
+  (dissoc (peel (partial read-named object-store) oid) :payload))
 
 (defn commit
   "The stored commit `oid`: its `:oid`, `:tree`, `:parents` and `:time`."
@@ -260,8 +266,8 @@
                 (if tree-depth
                   (mark-tree-above! object-store tree seen found depths tree-depth)
                   (mark-tree! object-store tree seen found check-blob!)))
-        wants (into [] (comp (distinct) (map #(peel (partial require-stored object-store) %))) wants)
-        haves (into [] (comp (distinct) (keep #(peel (partial read-stored object-store) %))) haves)
+        wants (into [] (comp (distinct) (map #(or (peel (partial read-named object-store) %) (incomplete! % nil nil)))) wants)
+        haves (into [] (comp (distinct) (keep #(peel (partial read-named object-store) %))) haves)
         of-type (fn [type objects] (into [] (comp (filter #(= type (:type %))) (map :oid)) objects))
         {:keys [commits boundary]}
         (new-commits object-store (of-type :commit wants) (of-type :commit haves) shallow)
@@ -359,7 +365,7 @@
         visit! (fn [oid]
                  (when (.add seen oid)
                    (.add queue (parse-commit oid (:payload (require-stored object-store oid :commit))))))
-        tips (into [] (comp (keep #(peel (partial read-stored object-store) %))
+        tips (into [] (comp (keep #(peel (partial read-named object-store) %))
                             (filter #(= :commit (:type %))) (map :oid) (distinct))
                    tips)]
     (run! visit! tips)

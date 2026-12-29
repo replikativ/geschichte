@@ -137,7 +137,8 @@
                    (let [clone (io/file directory "clone")]
                      (is (str/includes? (git clone "rev-list" "--objects" "--missing=print" "main")
                                         (str "?" (object/object-id :blob value))))
-                     (git clone "checkout" "-q" "main")
+                     (with-redefs-fn {#'store/assemble (fn [& _] (throw (ex-info "Read as a whole" {})))}
+                       #(git clone "checkout" "-q" "main"))
                      (is (Arrays/equals ^bytes value (Files/readAllBytes (.toPath (io/file clone "video"))))))))))))
 
 (deftest every-published-version-arrives
