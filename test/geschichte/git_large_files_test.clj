@@ -300,13 +300,54 @@
           (is (same? [value] (cloned-versions conn "video")))
           (is (Arrays/equals ^bytes value ^bytes (repo/read conn "video"))))))))
 
+(deftest a-pack-with-a-delta-against-an-unpublished-large-file
+  (with-repository
+    (fn [conn]
+      (commit! conn "note" (object/utf8 "small"))
+      (let [value (noise 200000 18) changed (joined value (noise 300 19))]
+        (with-workspace
+          conn "work"
+          (fn [work]
+            (repo/create-ref! work "refs/heads/side")
+            (repo/checkout! work "refs/heads/side")
+            (persist! work (commit! work "video" value))
+            (repo/checkout! work "refs/heads/main")
+            (serving work
+                     (fn [url directory]
+                       (git directory "clone" "-q" url "clone")
+                       (let [clone (io/file directory "clone")]
+                         (io/copy changed (io/file clone "video"))
+                         (git clone "add" "video")
+                         (git clone "commit" "-qm" "Another video")
+                         (let [{:keys [out]} (shell/sh "git" "-C" (str clone) "pack-objects" "--stdout" "-q"
+                                                       :in (str "-" (git clone "rev-parse" "origin/side") "\n"
+                                                                (git clone "rev-parse" "HEAD:video") " video\n")
+                                                       :out-enc :bytes)]
+                           (is (< 0 (alength ^bytes out) 5000))
+                           (with-open [objects (store/open work)] (store/import-pack! objects out)))
+                         (git clone "push" "-q" "origin" "main"))))
+            (workspace/publish! conn work)))
+        (is (same? [changed] (cloned-versions conn "video")))))))
+
 (deftest an-empty-streamed-file
   (with-repository
     (fn [conn]
       (let [id (content/transact-stream! conn (ByteArrayInputStream. (byte-array 0)) 0 (constantly []))]
         (commit! conn "empty" (byte-array 0))
         (is (= id (content-of conn "empty")))
-        (is (= [0] (map alength (cloned-versions conn "empty"))))))))
+        (is (= [0] (map alength (cloned-versions conn "empty"))))
+        (testing "that the target has in the other form"
+          (with-repository
+            (fn [conn]
+              (commit! conn "note" (object/utf8 "small"))
+              (with-workspace
+                conn "work"
+                (fn [work]
+                  (content/transact-stream! work (ByteArrayInputStream. (byte-array 0)) 0 (constantly []))
+                  (persist! work (commit! work "empty" (byte-array 0)))
+                  (repo/write! conn "mine" (byte-array 0))
+                  (workspace/publish! conn work)))
+              (is (= [0] (map alength (cloned-versions conn "empty")))))))))))
 
 (deftest an-unreadable-older-snapshot-does-not-stop-a-publication
   (with-repository

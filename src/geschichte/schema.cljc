@@ -34,7 +34,11 @@
    {:db/ident :geschichte.content/blob-oid
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one
-    :db/index true}])
+    :db/index true}
+   ;; Such blobs that a pack has deltas against, without having them.
+   {:db/ident :geschichte.git.pack/content-bases
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/many}])
 
 (def ^:private base-schema
   [;; Repository singleton. The symbolic head names a logical Geschichte ref;

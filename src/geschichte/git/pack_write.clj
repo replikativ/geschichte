@@ -80,13 +80,15 @@
   its end, so that no receiver accepts it."
   [object-store ^OutputStream out {:geschichte.git.object/keys [size] :as found}]
   (.write out ^bytes (pack/entry-header :blob size))
-  (let [deflater (Deflater. Deflater/DEFAULT_COMPRESSION)
+  ;; This is done for every clone. The default level is three times as slow and makes
+  ;; text only about a sixth smaller.
+  (let [deflater (Deflater. Deflater/BEST_SPEED)
         compressed (DeflaterOutputStream. out deflater 65536)]
     (try
       (store/consume-chunks! object-store found
                              (fn [^bytes chunk]
                                (.setLevel deflater (if (shrinks? chunk)
-                                                     Deflater/DEFAULT_COMPRESSION
+                                                     Deflater/BEST_SPEED
                                                      Deflater/NO_COMPRESSION))
                                (.write compressed chunk 0 (alength chunk)))
                              nil)

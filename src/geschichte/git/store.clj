@@ -214,7 +214,7 @@
                          [:geschichte.chunk/index :geschichte.chunk/size :geschichte.chunk/payload]}]
                     eid)]
         ;; An empty file may have no chunk at all.
-        (when (or (= :chunks kind) (seq chunks))
+        (when (or (= :chunks kind) (seq chunks) (= 0 size))
           {:geschichte.git.object/oid oid
            :geschichte.git.object/type :blob
            :geschichte.git.object/size size
@@ -465,8 +465,10 @@
 
 (defn- stored-base
   ([store oid] (stored-base store oid nil))
-  ([store oid opts]
+  ([store oid {:keys [content-bases] :as opts}]
    (when-let [metadata (read-object* store oid opts)]
+     (when (and content-bases (:geschichte.git.object/chunks metadata))
+       (swap! content-bases conj oid))
      {:type (:geschichte.git.object/type metadata)
       :delta-depth (:delta-depth metadata 0)
       :payload (:payload metadata)})))
@@ -541,8 +543,9 @@
 
 (defn- publish-pack-source!
   [store {:keys [chunks size]} indexed object-format
-   {:keys [remote refs verify-refs verify] :as opts}]
+   {:keys [remote refs verify-refs verify content-bases] :as opts}]
   (let [conn (:conn store)
+        content-bases (some-> content-bases deref not-empty)
         ;; A fetch that brings nothing new still answers with an empty pack.
         duplicate? (or (zero? (:count indexed))
                        (same-pack? store (:checksum indexed) object-format))
@@ -563,12 +566,13 @@
                  :geschichte.chunk/payload payload})
               chunks)
         pack-tx (when-not duplicate?
-                  [{:geschichte.git.pack/id pack-id
-                    :geschichte.git.pack/size (long size)
-                    :geschichte.git.pack/checksum (:checksum indexed)
-                    :geschichte.git.pack/index-shards index-tx
-                    :geschichte.git.pack/chunks chunk-tx
-                    :geschichte.git.pack/object-format object-format}])
+                  [(cond-> {:geschichte.git.pack/id pack-id
+                            :geschichte.git.pack/size (long size)
+                            :geschichte.git.pack/checksum (:checksum indexed)
+                            :geschichte.git.pack/index-shards index-tx
+                            :geschichte.git.pack/chunks chunk-tx
+                            :geschichte.git.pack/object-format object-format}
+                     content-bases (assoc :geschichte.git.pack/content-bases content-bases))])
         refs? (and remote (seq refs))
         with-pack (assoc store :manifest (atom nil) :unpublished pack-tx)
         _ (when verify (verify with-pack))
@@ -577,6 +581,7 @@
         tx-data (-> (if (and refs? verify-refs)
                       (schema/missing-ref-connection (d/schema @conn))
                       [])
+                    (into (when content-bases (schema/missing-git-content (d/schema @conn))))
                     (into pack-tx) (into refs-tx))]
     (budget/check! (:import-budget opts))
     (when (seq tx-data) (d/transact conn tx-data))
@@ -601,7 +606,7 @@
      store-or-conn
      (fn [store]
        (budget/check! (:import-budget opts))
-       (let [opts (or opts {})
+       (let [opts (assoc opts :content-bases (atom #{}))
              conn (:conn store)
              object-format (:object-format opts :sha1)
              sid (:store-id store)
