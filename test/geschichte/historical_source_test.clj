@@ -124,3 +124,18 @@
         (d/transact conn [[:db/retract (:db/id head) :geschichte.commit/snapshot (:geschichte.commit/snapshot head)]])
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown Geschichte commit" (repo/tree conn :head)))
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown Geschichte commit" (repo/tree-at conn (:geschichte.commit/id head))))))))
+
+(deftest content-of-two-paths-is-brought-once
+  (fixture/with-archive
+    :full
+    (fn [{:keys [conn c1 id]}]
+      (let [{:keys [db tree]} (repo/source-view conn c1)
+            entry (get tree "old.txt")
+            asked (atom [])
+            bring! #(repo/ensure-tree-content! conn {"a.txt" entry "b.txt" entry}
+                                               (fn [path _] (swap! asked conj path) db))]
+        (is (nil? (content/stored @conn id)))
+        (bring!)
+        (is (some? (content/stored @conn id)))
+        (bring!)
+        (is (= 1 (count @asked)))))))

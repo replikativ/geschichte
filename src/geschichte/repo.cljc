@@ -303,31 +303,36 @@
   ([conn tree source-db] (ensure-tree-content! conn tree source-db nil))
   ([conn tree source-db {:keys [merge-budget]}]
    (platform-async
-    (doseq [[path {:keys [content size] :as entry}] tree]
-      (budget/check! merge-budget)
-      (when-not (d/q '[:find ?e . :in $ ?id :where [?e :geschichte.content/id ?id]] @conn content)
-        (let [source (or (source-db path entry)
-                         (throw (ex-info "Selected entry has no content source" {:path path :content content})))
-              stored (when (content/same-store? source @conn) (content/stored-chunks source content merge-budget))
-              _ (when (and stored (not= size (:geschichte.content/size stored)))
-                  (throw (ex-info "Historical content size mismatch" {:path path})))]
-          (if stored
+    (let [;; One value for the whole tree: with a store on disk, reading `conn`
+          ;; costs far more than finding a file in its index.
+          before @conn
+          stored? (fn [db id] (seq (d/datoms db :avet :geschichte.content/id id)))]
+      (doseq [[path {:keys [content size] :as entry}] tree]
+        (budget/check! merge-budget)
+        ;; An earlier path may have brought the same content.
+        (when-not (or (stored? before content) (stored? @conn content))
+          (let [source (or (source-db path entry)
+                           (throw (ex-info "Selected entry has no content source" {:path path :content content})))
+                stored (when (content/same-store? source @conn) (content/stored-chunks source content merge-budget))
+                _ (when (and stored (not= size (:geschichte.content/size stored)))
+                    (throw (ex-info "Historical content size mismatch" {:path path})))]
+            (if stored
             ;; Its chunks are in the store already.
-            (do (budget/charge! merge-budget :merge-output-bytes size)
-                (await (transact-data conn (into (if (:geschichte.content/blob-oid stored)
-                                                   (schema/missing-git-content (d/schema @conn))
-                                                   [])
-                                                 [[:db.fn/call content/ensure-tx stored]]))))
-            (let [value (await (content/read-by-id (atom source) content
-                                                   {:sync? (:sync? execution/default-opts)
-                                                    :merge-budget merge-budget :read-db source}))]
-              (when-not (= size (bytes/length value))
-                (throw (ex-info "Historical content size mismatch" {:path path})))
-              (budget/charge! merge-budget :merge-output-bytes size)
-              (budget/check! merge-budget)
-              (when-not (= content (await (content/transact-content! conn value nil (constantly []))))
-                (throw (ex-info "Historical content identity mismatch" {:path path})))))
-          (budget/check! merge-budget))))
+              (do (budget/charge! merge-budget :merge-output-bytes size)
+                  (await (transact-data conn (into (if (:geschichte.content/blob-oid stored)
+                                                     (schema/missing-git-content (d/schema @conn))
+                                                     [])
+                                                   [[:db.fn/call content/ensure-tx stored]]))))
+              (let [value (await (content/read-by-id (atom source) content
+                                                     {:sync? (:sync? execution/default-opts)
+                                                      :merge-budget merge-budget :read-db source}))]
+                (when-not (= size (bytes/length value))
+                  (throw (ex-info "Historical content size mismatch" {:path path})))
+                (budget/charge! merge-budget :merge-output-bytes size)
+                (budget/check! merge-budget)
+                (when-not (= content (await (content/transact-content! conn value nil (constantly []))))
+                  (throw (ex-info "Historical content identity mismatch" {:path path})))))
+            (budget/check! merge-budget)))))
     tree)))
 
 (defn- change-kind [before after]
