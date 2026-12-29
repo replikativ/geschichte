@@ -280,6 +280,17 @@
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"size mismatch" (content/blob-oid conn id))))
           (finally (io/delete-file path)))))))
 
+(deftest an-interrupted-projection-is-completed
+  (with-repository
+    (fn [conn]
+      (let [value (noise 100000 26) id (commit! conn "video" value)]
+        ;; As a bounded push records it, without storing the objects.
+        (d/transact conn (for [[id oid] (:commits (project/project conn id))]
+                           {:geschichte.commit/id id :geschichte.commit/git-oid oid}))
+        (with-redefs-fn {#'store/commit-mapping-tx (fn [& _] (throw (ex-info "Interrupted" {})))}
+          #(is (thrown-with-msg? clojure.lang.ExceptionInfo #"Interrupted" (persist! conn id))))
+        (is (same? [value] (cloned-versions conn "video")))))))
+
 (deftest a-long-history-of-large-files-is-stored-in-batches
   (with-repository
     (fn [conn]

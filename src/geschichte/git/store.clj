@@ -429,6 +429,9 @@
 (defn- persist-graph*!
   [store {:keys [objects commits tx-data] :as graph}]
   (let [conn (:conn store)
+        ;; First what the objects refer to: a stored commit counts as complete, also
+        ;; if this is interrupted.
+        _ (when (seq tx-data) (d/transact conn tx-data))
         present (locate store (keys objects))
         missing (into (sorted-map)
                       (remove (fn [[oid _]] (contains? present oid)))
@@ -439,15 +442,14 @@
                 indexed (pack-read/scan (pack-source/byte-array-source bytes))]
             (persist-pack! store bytes indexed :sha1))
           0)
-        ;; Together, as a commit that is mapped counts as complete.
-        mapping-tx (into (vec tx-data) (commit-mapping-tx @conn commits))]
+        mapping-tx (commit-mapping-tx @conn commits)]
     (when (seq mapping-tx) (d/transact conn mapping-tx))
     (assoc graph :persisted persisted)))
 
 (defn persist-graph!
   "Persist a graph returned by `geschichte.git.project/project` and record each
-  Geschichte commit's corresponding Git OID, together with its `:tx-data` if it has
-  any. Existing OIDs deduplicate."
+  Geschichte commit's corresponding Git OID, after its `:tx-data` if it has any.
+  Existing OIDs deduplicate."
   [store-or-conn graph]
   (with-store store-or-conn #(persist-graph*! % graph)))
 
