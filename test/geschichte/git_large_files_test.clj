@@ -10,6 +10,7 @@
             [geschichte.code.project :as project-code]
             [geschichte.content :as content]
             [geschichte.git-http-server :as server]
+            [geschichte.git.checkout :as checkout]
             [geschichte.git.http-backend :as backend]
             [geschichte.git.object :as object]
             [geschichte.git.pack-write :as pack-write]
@@ -252,6 +253,16 @@
           (let [value (noise 200000 43) id (commit! other "video" value)]
             (is (= 0 (:shared (copy-commit! conn other id "main"))))
             (is (same? [value] (cloned-versions conn "video")))))))))
+
+(deftest a-checkout-from-the-objects-of-another-store
+  (with-repository
+    (fn [conn]
+      (with-repository
+        (fn [other]
+          (let [value (noise 200000 45) tip (persist! other (commit! other "video" value))]
+            (with-open [objects (store/open other)]
+              (checkout/materialize! conn tip {:object-store objects :copy-contents? true}))
+            (is (Arrays/equals ^bytes value ^bytes (repo/read conn "video")))))))))
 
 (deftest an-old-large-file-is-restored-without-reading-it
   (with-repository

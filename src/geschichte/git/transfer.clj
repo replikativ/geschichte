@@ -20,9 +20,11 @@
 
 (defn copy!
   "Copy the objects `oids` of the object store `source` to `destination`, where no ref
-  changes. `:known` is a predicate for OIDs that `destination` has, as
-  `reachable/missing` returns it. Takes the options of `store/import-pack-producer!`,
-  too, which checks what arrives.
+  changes: `receive-pack-server/update-refs!` then checks that nothing is missing.
+
+  `:known` is a predicate for OIDs that `destination` has, as `reachable/missing`
+  returns it. `:max-pack-objects` and `:delta-cache-bytes` are those of
+  `store/import-pack-producer!`.
 
   Between branches of one Datahike store, such as a workspace and the branch it was
   forked from, large files made here are not written again, only named. Returns how
@@ -50,5 +52,5 @@
                                  ([value offset length] (write! value offset length))))
                              {:known #(or (contains? shared %) (known %))})
           nil)
-        (dissoc opts :known)))
+        (select-keys opts [:max-pack-objects :delta-cache-bytes])))
      {:shared (count shared) :copied (count others)})))

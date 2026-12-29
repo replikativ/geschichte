@@ -54,7 +54,8 @@
         [[path {:mode (mode-long mode)
                 ::repo/read-content
                 (fn []
-                  (let [{:geschichte.git.object/keys [content size]} (store/object object-store oid)]
+                  ;; What the repository has in chunks already is not read again.
+                  (let [{:geschichte.git.object/keys [content size]} (some-> (::destination opts) deref (store/content-object oid))]
                     (if content
                       (do (budget/charge! (:import-budget opts) :checkout-bytes size)
                           {:content content :size size})
@@ -243,7 +244,8 @@
    (store/with-store
      (or object-store conn)
      (fn [object-store]
-       (let [{:keys [ids commits frontier tx]}
+       (let [opts (assoc opts ::destination conn)
+             {:keys [ids commits frontier tx]}
              (history conn object-store [oid] history-materialization-limit opts)
              id (ids oid)
              selected (commits oid)

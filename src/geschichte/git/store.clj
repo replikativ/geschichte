@@ -208,7 +208,7 @@
                :geschichte.git.object/pack pack})))
         packs))
 
-(defn- content-object
+(defn ^:no-doc content-object
   "The blob `oid` if it is a large file made here, by its `:content`. That is what
   has its chunks, see `:geschichte.content/blob-oid`."
   [db oid]
