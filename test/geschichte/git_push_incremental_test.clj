@@ -204,5 +204,5 @@
                (map #(String. ^bytes (store/read-payload conn %)) [a-oid b-oid])))
         (store/with-store
           conn
-          #(is (apply < (map :db/id (#'store/known-packs %)))
+          #(is (apply < (map :db/id (:packs (#'store/known-manifest %))))
                "the first copy is read first"))))))

@@ -15,6 +15,7 @@
             [geschichte.git.pack-write :as pack-write]
             [geschichte.git.project :as project]
             [geschichte.git.store :as store]
+            [geschichte.query :as query]
             [geschichte.repo :as repo]
             [geschichte.workspace :as workspace]
             [konserve.core :as k])
@@ -108,10 +109,11 @@
         (commit! conn "video" one)
         (commit! conn "video" two)
         (commit! conn "text" text)
+        (is (nil? (:geschichte.content/blob-oid (content/info conn (content-of conn "video")))))
+        (is (same? [one two] (cloned-versions conn "video")))
         (is (= (object/object-id :blob two)
                (:geschichte.content/blob-oid (content/info conn (content-of conn "video"))))
-            "Git's id is known as soon as the file is saved")
-        (is (same? [one two] (cloned-versions conn "video")))
+            "Git's id is recorded once Git knows the file")
         (is (same? [text] (cloned-versions conn "text")))
         (is (< (packed-bytes conn) 5000) "only commits and trees went into packs")
         (testing "and is found like any other object"
@@ -174,41 +176,20 @@
               (is (same? [one two three] (cloned-versions work "video")))
               (finally (d/release work)))))))))
 
-(defn- with-older-file
-  "Call `f` with a repository that has the `value` as \"video\", its content id, and
-  no record of what Git calls it."
-  [value f]
+(deftest a-large-file-that-the-target-has-already
   (with-repository
     (fn [conn]
-      (commit! conn "video" value)
-      (let [id (content-of conn "video")]
-        (d/transact conn [[:db/retract [:geschichte.content/id id] :geschichte.content/blob-oid
-                           (object/object-id :blob value)]])
-        (is (nil? (:geschichte.content/blob-oid (content/info conn id))))
-        (f conn id)))))
-
-(deftest files-from-before-git-ids-were-kept
-  (let [value (noise 100000 7)]
-    (testing "are named when a client needs them, and not stored again"
-      (with-older-file
-        value
-        (fn [conn id]
-          (let [chunks (chunk-count conn id)]
-            (is (same? [value] (cloned-versions conn "video")))
-            (repo/write! conn "again" value small-chunks)
-            (is (Arrays/equals ^bytes value ^bytes (repo/read conn "again")))
-            (is (= chunks (chunk-count conn id)))))))
-    (testing "are named by a publication if the target has them already"
-      (with-older-file
-        value
-        (fn [conn _]
-          (workspace/fork! conn "work")
-          (let [work (d/connect (assoc (:config @conn) :branch (workspace/branch-key "work")))]
-            (try
-              (persist! work (commit! work "copy" value))
-              (workspace/publish! conn work)
-              (finally (d/release work))))
-          (is (same? [value] (cloned-versions conn "copy"))))))))
+      (let [value (noise 100000 7)
+            id (do (commit! conn "video" value) (content-of conn "video"))
+            chunks (chunk-count conn id)]
+        (with-workspace
+          conn "work"
+          (fn [work]
+            (persist! work (commit! work "copy" value))
+            (workspace/publish! conn work)))
+        (is (same? [value] (cloned-versions conn "copy")))
+        (repo/write! conn "again" value small-chunks)
+        (is (= chunks (chunk-count conn id)) "is not stored again")))))
 
 (deftest git-changes-a-large-file
   (with-repository
@@ -224,6 +205,30 @@
                      (git clone "push" "-q" "origin" "main")
                      (is (< (packed-bytes conn) 10000) "a delta against what is stored in chunks arrived"))))
         (is (same? [value (joined value (noise 300 9))] (cloned-versions conn "video")))))))
+
+(deftest packs-with-deltas-both-ways
+  (with-repository
+    (fn [conn]
+      (let [one (noise 200000 22) two (joined one (noise 300 23))]
+        (commit! conn "video" one)
+        (serving conn
+                 (fn [url directory]
+                   (git directory "clone" "-q" url "clone")
+                   (let [clone (io/file directory "clone")
+                         delta! (fn [base wanted]
+                                  (let [{:keys [out]} (shell/sh "git" "-C" (str clone) "pack-objects" "--stdout" "-q"
+                                                                :in (str "-" base "\n" (git clone "rev-parse" (str wanted ":video")) " video\n")
+                                                                :out-enc :bytes)]
+                                    (is (< 0 (alength ^bytes out) 5000))
+                                    (with-open [objects (store/open conn)] (store/import-pack! objects out))))]
+                     (io/copy two (io/file clone "video"))
+                     (git clone "commit" "-qam" "Append")
+                     (delta! (git clone "rev-parse" "HEAD~1") "HEAD")
+                     (delta! (git clone "rev-parse" "HEAD") "HEAD~1"))))
+        (with-open [objects (store/open conn)]
+          (doseq [value [one two]]
+            (is (Arrays/equals ^bytes value ^bytes (store/read-payload objects (object/object-id :blob value))))))
+        (is (same? [one] (cloned-versions conn "video")))))))
 
 (deftest a-damaged-file-is-not-sent
   (with-repository
@@ -250,6 +255,7 @@
                                          {:chunk-min-size 64 :chunk-size 128 :chunk-max-size 256})]
         (is (< 1000 (chunk-count conn id)) "Datahike pulls a thousand unless told otherwise")
         (is (Arrays/equals ^bytes value ^bytes (content/read-by-id conn id)))
+        (persist! conn (commit! conn "video" value))
         (with-open [objects (store/open conn)]
           (is (Arrays/equals ^bytes value ^bytes (store/read-payload objects (object/object-id :blob value)))))))))
 
@@ -343,6 +349,11 @@
             (commit! work "note" (object/utf8 "without it"))
             (workspace/publish! conn work)
             (persist! work (commit! work "note" (object/utf8 "later")))
+            ;; As a bounded push does, without storing the objects.
+            (d/transact conn (for [{:geschichte.commit/keys [id git-oid]} (query/commits @work)
+                                   :let [published (repo/commit-by-id conn id)]
+                                   :when (and published (nil? (:geschichte.commit/git-oid published)))]
+                               {:geschichte.commit/id id :geschichte.commit/git-oid git-oid}))
             (workspace/publish! conn work)))
         (serving conn
                  (fn [url directory]

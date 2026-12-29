@@ -403,22 +403,14 @@
 (defn- store-id [conn]
   (:id (:store (:config @conn))))
 
-(defn- chunk-metadata [compiled chunks blob-oid]
-  (cond->
-   {:geschichte.content/kind :chunks
-    :geschichte.content/chunks chunks
-    :geschichte.content/chunking-algorithm (:chunking-algorithm compiled)
-    :geschichte.content/chunking-version (long (:chunking-version compiled))
-    :geschichte.content/chunk-min-size (long (:chunk-min-size compiled))
-    :geschichte.content/chunk-size (long (:chunk-size compiled))
-    :geschichte.content/chunk-max-size (long (:chunk-max-size compiled))}
-    blob-oid (assoc :geschichte.content/blob-oid blob-oid)))
-
-(defn- blob-oid-of
-  "The id of `value` as a Git blob. ClojureScript leaves it to whoever serves the
-  repository, see `blob-oid`."
-  [value]
-  #?(:clj (git-object/object-id :blob value) :cljs nil))
+(defn- chunk-metadata [compiled chunks]
+  {:geschichte.content/kind :chunks
+   :geschichte.content/chunks chunks
+   :geschichte.content/chunking-algorithm (:chunking-algorithm compiled)
+   :geschichte.content/chunking-version (long (:chunking-version compiled))
+   :geschichte.content/chunk-min-size (long (:chunk-min-size compiled))
+   :geschichte.content/chunk-size (long (:chunk-size compiled))
+   :geschichte.content/chunk-max-size (long (:chunk-max-size compiled))})
 
 (defn ^:no-doc stored
   "What `db` has about the content `id`, for `entity-tx`, or nil."
@@ -438,6 +430,13 @@
       pack-id (assoc :geschichte.content/git-pack [:geschichte.git.pack/id pack-id])
       base-id (assoc :geschichte.content/base [:geschichte.content/id base-id])
       (seq chunks) (assoc :geschichte.content/chunks chunks))))
+
+(defn ^:no-doc chunked-tx
+  "Of the content `entity`, only what its chunks are and what Git calls them."
+  [entity]
+  (assoc (dissoc entity :geschichte.content/payload :geschichte.content/base
+                 :geschichte.content/git-oid :geschichte.content/git-pack)
+         :geschichte.content/kind :chunks :geschichte.content/depth 0))
 
 (defn ^:no-doc ensure-tx
   "Transaction function: make `db` have the chunked content `entity` and what Git
@@ -527,7 +526,7 @@
                                           {:geschichte.content/id id
                                            :geschichte.content/depth 0
                                            :geschichte.content/size (long logical-size)}
-                                          (chunk-metadata compiled chunks (blob-oid-of value)))
+                                          (chunk-metadata compiled chunks))
                                          (cond->
                                           {:geschichte.content/id id
                                            :geschichte.content/kind kind
@@ -615,7 +614,7 @@
                                        :geschichte.content/depth 0
                                        :geschichte.content/size
                                        (long logical-size)}
-                                      (chunk-metadata compiled chunks (blob-oid-of value)))
+                                      (chunk-metadata compiled chunks))
                                      git-content
                                      (assoc git-content
                                             :geschichte.content/id id
@@ -646,12 +645,10 @@
 
 #?(:clj
    (defn- chunking-input-stream
-     "Wrap `source` of `size` bytes, publishing exactly the bytes returned by each
-     read as chunks. Returns `[stream flush!]`; `flush!` publishes the final partial
-     chunk and returns `chunk-metadata`."
-     [conn source size compiled opts]
+     "Wrap `source`, publishing exactly the bytes returned by each read as chunks.
+     Returns `[stream flush!]`; `flush!` publishes the final partial chunk."
+     [conn source compiled opts]
      (let [max-size (:chunk-max-size compiled)
-           digest (git-object/digest :sha1 :blob size)
            state (volatile! {:buffer (byte-array (int max-size))
                              :used 0
                              :index 0
@@ -674,7 +671,6 @@
                                        :geschichte.chunk/payload payload-id
                                        :geschichte.chunk/size (long size)}))))
            capture! (fn [^bytes input offset length]
-                      (.update digest input (int offset) (int length))
                       (let [{next-detector :state cuts :cuts}
                             (chunk/scan (:detector @state) input offset length compiled)
                             end (+ offset length)]
@@ -711,10 +707,7 @@
            flush! (fn []
                     (when (pos? (:used @state))
                       (publish! (:buffer @state) (:used @state)))
-                    (when-not (= size (:offset @state))
-                      (throw (ex-info "The file changed while it was read"
-                                      {:type ::stream-size-mismatch :expected size :read (:offset @state)})))
-                    (chunk-metadata compiled (:chunks @state) (git-object/bytes->hex (.digest digest))))]
+                    (:chunks @state))]
        [stream flush!])))
 
 #?(:clj
@@ -771,7 +764,7 @@
               sid (store-id conn) token (guard/writing! sid)]
           (try
             (let [[bounded counted] (checked-input-stream source expected-size)
-                  [in flush!] (chunking-input-stream conn bounded expected-size compiled opts)
+                  [in flush!] (chunking-input-stream conn bounded compiled opts)
                   id (blob/blob-id in)]
               ;; Require EOF even if a future hash implementation stops early.
               (when-not (neg? (.read ^InputStream bounded))
@@ -780,7 +773,7 @@
                 (throw (ex-info "Stream is shorter than its declared size" {:type ::stream-size-mismatch})))
               (when (and expected-content (not= expected-content id))
                 (throw (ex-info "Stream content identity changed" {:type ::stream-content-mismatch})))
-              (let [metadata (flush!) existing (content-entity @conn id)]
+              (let [chunks (flush!) existing (content-entity @conn id)]
                 (when (and existing (not= expected-size (:geschichte.content/size existing)))
                   (throw (ex-info "Stored content size disagrees with checked stream" {:type ::stream-size-mismatch})))
                 (if existing
@@ -791,7 +784,7 @@
                                   [(merge {:geschichte.content/id id
                                            :geschichte.content/depth 0
                                            :geschichte.content/size (long @counted)}
-                                          metadata)]
+                                          (chunk-metadata compiled chunks))]
                                   (tx-fn id)) opts))
                 id))
             (finally (guard/done! sid token))))))))
@@ -818,20 +811,20 @@
           (let [sid (store-id conn)
                 token (guard/writing! sid)]
             (try
-              (let [[id metadata]
+              (let [[id compiled chunks]
                     (with-open [source (FileInputStream. file)]
                       (let [compiled (chunk/options opts)
                             [in flush!] (chunking-input-stream
-                                         conn source logical-size compiled opts)
+                                         conn source compiled opts)
                             id (blob/blob-id in)]
-                        [id (flush!)]))]
+                        [id compiled (flush!)]))]
                 (if (content-entity @conn id)
                   (do (transact-data conn (vec (tx-fn id)) opts) id)
                   (let [entity (merge
                                 {:geschichte.content/id id
                                  :geschichte.content/depth 0
                                  :geschichte.content/size (long logical-size)}
-                                metadata)]
+                                (chunk-metadata compiled chunks))]
                     (transact-data conn (publication-tx @conn [entity] (tx-fn id)) opts)
                     id)))
               (finally

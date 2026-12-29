@@ -16,8 +16,6 @@
             [datahike.versioning :as versioning]
             [geschichte.async :as execution]
             [geschichte.content :as content]
-            #?@(:clj [[geschichte.git.reachable :as reachable]
-                      [geschichte.git.store :as git-store]])
             [geschichte.merge.core :as graph]
             [geschichte.query :as query]
             [geschichte.repo :as repo]
@@ -271,127 +269,83 @@
   as `geschichte.git.store` reads them."
   [source target]
   (let [packs #(d/q '[:find ?id ?e :where [?e :geschichte.git.pack/id ?id]] %)
-        known (into #{} (map first) (packs target))
-        pattern (cond-> query/git-pack-pattern
-                  (contains? (d/schema source) :geschichte.git.pack/content-bases)
-                  (conj [:geschichte.git.pack/content-bases :limit nil]))]
+        known (into #{} (map first) (packs target))]
     (into []
           (comp (clojure.core/remove (comp known first))
-                (map (fn [[_ eid]] (d/pull source pattern eid))))
+                (map (fn [[_ eid]] (d/pull source query/git-pack-pattern eid))))
           (sort-by second (packs source)))))
 
-(defn- blob-oids
-  "The ids that Git has for contents of `db`, by content."
-  [db]
-  (when (contains? (d/schema db) :geschichte.content/blob-oid)
-    (into {} (d/q '[:find ?id ?oid
-                    :where [?content :geschichte.content/blob-oid ?oid]
-                    [?content :geschichte.content/id ?id]] db))))
-
-(defn- earlier-chunked
-  "The chunked contents that Git reads for `commits` from the current database, as
-  they are in no pack, and that `target` can't give it yet. A commit that Git does
-  not know is projected from its snapshot later and needs none of this. With `packs?`
-  also those that the packs have deltas against."
-  [source target commits packs?]
-  (platform-async
-   (let [ready (or (blob-oids target) {})
-         wanted (into {} (comp (clojure.core/remove (comp ready key)) (map (juxt val key))) (blob-oids source))
-         bases (when (and packs? (seq wanted)
-                          (contains? (d/schema source) :geschichte.git.pack/content-bases))
-                 (filterv wanted (d/q '[:find [?oid ...] :where [_ :geschichte.git.pack/content-bases ?oid]] source)))
-         found (mapv wanted bases)
-         wanted (reduce dissoc wanted bases)
-         commits (filter :geschichte.commit/git-oid commits)]
-     #?(:clj
-        (if (or (empty? wanted) (empty? commits))
-          found
-          (git-store/with-store
-            (atom source)
-            #(into found (map wanted) (reachable/named-blobs % (map :geschichte.commit/git-oid commits) (keys wanted)))))
-        ;; Git objects can't be read here, and few such commits lack a snapshot.
-        :cljs
-        (loop [commits (seq commits) wanted (set (vals wanted)) found found]
-          (if (or (empty? wanted) (nil? commits))
-            found
-            (let [{:geschichte.commit/keys [id snapshot]} (first commits)
-                  _ (when-not snapshot
-                      (throw (ex-info "Only the JVM can publish this commit from Git together with large files"
-                                      {:commit id})))
-                  {:keys [tree]} (await (repo/source-view (atom source) id))
-                  here (into #{} (comp (keep (comp :content val)) (filter wanted)) tree)]
-              (recur (next commits) (set/difference wanted here) (into found here)))))))))
+(defn- missing-git-chunks
+  "The same for the large files that Git reads in chunks, see
+  `:geschichte.content/blob-oid`. Also all of them, whatever commit or pack needs
+  them."
+  [source target]
+  (let [named #(when (contains? (d/schema %) :geschichte.content/blob-oid)
+                 (d/q '[:find ?id ?oid
+                        :where [?content :geschichte.content/blob-oid ?oid]
+                        [?content :geschichte.content/id ?id]] %))
+        known (into #{} (map first) (named target))]
+    (into []
+          (comp (map first) (clojure.core/remove known)
+                (map #(vector :db.fn/call content/ensure-tx (content/chunked-tx (content/stored source %)))))
+          (named source))))
 
 (defn- transfer-data
   "What `target` lacks to have the commit `tip` of `source` with the files `tree`,
   which are in `content-source`."
   [source content-source target commits tip tree]
-  (platform-async
-   (let [reachable (reachable-ids commits tip)
-         ;; Ancestors imported from Git have no snapshot until one is selected.
-         target-catalog (query/commits target)
-         target-commits (cond-> (set (map :geschichte.commit/id target-catalog))
-                          (nil? (:geschichte.commit/snapshot (query/commit target tip)))
-                          (disj tip))
-         copied-commit-ids (->> reachable
-                                (clojure.core/remove target-commits) set)
-         copied-commits (->> copied-commit-ids (map commits)
-                             (sort-by (comp str :geschichte.commit/id)) vec)
-         target-content (set (d/q '[:find [?id ...]
-                                    :where [_ :geschichte.content/id ?id]]
-                                  target))
-         tree-content (keep (comp :content val) tree)
-         absent (fn [db ids]
-                  (clojure.core/remove (comp target-content :geschichte.content/id) (content-closure db ids)))
-         tip-content (vec (absent content-source tree-content))
-         ;; An imported ancestor may have only an OID until its first checkout,
-         ;; even when the tip needs no new file contents from Git.
-         packs? (or (some :geschichte.content/git-oid tip-content)
-                    (some :geschichte.commit/git-oid copied-commits))
-         ;; Git needs the whole history of what it knows. The target may have had the
-         ;; beginning of it since before Git did.
-         named-commits (when (some :geschichte.commit/git-oid copied-commits)
-                         (let [complete (into #{} (comp (filter :geschichte.commit/git-oid) (map :geschichte.commit/id))
-                                              target-catalog)]
-                           (into [] (comp (clojure.core/remove complete) (map commits)) reachable)))
-         earlier (await (earlier-chunked source target named-commits packs?))
-         tip-ids (into #{} (map :geschichte.content/id) tip-content)
-         copied-content (into tip-content
-                              (clojure.core/remove (comp tip-ids :geschichte.content/id))
-                              (absent source earlier))
-         ;; Which a snapshot may have from before Git had an id for them.
-         named (into [] (comp (filter #(or (target-content %) (tip-ids %)))
-                              (map #(content/stored source %)))
-                     earlier)]
-     {:reachable reachable
-      :copied-commits copied-commits
-      :copied-content copied-content
-      :tx-data
-      (vec
-       (concat
-        ;; An older target may lack attributes the copied commits carry.
-        (when (some #(or (:geschichte.commit/committer %)
-                         (:geschichte.commit/committer-time %)
-                         (:geschichte.commit/first-parent %))
-                    copied-commits)
-          (schema/missing-commit-identity (d/schema target)))
-        (when (or packs? (some :geschichte.content/blob-oid (concat copied-content named)))
-          (schema/missing-git-content (d/schema target)))
-        (when packs?
-          (missing-packs source target))
-        ;; Establish identities before any base/parent lookup refs resolve.
-        (map (fn [entity]
-               {:geschichte.content/id (:geschichte.content/id entity)})
-             copied-content)
-        (map (fn [commit]
-               {:geschichte.commit/id (:geschichte.commit/id commit)})
-             copied-commits)
-        (map #(if (= :chunks (:geschichte.content/kind %))
-                [:db.fn/call content/ensure-tx %]
-                (content/entity-tx %))
-             copied-content)
-        (map (fn [entity] [:db.fn/call content/ensure-tx entity]) named)
-        (map commit-tx copied-commits)))})))
+  (let [reachable (reachable-ids commits tip)
+        ;; Ancestors imported from Git have no snapshot until one is selected.
+        target-commits (cond-> (set (map :geschichte.commit/id (query/commits target)))
+                         (nil? (:geschichte.commit/snapshot (query/commit target tip)))
+                         (disj tip))
+        copied-commit-ids (->> reachable
+                               (clojure.core/remove target-commits) set)
+        copied-commits (->> copied-commit-ids (map commits)
+                            (sort-by (comp str :geschichte.commit/id)) vec)
+        target-content (set (d/q '[:find [?id ...]
+                                   :where [_ :geschichte.content/id ?id]]
+                                 target))
+        tree-content (keep (comp :content val) tree)
+        copied-content (->> (content-closure content-source tree-content)
+                            (clojure.core/remove
+                             #(contains? target-content
+                                         (:geschichte.content/id %)))
+                            vec)
+        ;; An imported ancestor may have only an OID until its first checkout,
+        ;; even when the tip needs no new file contents from Git.
+        git? (or (some :geschichte.content/git-oid copied-content)
+                 (some :geschichte.commit/git-oid copied-commits))]
+    {:reachable reachable
+     :copied-commits copied-commits
+     :copied-content copied-content
+     :tx-data
+     (vec
+      (concat
+       ;; An older target may lack attributes the copied commits carry.
+       (when (some #(or (:geschichte.commit/committer %)
+                        (:geschichte.commit/committer-time %)
+                        (:geschichte.commit/first-parent %))
+                   copied-commits)
+         (schema/missing-commit-identity (d/schema target)))
+       (when (or git? (some :geschichte.content/blob-oid copied-content))
+         (schema/missing-git-content (d/schema target)))
+       (when git?
+         (missing-packs source target))
+       ;; Establish identities before any base/parent lookup refs resolve.
+       (map (fn [entity]
+              {:geschichte.content/id (:geschichte.content/id entity)})
+            copied-content)
+       (map (fn [commit]
+              {:geschichte.commit/id (:geschichte.commit/id commit)})
+            copied-commits)
+       (map #(if (= :chunks (:geschichte.content/kind %))
+               [:db.fn/call content/ensure-tx %]
+               (content/entity-tx %))
+            copied-content)
+       (when git?
+         (missing-git-chunks source target))
+       (map commit-tx copied-commits)))}))
 
 (defn- merge-data [conn parents tx-data]
   (io-result #?(:clj (d/merge-db conn parents tx-data)
@@ -574,7 +528,7 @@
           head (query/current-ref canonical-db)
           checked-out? (and (= ref head) (not= canonical-ref tip) (not (headless? canonical-db)))
           checkout (when checked-out? (await (publication-checkout canonical-db ref tree)))
-          transfer (await (transfer-data source-db (:db view) canonical-db commits tip tree))
+          transfer (transfer-data source-db (:db view) canonical-db commits tip tree)
           ref-entity (d/q '[:find ?ref .
                             :in $ ?name
                             :where [?ref :geschichte.ref/name ?name]]
@@ -696,7 +650,7 @@
           _ (when (seq conflicting-untracked)
               (throw (ex-info "Workspace advance would overwrite untracked files"
                               {:ref ref :paths conflicting-untracked})))
-          transfer (await (transfer-data source-db (:db view) target-db source-commits tip tree))
+          transfer (transfer-data source-db (:db view) target-db source-commits tip tree)
           ref-eid (d/q '[:find ?ref .
                          :in $ ?name
                          :where [?ref :geschichte.ref/name ?name]]

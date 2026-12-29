@@ -30,15 +30,12 @@
     :db/valueType :db.type/ref
     :db/cardinality :db.cardinality/one}
    ;; The other way round: the id as a Git blob of content that is stored here in
-   ;; chunks. Git clients are sent those, so that large files are stored once.
+   ;; chunks. Git clients are sent those, so that large files are stored once. It is
+   ;; there as soon as a stored Git object may refer to the blob, and not before.
    {:db/ident :geschichte.content/blob-oid
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one
-    :db/index true}
-   ;; Such blobs that a pack has deltas against, without having them.
-   {:db/ident :geschichte.git.pack/content-bases
-    :db/valueType :db.type/string
-    :db/cardinality :db.cardinality/many}])
+    :db/index true}])
 
 (def ^:private base-schema
   [;; Repository singleton. The symbolic head names a logical Geschichte ref;

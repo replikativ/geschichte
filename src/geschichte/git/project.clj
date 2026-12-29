@@ -217,7 +217,8 @@
         ;; The commit may be older than its file's name in Git, and the current
         ;; database may lack the file.
         (fn [db {:geschichte.content/keys [id] :as entity}]
-          (let [oid (content/blob-oid (atom db) id)]
+          (let [oid (or (:geschichte.content/blob-oid (content/stored @conn id))
+                        (content/blob-oid (atom db) id))]
             (when-not (store/stored? object-store oid)
               (vswap! batch update :tx-data
                       (fn [tx-data]

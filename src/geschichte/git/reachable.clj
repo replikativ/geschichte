@@ -299,28 +299,6 @@
        ;; What was asked for by name is sent whatever a filter says.
        :named named})))
 
-(defn named-blobs
-  "Those of the set `wanted` of blobs that the files of `commits` name. Each tree is
-  read once, and none after all are found. Commits that are not stored are skipped."
-  [object-store commits wanted]
-  (let [seen (HashSet.) pending (ArrayDeque.)]
-    (loop [commits (filter #(= 40 (count %)) commits) wanted (set wanted) found #{}]
-      (cond
-        (empty? wanted) found
-        (not (.isEmpty pending))
-        (let [here (volatile! [])]
-          (some-> (:payload (read-stored object-store (.pop pending)))
-                  (each-entry! (fn [oid tree?]
-                                 (cond (not tree?) (when (wanted oid) (vswap! here conj oid))
-                                       (.add seen oid) (.push pending oid)))))
-          (recur commits (reduce disj wanted @here) (into found @here)))
-        (seq commits)
-        (let [oid (first commits)
-              tree (some->> (:payload (read-stored object-store oid)) (parse-commit oid) :tree)]
-          (when (and tree (.add seen tree)) (.push pending tree))
-          (recur (rest commits) wanted found))
-        :else found))))
-
 (defn missing
   "What a receiver holding the complete history of `haves` lacks of `wants`.
 
