@@ -196,6 +196,15 @@ send, and receive it under the same rules:
 ;; => {:updates [{:ref ... :old nil :new tip}]}, with an :error if refused
 ```
 
+In one process, `geschichte.git.transfer/copy!` takes the objects from one object
+store to the other without a file between them. Among branches of one Datahike
+store, large files made in Geschichte are then not written again:
+
+```clojure
+(transfer/copy! destination objects oids {:known known?})
+;; => {:shared 1 :copied 12}
+```
+
 `:old` is the OID the ref must have. `:authorize` works as `:authorize-push`
 above. Without it every update is allowed, also one that is no fast-forward.
 With `:atomic? true` all updates are made or none.

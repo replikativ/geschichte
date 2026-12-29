@@ -5,6 +5,7 @@
             [datahike.api :as d]
             [datahike.blob :as blob]
             [datahike.gc-guard :as guard]
+            [datahike.store :as store]
             [geschichte.async :as execution]
             [geschichte.query :as query]
             [geschichte.bytes :as bytes]
@@ -437,6 +438,17 @@
   (when-let [eid (:e (first (d/datoms db :avet :geschichte.content/id id)))]
     (d/pull db (query/with-git-content db content-pattern) eid)))
 
+(defn ^:no-doc stored-chunks
+  "`stored` if the content is kept in chunks, else nil. The budget `operation`, which
+  may be nil, counts them before they are read."
+  [db id operation]
+  (let [eid (:e (first (d/datoms db :avet :geschichte.content/id id)))]
+    (when (and eid (= :chunks (:v (first (d/datoms db :eavt eid :geschichte.content/kind)))))
+      (budget/charge! operation :content-visits 1)
+      (doseq [_ (when operation (d/datoms db :eavt eid :geschichte.content/chunks))]
+        (budget/charge! operation :content-parts 1))
+      (stored db id))))
+
 (defn ^:no-doc entity-tx
   "The content `entity` of one database as it is transacted in another, which has
   the entities it refers to."
@@ -449,6 +461,13 @@
       pack-id (assoc :geschichte.content/git-pack [:geschichte.git.pack/id pack-id])
       base-id (assoc :geschichte.content/base [:geschichte.content/id base-id])
       (seq chunks) (assoc :geschichte.content/chunks chunks))))
+
+(defn ^:no-doc same-store?
+  "Whether two databases are branches or versions of one store, so that one can refer
+  to the payloads of the other."
+  [db other]
+  (let [identity-of #(some-> (get-in % [:config :store]) store/store-identity)]
+    (boolean (some->> (identity-of db) (= (identity-of other))))))
 
 (defn ^:no-doc chunked-tx
   "Of the content `entity`, only what its chunks are and what Git calls them."
@@ -582,7 +601,8 @@
 
      An item whose value is a blob in a stored Git pack says so with
      `:git {:oid oid :pack pack-id}`. It is then not stored again, unless it is
-     large enough for chunks, which can be read by range.
+     large enough for chunks, which can be read by range. An item with an `:id` in
+     place of a value is content that `conn` has.
 
      This JVM bulk boundary is intended for imports and checkouts. The portable
      single-content API remains the reference path for asynchronous CLJS hosts."
@@ -598,10 +618,12 @@
             (let [{:keys [entities publications ids]}
                   (reduce
                    (fn [{:keys [prepared] :as result}
-                        {:keys [value base-id tx-fn git]}]
-                     (let [id (blob/blob-id value)
+                        {:keys [value base-id tx-fn git] :as item}]
+                     (let [id (if (nil? value) (:id item) (blob/blob-id value))
                            known? (or (contains? prepared id)
                                       (content-entity @conn id))
+                           _ (when (and (nil? value) (not known?))
+                               (throw (ex-info "Unknown content" {:content id})))
                            [entity prepared]
                            (if known?
                              [nil prepared]

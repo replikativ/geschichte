@@ -55,12 +55,13 @@ is of the kind `:git` and names the object and the pack, but has no payload, so 
 checkout takes little more room than Git's own. Files of 4 MiB and more are stored
 again in chunks, which can be read by range. A file of that size made in Geschichte is
 stored in chunks only: its content entity also has its Git blob id
-(`:geschichte.content/blob-oid`),
-and the Git object store reads the chunks for that object. Content gets that id when a
-Git object that names it is stored; publishing or advancing a workspace copies all such
-files, as it does with packs. Only the JVM and the native `ges` read packs: check out
-with `:copy-contents? true` what ClojureScript will read. Repositories from before this
-keep their copies.
+(`:geschichte.content/blob-oid`), and the Git object store reads the chunks for that
+object. Content gets that id when a Git object that names it is stored; publishing or
+advancing a workspace copies all such files, as it does with packs. A merge, a checkout
+or `geschichte.git.transfer/copy!` that needs a chunked file from another branch of the
+same store writes only its content entity, not its bytes. Only the JVM and the native
+`ges` read packs: check out with `:copy-contents? true` what ClojureScript will read.
+Repositories from before this keep their copies.
 
 ## Required Datahike extension
 

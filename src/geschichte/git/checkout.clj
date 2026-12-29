@@ -54,12 +54,18 @@
         [[path {:mode (mode-long mode)
                 ::repo/read-content
                 (fn []
-                  (let [{bytes :payload pack :geschichte.git.object/pack}
-                        (stored-metadata object-store oid :blob opts)]
-                    (budget/charge! (:import-budget opts) :checkout-bytes (alength ^bytes bytes))
-                    (cond-> {:bytes bytes}
-                      (not (:copy-contents? opts))
-                      (assoc :git {:oid oid :pack (:geschichte.git.pack/id pack)}))))}]]))))
+                  ;; What the repository has in chunks already is not read again.
+                  (let [{:geschichte.git.object/keys [content size]} (some-> (::destination opts) deref (store/content-object oid))]
+                    (if content
+                      (do (budget/bound! (:import-budget opts) :object-bytes size)
+                          (budget/charge! (:import-budget opts) :checkout-bytes size)
+                          {::repo/stored #:geschichte.content{:id content :size size}})
+                      (let [{bytes :payload pack :geschichte.git.object/pack}
+                            (stored-metadata object-store oid :blob opts)]
+                        (budget/charge! (:import-budget opts) :checkout-bytes (alength ^bytes bytes))
+                        (cond-> {:bytes bytes}
+                          (not (:copy-contents? opts))
+                          (assoc :git {:oid oid :pack (:geschichte.git.pack/id pack)}))))))}]]))))
 
 (defn- tree-files
   ([object-store tree-oid object-format opts]
@@ -239,7 +245,8 @@
    (store/with-store
      (or object-store conn)
      (fn [object-store]
-       (let [{:keys [ids commits frontier tx]}
+       (let [opts (assoc opts ::destination conn)
+             {:keys [ids commits frontier tx]}
              (history conn object-store [oid] history-materialization-limit opts)
              id (ids oid)
              selected (commits oid)
