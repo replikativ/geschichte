@@ -200,12 +200,15 @@
        (sorted-map)))))
 
 (defn ^:no-doc with-git-content
-  "The pull `pattern` for content, extended by where in Git it is stored if `db`
-  knows that."
+  "The pull `pattern` for content, extended by what Git calls it and where in Git
+  it is stored if `db` knows that."
   [db pattern]
-  (cond-> pattern
-    (contains? (d/schema db) :geschichte.content/git-oid)
-    (conj :geschichte.content/git-oid {:geschichte.content/git-pack [:geschichte.git.pack/id]})))
+  (let [installed (d/schema db)]
+    (cond-> pattern
+      (contains? installed :geschichte.content/git-oid)
+      (conj :geschichte.content/git-oid {:geschichte.content/git-pack [:geschichte.git.pack/id]})
+      (contains? installed :geschichte.content/blob-oid)
+      (conj :geschichte.content/blob-oid))))
 
 (defn content
   ([db id] (content db id nil))
@@ -254,7 +257,7 @@
     [:geschichte.git.index/prefix
      :geschichte.git.index/count
      :geschichte.git.index/payload]}
-   {:geschichte.git.pack/chunks
+   {[:geschichte.git.pack/chunks :limit nil]
     [:geschichte.chunk/index
      :geschichte.chunk/offset
      :geschichte.chunk/size

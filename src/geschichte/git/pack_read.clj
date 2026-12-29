@@ -308,10 +308,6 @@
   (let [{:keys [size base data-offset]} (entry-prefix pack offset limit object-format)]
     (if base (delta-result-size pack data-offset limit) size)))
 
-(defn- object-digest [object-format type size]
-  (doto (MessageDigest/getInstance (digest-name object-format))
-    (.update ^bytes (object/utf8 (str (name type) " " size "\u0000")))))
-
 (defn- digest-range [pack start end object-format import-budget]
   (let [digest (MessageDigest/getInstance (digest-name object-format))]
     (loop [position (long start)]
@@ -459,7 +455,7 @@
         (recur following current)))))
 
 (defn- payload-oid [object-format type ^bytes payload]
-  (let [digest (object-digest object-format type (alength payload))]
+  (let [digest (object/digest object-format type (alength payload))]
     (.update ^MessageDigest digest payload 0 (alength payload))
     (.digest ^MessageDigest digest)))
 
@@ -517,7 +513,7 @@
                            :ofs-delta 6 :ref-delta 7)
                     object-type (when (<= code 4) storage-type)
                     digest (when object-type
-                             (object-digest object-format object-type size))
+                             (object/digest object-format object-type size))
                     inflated (inflate-at pack data-offset limit size false digest import-budget)
                     end (long (:end inflated))]
                 (aset-long offsets index (long position))
@@ -1181,7 +1177,7 @@
                          (when-not (#{:ofs-delta :ref-delta} storage-type)
                            storage-type)
                          digest (when object-type
-                                  (object-digest object-format object-type size))
+                                  (object/digest object-format object-type size))
                          inflated
                          (inflate-at pack data-offset limit size false digest import-budget)
                          entry

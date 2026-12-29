@@ -17,18 +17,21 @@
             [is.simm.partial-cps.async :refer [await]]
             #?(:clj [clojure.edn :as edn]
                :cljs [cljs.reader :as edn])
-            #?@(:clj [[geschichte.git.store :as git-store]
+            #?@(:clj [[geschichte.git.object :as git-object]
+                      [geschichte.git.store :as git-store]
                       [hasch.platform :as hasch-platform]]))
   #?(:cljs (:require-macros [geschichte.macros :refer [async+sync]]
                             [is.simm.partial-cps.async :refer [async]]))
   #?(:clj (:require [geschichte.macros :refer [async+sync]]
                     [is.simm.partial-cps.async :refer [async]]
                     [clojure.java.io :as io]))
-  #?(:clj (:import [java.io File FileInputStream FilterInputStream InputStream OutputStream]
+  #?(:clj (:import [java.io ByteArrayInputStream File FileInputStream FilterInputStream InputStream OutputStream
+                    SequenceInputStream]
                    [java.nio ByteBuffer]
                    [java.nio.charset CharacterCodingException CodingErrorAction
                     StandardCharsets]
-                   [java.util Arrays])))
+                   [java.security DigestInputStream MessageDigest]
+                   [java.util Arrays Enumeration])))
 
 (def default-options
   {:max-delta-depth 8
@@ -51,7 +54,7 @@
    :geschichte.content/chunk-min-size
    :geschichte.content/chunk-size
    :geschichte.content/chunk-max-size
-   {:geschichte.content/chunks
+   {[:geschichte.content/chunks :limit nil]
     [:geschichte.chunk/index :geschichte.chunk/offset
      :geschichte.chunk/payload
      :geschichte.chunk/size]}
@@ -262,6 +265,34 @@
                           (consume! value))))
                     true))))))
 
+#?(:clj
+   (defn blob-oid
+     "The id as a Git blob of the content `id`, which is stored in chunks. Reads one of
+     them at a time. Throws if together they are not that content: Git would take
+     whatever they are."
+     [conn id]
+     (let [conn (atom @conn)
+           {:geschichte.content/keys [size blob-oid] :as entity} (info conn id)]
+       (or blob-oid
+           (let [^MessageDigest digest (git-object/digest :sha1 :blob size)
+                 counted (volatile! 0)
+                 values (.iterator ^Iterable
+                         (eduction (map (fn [{:geschichte.chunk/keys [payload]}]
+                                          (let [value ^bytes (checked-payload conn payload execution/default-opts)]
+                                            (vswap! counted + (alength value))
+                                            (ByteArrayInputStream. value))))
+                                   (ordered-chunks entity)))
+                 in (DigestInputStream. (SequenceInputStream. (reify Enumeration
+                                                                (hasMoreElements [_] (.hasNext values))
+                                                                (nextElement [_] (.next values))))
+                                        digest)
+                 actual (blob/blob-id in)]
+             (when-not (= id actual)
+               (throw (ex-info "Reconstructed content hash mismatch" {:expected id :actual actual})))
+             (when-not (= size @counted)
+               (throw (ex-info "Reconstructed content size mismatch" {:content id :expected size :actual @counted})))
+             (git-object/bytes->hex (.digest digest)))))))
+
 (defn- range-integer? [value]
   #?(:clj (and (integer? value) (<= 0 value Long/MAX_VALUE))
      :cljs (and (number? value) (js/Number.isSafeInteger value) (<= 0 value))))
@@ -400,6 +431,57 @@
    :geschichte.content/chunk-size (long (:chunk-size compiled))
    :geschichte.content/chunk-max-size (long (:chunk-max-size compiled))})
 
+(defn ^:no-doc stored
+  "What `db` has about the content `id`, for `entity-tx`, or nil."
+  [db id]
+  (when-let [eid (:e (first (d/datoms db :avet :geschichte.content/id id)))]
+    (d/pull db (query/with-git-content db content-pattern) eid)))
+
+(defn ^:no-doc entity-tx
+  "The content `entity` of one database as it is transacted in another, which has
+  the entities it refers to."
+  [entity]
+  (let [base-id (get-in entity [:geschichte.content/base :geschichte.content/id])
+        pack-id (get-in entity [:geschichte.content/git-pack :geschichte.git.pack/id])
+        chunks (mapv #(dissoc % :db/id) (:geschichte.content/chunks entity))]
+    (cond-> (dissoc entity :db/id :geschichte.content/base :geschichte.content/git-pack
+                    :geschichte.content/chunks)
+      pack-id (assoc :geschichte.content/git-pack [:geschichte.git.pack/id pack-id])
+      base-id (assoc :geschichte.content/base [:geschichte.content/id base-id])
+      (seq chunks) (assoc :geschichte.content/chunks chunks))))
+
+(defn ^:no-doc chunked-tx
+  "Of the content `entity`, only what its chunks are and what Git calls them."
+  [entity]
+  (assoc (dissoc entity :geschichte.content/payload :geschichte.content/base
+                 :geschichte.content/git-oid :geschichte.content/git-pack)
+         :geschichte.content/kind :chunks :geschichte.content/depth 0))
+
+(defn ^:no-doc ensure-tx
+  "Transaction function: make `db` have the chunked content `entity` and what Git
+  calls it. It must decide in the writer, as chunks written twice would double the
+  file. Content that `db` has in another representation keeps that, beside the
+  chunks that Git clients are sent."
+  [db {:geschichte.content/keys [id blob-oid] :as entity}]
+  (let [{:geschichte.content/keys [kind chunks] :as known} (stored db id)]
+    (cond
+      (nil? kind) [(entity-tx entity)]
+      (not (or (= :chunks kind) (seq chunks)))
+      [(dissoc (entity-tx entity) :geschichte.content/kind :geschichte.content/payload
+               :geschichte.content/base :geschichte.content/depth)]
+      (and blob-oid (nil? (:geschichte.content/blob-oid known)))
+      [{:geschichte.content/id id :geschichte.content/blob-oid blob-oid}]
+      :else [])))
+
+(defn- publication-tx
+  "The new contents `entities`, then `tx-data`. Others may be saving the same."
+  [db entities tx-data]
+  (into (if (some #(or (:geschichte.content/git-oid %) (:geschichte.content/blob-oid %)) entities)
+          (schema/missing-git-content (d/schema db))
+          [])
+        cat [(map #(if (= :chunks (:geschichte.content/kind %)) [:db.fn/call ensure-tx %] %) entities)
+             tx-data]))
+
 (defn- store-byte-chunks! [conn value compiled opts]
   (async+sync (:sync? opts)
               (async
@@ -475,7 +557,7 @@
                                                   [:geschichte.content/id base])))]
                             (await
                              (transact-data
-                              conn (into [entity] (tx-fn id)) opts))
+                              conn (publication-tx @conn [entity] (tx-fn id)) opts))
                             id))))
            #(guard/done! sid token)
            opts))))))
@@ -485,7 +567,7 @@
      "How to refer to a value that is the Git object `oid` of `pack`, or nil if
      the pack isn't published in `db`."
      [db {:keys [oid pack]}]
-     (when (and oid (:db/id (d/entity db [:geschichte.git.pack/id pack])))
+     (when (and oid pack (:db/id (d/entity db [:geschichte.git.pack/id pack])))
        {:geschichte.content/kind :git
         :geschichte.content/git-oid oid
         :geschichte.content/git-pack [:geschichte.git.pack/id pack]
@@ -575,11 +657,7 @@
                          entity (update :entities conj entity))))
                    {:prepared {} :entities [] :publications [] :ids []}
                    items)
-                  tx-data (-> (if (some :geschichte.content/git-oid entities)
-                                (schema/missing-git-content (d/schema @conn))
-                                [])
-                              (into entities)
-                              (into publications))]
+                  tx-data (publication-tx @conn entities publications)]
               (when (seq tx-data) (d/transact conn tx-data))
               ids)
             (finally (guard/done! sid token))))))))
@@ -720,11 +798,13 @@
                 (if existing
                   (transact-data conn (vec (tx-fn id)) opts)
                   (transact-data conn
-                                 (into [(merge {:geschichte.content/id id
-                                                :geschichte.content/depth 0
-                                                :geschichte.content/size (long @counted)}
-                                               (chunk-metadata compiled chunks))]
-                                       (tx-fn id)) opts))
+                                 (publication-tx
+                                  @conn
+                                  [(merge {:geschichte.content/id id
+                                           :geschichte.content/depth 0
+                                           :geschichte.content/size (long @counted)}
+                                          (chunk-metadata compiled chunks))]
+                                  (tx-fn id)) opts))
                 id))
             (finally (guard/done! sid token))))))))
 
@@ -756,7 +836,11 @@
                             [in flush!] (chunking-input-stream
                                          conn source compiled opts)
                             id (blob/blob-id in)]
-                        [id compiled (flush!)]))]
+                        [id compiled (flush!)]))
+                    size (transduce (map :geschichte.chunk/size) + chunks)]
+                (when-not (= logical-size size)
+                  (throw (ex-info "The file changed while it was read"
+                                  {:type ::file-changed :file file :expected logical-size :actual size})))
                 (if (content-entity @conn id)
                   (do (transact-data conn (vec (tx-fn id)) opts) id)
                   (let [entity (merge
@@ -764,7 +848,7 @@
                                  :geschichte.content/depth 0
                                  :geschichte.content/size (long logical-size)}
                                 (chunk-metadata compiled chunks))]
-                    (transact-data conn (into [entity] (tx-fn id)) opts)
+                    (transact-data conn (publication-tx @conn [entity] (tx-fn id)) opts)
                     id)))
               (finally
                 (guard/done! sid token)))))))))

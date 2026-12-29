@@ -1,11 +1,13 @@
 (ns geschichte.git.project
   "Pure projection of Geschichte snapshots into canonical Git object graphs."
   (:require [clojure.string :as str]
+            [datahike.api :as d]
             [geschichte.content :as content]
             [geschichte.git.identity :as identity]
             [geschichte.git.object :as object]
             [geschichte.git.store :as store]
             [geschichte.repo :as repo]
+            [geschichte.schema :as schema]
             [geschichte.tree :as path-tree]))
 
 (defn- git-mode [mode]
@@ -150,6 +152,10 @@
   "Object bytes gathered before they are stored as one pack."
   (* 16 1024 1024))
 
+(def ^:private chunk-bytes
+  "About what the description of a chunk of a large file takes in a batch."
+  1024)
+
 (defn- pending-commits
   "Commits without a stored Git counterpart, ancestors first."
   [conn stored-oid commit-id]
@@ -181,13 +187,15 @@
 (defn persist-missing!
   "Store the Git objects of `commit-id` and its ancestors that are not stored
   yet, and record each commit's OID. Returns the `:oid` of `commit-id` and how
-  many `:commits` were projected.
+  many `:commits` were projected. Large files are not stored again: what Git calls
+  them is recorded, and their chunks are read when a client wants them.
 
   A commit projected once keeps its OID and is never projected again. At most
   about 16 MiB of new objects, or one larger file, are held at a time."
   [conn object-store commit-id]
   (let [oids (volatile! {})       ; commit id -> OID, projected by this call
-        batch (volatile! {:objects {} :bytes 0 :commits {}})
+        nothing {:objects {} :bytes 0 :commits {} :tx-data []}
+        batch (volatile! nothing)
         blob-oids (volatile! {})  ; content id -> blob OID
         stored-oid (fn [id]
                      (or (@oids id)
@@ -196,9 +204,9 @@
                            ;; last read the pack catalog.
                            (when (store/object object-store oid) oid))))
         flush! (fn []
-                 (when (or (seq (:objects @batch)) (seq (:commits @batch)))
+                 (when (some (comp seq @batch) [:objects :commits :tx-data])
                    (store/persist-graph! object-store (dissoc @batch :bytes))
-                   (vreset! batch {:objects {} :bytes 0 :commits {}})))
+                   (vreset! batch nothing)))
         add! (fn [type ^bytes payload]
                (let [oid (object/object-id type payload)]
                  (when-not (or (contains? (:objects @batch) oid)
@@ -209,9 +217,29 @@
                                        (update :bytes + (alength payload)))))
                    (when (> (:bytes @batch) batch-bytes) (flush!)))
                  oid))
+        name-chunks!
+        ;; The commit may be older than its file's name in Git, and the current
+        ;; database may lack the file.
+        (fn [db {:geschichte.content/keys [id] :as entity}]
+          (let [oid (or (:geschichte.content/blob-oid (content/stored @conn id))
+                        (content/blob-oid (atom db) id))]
+            (when-not (store/stored? object-store oid)
+              (vswap! batch
+                      (fn [{:keys [tx-data] :as batch}]
+                        (-> batch
+                            (assoc :tx-data
+                                   (conj (if (seq tx-data) tx-data (schema/missing-git-content (d/schema @conn)))
+                                         [:db.fn/call content/ensure-tx
+                                          (assoc entity :geschichte.content/blob-oid oid)]))
+                            (update :bytes + (* chunk-bytes (count (:geschichte.content/chunks entity)))))))
+              (when (> (:bytes @batch) batch-bytes) (flush!)))
+            oid))
         blob! (fn [db id]
                 (or (@blob-oids id)
-                    (let [oid (add! :blob (content/read-by-id (atom db) id))]
+                    (let [entity (content/stored db id)
+                          oid (if (= :chunks (:geschichte.content/kind entity))
+                                (name-chunks! db entity)
+                                (add! :blob (content/read-by-id (atom db) id)))]
                       (vswap! blob-oids assoc id oid)
                       oid)))
         learn-blobs!

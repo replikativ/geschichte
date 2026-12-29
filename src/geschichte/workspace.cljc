@@ -15,6 +15,7 @@
             [datahike.store :as store]
             [datahike.versioning :as versioning]
             [geschichte.async :as execution]
+            [geschichte.content :as content]
             [geschichte.merge.core :as graph]
             [geschichte.query :as query]
             [geschichte.repo :as repo]
@@ -247,65 +248,20 @@
               (get-in commit [:geschichte.commit/first-parent
                               :geschichte.commit/id])]))))
 
-(def ^:private content-pattern
-  [:geschichte.content/id
-   :geschichte.content/kind
-   :geschichte.content/payload
-   :geschichte.content/depth
-   :geschichte.content/size
-   :geschichte.content/chunking-algorithm
-   :geschichte.content/chunking-version
-   :geschichte.content/chunk-min-size
-   :geschichte.content/chunk-size
-   :geschichte.content/chunk-max-size
-   {:geschichte.content/base [:geschichte.content/id]}
-   {:geschichte.content/chunks
-    [:geschichte.chunk/index :geschichte.chunk/offset
-     :geschichte.chunk/payload :geschichte.chunk/size]}])
-
-(defn- content-entity [db id]
-  (d/pull db (query/with-git-content db content-pattern) [:geschichte.content/id id]))
-
 (defn- content-closure [db ids]
   (loop [pending (vec ids), seen #{}, result []]
     (if-let [id (peek pending)]
       (if (contains? seen id)
         (recur (pop pending) seen result)
-        (let [entity (content-entity db id)
+        (let [entity (content/stored db id)
               base-id (get-in entity [:geschichte.content/base
                                       :geschichte.content/id])]
-          (when-not (:geschichte.content/id entity)
+          (when-not entity
             (throw (ex-info "Published tree refers to unknown content"
                             {:content id})))
           (recur (cond-> (pop pending) base-id (conj base-id))
                  (conj seen id) (conj result entity))))
       result)))
-
-(defn- content-tx [entity]
-  (let [base-id (get-in entity [:geschichte.content/base
-                                :geschichte.content/id])
-        pack-id (get-in entity [:geschichte.content/git-pack :geschichte.git.pack/id])
-        chunks (mapv #(select-keys % [:geschichte.chunk/index
-                                      :geschichte.chunk/offset
-                                      :geschichte.chunk/payload
-                                      :geschichte.chunk/size])
-                     (:geschichte.content/chunks entity))]
-    (cond-> (select-keys entity
-                         [:geschichte.content/id
-                          :geschichte.content/kind
-                          :geschichte.content/payload
-                          :geschichte.content/depth
-                          :geschichte.content/size
-                          :geschichte.content/chunking-algorithm
-                          :geschichte.content/chunking-version
-                          :geschichte.content/chunk-min-size
-                          :geschichte.content/chunk-size
-                          :geschichte.content/chunk-max-size
-                          :geschichte.content/git-oid])
-      pack-id (assoc :geschichte.content/git-pack [:geschichte.git.pack/id pack-id])
-      base-id (assoc :geschichte.content/base
-                     [:geschichte.content/id base-id])
-      (seq chunks) (assoc :geschichte.content/chunks chunks))))
 
 (defn- missing-packs
   "The Git packs of `source` that `target` lacks, to be transacted. All of them,
@@ -319,7 +275,25 @@
                 (map (fn [[_ eid]] (d/pull source query/git-pack-pattern eid))))
           (sort-by second (packs source)))))
 
-(defn- transfer-data [content-source target commits tip tree]
+(defn- missing-git-chunks
+  "The same for the large files that Git reads in chunks, see
+  `:geschichte.content/blob-oid`. Also all of them, whatever commit or pack needs
+  them."
+  [source target]
+  (let [named #(when (contains? (d/schema %) :geschichte.content/blob-oid)
+                 (d/q '[:find ?id ?oid
+                        :where [?content :geschichte.content/blob-oid ?oid]
+                        [?content :geschichte.content/id ?id]] %))
+        known (into #{} (map first) (named target))]
+    (into []
+          (comp (map first) (clojure.core/remove known)
+                (map #(vector :db.fn/call content/ensure-tx (content/chunked-tx (content/stored source %)))))
+          (named source))))
+
+(defn- transfer-data
+  "What `target` lacks to have the commit `tip` of `source` with the files `tree`,
+  which are in `content-source`."
+  [source content-source target commits tip tree]
   (let [reachable (reachable-ids commits tip)
         ;; Ancestors imported from Git have no snapshot until one is selected.
         target-commits (cond-> (set (map :geschichte.commit/id (query/commits target)))
@@ -338,7 +312,10 @@
                              #(contains? target-content
                                          (:geschichte.content/id %)))
                             vec)
-        git-content? (some :geschichte.content/git-oid copied-content)]
+        ;; An imported ancestor may have only an OID until its first checkout,
+        ;; even when the tip needs no new file contents from Git.
+        git? (or (some :geschichte.content/git-oid copied-content)
+                 (some :geschichte.commit/git-oid copied-commits))]
     {:reachable reachable
      :copied-commits copied-commits
      :copied-content copied-content
@@ -351,12 +328,10 @@
                         (:geschichte.commit/first-parent %))
                    copied-commits)
          (schema/missing-commit-identity (d/schema target)))
-       (when git-content?
+       (when (or git? (some :geschichte.content/blob-oid copied-content))
          (schema/missing-git-content (d/schema target)))
-       ;; An imported ancestor may have only an OID until its first checkout,
-       ;; even when the tip needs no new file contents from Git.
-       (when (or git-content? (some :geschichte.commit/git-oid copied-commits))
-         (missing-packs content-source target))
+       (when git?
+         (missing-packs source target))
        ;; Establish identities before any base/parent lookup refs resolve.
        (map (fn [entity]
               {:geschichte.content/id (:geschichte.content/id entity)})
@@ -364,7 +339,12 @@
        (map (fn [commit]
               {:geschichte.commit/id (:geschichte.commit/id commit)})
             copied-commits)
-       (map content-tx copied-content)
+       (map #(if (= :chunks (:geschichte.content/kind %))
+               [:db.fn/call content/ensure-tx %]
+               (content/entity-tx %))
+            copied-content)
+       (when git?
+         (missing-git-chunks source target))
        (map commit-tx copied-commits)))}))
 
 (defn- merge-data [conn parents tx-data]
@@ -548,7 +528,7 @@
           head (query/current-ref canonical-db)
           checked-out? (and (= ref head) (not= canonical-ref tip) (not (headless? canonical-db)))
           checkout (when checked-out? (await (publication-checkout canonical-db ref tree)))
-          transfer (transfer-data (:db view) canonical-db commits tip tree)
+          transfer (transfer-data source-db (:db view) canonical-db commits tip tree)
           ref-entity (d/q '[:find ?ref .
                             :in $ ?name
                             :where [?ref :geschichte.ref/name ?name]]
@@ -670,7 +650,7 @@
           _ (when (seq conflicting-untracked)
               (throw (ex-info "Workspace advance would overwrite untracked files"
                               {:ref ref :paths conflicting-untracked})))
-          transfer (transfer-data (:db view) target-db source-commits tip tree)
+          transfer (transfer-data source-db (:db view) target-db source-commits tip tree)
           ref-eid (d/q '[:find ?ref .
                          :in $ ?name
                          :where [?ref :geschichte.ref/name ?name]]
