@@ -6,6 +6,8 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [geschichte.code :as code]
+            [geschichte.code.project :as project-code]
             [geschichte.content :as content]
             [geschichte.git-http-server :as server]
             [geschichte.git.http-backend :as backend]
@@ -55,6 +57,13 @@
                "-c" "user.email=grace@example.org" "-c" "commit.gpgsign=false" "-c" "gc.auto=0" args)]
     (when-not (zero? exit) (throw (ex-info err {:args args})))
     (str/trim out)))
+
+(defn- with-workspace
+  "Call `f` with a connection to the new workspace `name`."
+  [conn name f]
+  (workspace/fork! conn name)
+  (let [work (d/connect (assoc (:config @conn) :branch (workspace/branch-key name)))]
+    (try (f work) (finally (d/release work)))))
 
 (defn- serving [conn f]
   (let [directory (.toFile (Files/createTempDirectory "geschichte-large-" (make-array FileAttribute 0)))]
@@ -242,3 +251,130 @@
         (is (Arrays/equals ^bytes value ^bytes (content/read-by-id conn id)))
         (with-open [objects (store/open conn)]
           (is (Arrays/equals ^bytes value ^bytes (store/read-payload objects (object/object-id :blob value)))))))))
+
+(deftest imported-commits-that-reuse-a-large-file-are-published
+  (with-repository
+    (fn [conn]
+      (commit! conn "note" (object/utf8 "small"))
+      (let [value (noise 100000 13)]
+        (with-workspace
+          conn "work"
+          (fn [work]
+            (repo/create-ref! work "refs/heads/side")
+            (repo/checkout! work "refs/heads/side")
+            (persist! work (commit! work "video" value))
+            (repo/checkout! work "refs/heads/main")
+            (repo/write! work "draft" (noise 90000 14) small-chunks)
+            (serving work
+                     (fn [url directory]
+                       (git directory "clone" "-q" url "clone")
+                       (let [clone (io/file directory "clone")]
+                         (git clone "checkout" "-q" "origin/side" "--" "video")
+                         (git clone "commit" "-qm" "Take the video")
+                         (git clone "rm" "-q" "video")
+                         (git clone "commit" "-qm" "Drop it")
+                         (git clone "push" "-q" "origin" "main"))))
+            (workspace/publish! conn work)
+            (is (nil? (content/info conn (:content (get (repo/tree work :worktree) "draft")))))))
+        (serving conn
+                 (fn [url directory]
+                   (git directory "clone" "-q" url "clone")
+                   (let [clone (io/file directory "clone")]
+                     (is (= "" (git clone "fsck" "--strict" "--no-dangling")))
+                     (git clone "checkout" "-q" "main~1")
+                     (is (Arrays/equals ^bytes value (Files/readAllBytes (.toPath (io/file clone "video"))))))))))))
+
+(deftest a-target-may-store-the-same-bytes-otherwise
+  (doseq [mapped? [true false]]
+    (with-repository
+      (fn [conn]
+        (commit! conn "note" (object/utf8 "small"))
+        (let [value (noise 30000 15)]
+          (with-workspace
+            conn "work"
+            (fn [work]
+              (let [id (commit! work "video" value)] (when mapped? (persist! work id)))
+              (repo/write! conn "mine" value {:delta-ratio 0})
+              (is (= :full (:geschichte.content/kind (content/info conn (content-of work "video")))))
+              (workspace/publish! conn work)))
+          (is (same? [value] (cloned-versions conn "video")))
+          (is (Arrays/equals ^bytes value ^bytes (repo/read conn "video"))))))))
+
+(deftest an-empty-streamed-file
+  (with-repository
+    (fn [conn]
+      (let [id (content/transact-stream! conn (ByteArrayInputStream. (byte-array 0)) 0 (constantly []))]
+        (commit! conn "empty" (byte-array 0))
+        (is (= id (content-of conn "empty")))
+        (is (= [0] (map alength (cloned-versions conn "empty"))))))))
+
+(deftest an-unreadable-older-snapshot-does-not-stop-a-publication
+  (with-repository
+    (fn [conn]
+      (commit! conn "note" (object/utf8 "small"))
+      (let [one (noise 100000 16) two (noise 100000 17)]
+        (with-workspace
+          conn "work"
+          (fn [work]
+            (let [id (commit! work "video" one)]
+              (persist! work id)
+              (persist! work (commit! work "video" two))
+              (k/dissoc (:store @work) (:geschichte.commit/snapshot (repo/commit-by-id work id)) {:sync? true})
+              (workspace/publish! conn work))))
+        (is (same? [one two] (cloned-versions conn "video")))))))
+
+(deftest the-same-file-is-saved-several-times-at-once
+  (dotimes [round 5]
+    (with-repository
+      (fn [conn]
+        (let [value (noise 100000 (+ 20 round))
+              saves (mapv #(future (if (even? %)
+                                     (repo/write! conn (str "copy-" %) value small-chunks)
+                                     (content/transact-stream! conn (ByteArrayInputStream. value) (alength value)
+                                                               (constantly []) (dissoc small-chunks :chunk-threshold))))
+                          (range 6))]
+          (run! deref saves)
+          (is (Arrays/equals ^bytes value ^bytes (repo/read conn "copy-0"))))))))
+
+(def ^:private code-versions
+  [{"src/a.clj" (str "(ns a)\n" (apply str (map #(str "(defn f" % " [x] (inc x))\n") (range 200)))
+                     "(defn g [x] (f7 x))\n(defn- lone [x] x)")
+    "src/b.clj" "(ns b (:require [a :as other]))\n(defn h [x] (other/g x))"
+    "tool.py" "import hashlib\n\ndef mark(x):\n    return hashlib.md5(x)\n"}
+   {"src/a.clj" (str "(ns a)\n" (apply str (map #(str "(defn f" % " [x] (dec x))\n") (range 200)))
+                     "(defn g [x] (f8 x))\n(defn- lone [x] x)\n(defn- newer [x] x)")}])
+
+(defn- analysis
+  "What the code index and lesart say about `code-versions`, saved with `options`."
+  [options]
+  (with-repository
+    (fn [conn]
+      (let [ids (vec (for [[index files] (map-indexed vector code-versions)]
+                       (do (doseq [[path text] files] (repo/write! conn path (object/utf8 text) options))
+                           (repo/stage-all! conn)
+                           (:geschichte.commit/id (repo/commit! conn {:message (str "Version " index) :author "Ada <ada@example.org>"})))))
+            kind (:geschichte.content/kind (content/info conn (content-of conn "src/a.clj")))
+            indexed (select-keys (code/index! conn) [:commits :unreadable])
+            forms #(mapv (juxt :path :line :name :text) %)]
+        (with-open [project (project-code/of conn)]
+          [kind
+           {:ids (count ids) :indexed indexed
+            :definitions (forms (code/definitions conn "a/f7"))
+            :uses (forms (code/uses conn "a/f8"))
+            :history (mapv :message (code/history @conn "a/f7"))
+            :project-uses (forms (project-code/uses project "a/f8"))
+            :check (project-code/check project)
+            :check-since (project-code/check project (str (first ids)))
+            :python (project-code/check project nil {:python? true})}])))))
+
+(deftest code-analysis-does-not-depend-on-how-a-file-is-stored
+  (let [[kind whole] (analysis {:delta-ratio 0})
+        [chunked-kind chunked] (analysis (assoc small-chunks :chunk-threshold 1 :chunk-min-size 64 :chunk-size 128 :chunk-max-size 256))]
+    (is (= [:full :chunks] [kind chunked-kind]))
+    (is (= whole chunked))
+    (is (= ["src/a.clj" 9 "f7"] (take 3 (first (:definitions chunked)))))
+    (is (= 2 (count (:history chunked))))
+    (is (seq (:uses chunked)))
+    (is (seq (:project-uses chunked)))
+    (is (= [["a/lone" "a/newer"] ["a/newer"]] (map #(map :code (% chunked)) [:check :check-since])))
+    (is (= ["tool.py"] (distinct (map :path (:python chunked)))))))

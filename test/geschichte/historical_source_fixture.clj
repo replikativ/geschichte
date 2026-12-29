@@ -17,8 +17,7 @@
    :merge-parent (:geschichte.repo/merge-parent (query/repository @conn))})
 
 (defn with-archive
-  "Natural selected-tip publication leaves C1 and its representation historical,
-  unless that is `:chunks`."
+  "Natural selected-tip publication leaves C1 and its representation historical."
   ([kind f] (with-archive kind {} f))
   ([kind options f]
    (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write
@@ -51,9 +50,8 @@
                    (workspace/advance! canonical observer {:expected-checkpoint (d/commit-id @observer)})
                    (repo/create-ref! observer "archive" (repo/commit-by-id observer c1))
                    (is (= text (bytes/decode-utf8-strict (repo/read-at observer c1 "old.txt"))))
-                   (let [current? #(some? (d/q '[:find ?e . :in $ ?id :where [?e :geschichte.content/id ?id]] @observer %))]
-                     (is (= (= :chunks kind) (current? id)) "Git clients read chunks from the current database")
-                     (is (not (current? base-content))))
+                   (doseq [missing [id base-content]]
+                     (is (nil? (d/q '[:find ?e . :in $ ?id :where [?e :geschichte.content/id ?id]] @observer missing))))
                    (f {:conn observer :canonical canonical :worker worker :cfg cfg
                        :base base :c1 c1 :c2 c2 :id id :text text
                        :tip-path (or (:tip-path options) "tip.txt") :tip-text (or (:tip-text options) "tip\n")})))

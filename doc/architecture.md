@@ -56,8 +56,8 @@ checkout takes little more room than Git's own. Files of 4 MiB and more are stor
 again in chunks, which can be read by range. A file of that size made in Geschichte is
 stored in chunks only: its content entity also has its Git blob id
 (`:geschichte.content/blob-oid`), and the Git object store reads the chunks for that
-object. Unlike smaller files, those of earlier commits are therefore copied when a
-workspace is published or advanced. Publishing a workspace brings the packs
+object. When a workspace is published or advanced, those of earlier commits that Git
+knows already are therefore copied as well. Publishing a workspace brings the packs
 of its contents along. Only the JVM and the native `ges` read packs: check out with
 `:copy-contents? true` what ClojureScript will read. Repositories from before this
 keep their copies.

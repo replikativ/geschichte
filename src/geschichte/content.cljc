@@ -420,19 +420,11 @@
   [value]
   #?(:clj (git-object/object-id :blob value) :cljs nil))
 
-(defn- with-attributes
-  "`tx-data`, after the attributes for Git that `entities` need and `db` lacks."
-  [db entities tx-data]
-  (into (if (some #(or (:geschichte.content/git-oid %) (:geschichte.content/blob-oid %)) entities)
-          (schema/missing-git-content (d/schema db))
-          [])
-        cat [entities tx-data]))
-
 (defn ^:no-doc stored
-  "What `db` has about the content `id`, for `entity-tx`."
+  "What `db` has about the content `id`, for `entity-tx`, or nil."
   [db id]
-  (let [entity (d/pull db (query/with-git-content db content-pattern) [:geschichte.content/id id])]
-    (when (:geschichte.content/id entity) entity)))
+  (when-let [eid (:e (first (d/datoms db :avet :geschichte.content/id id)))]
+    (d/pull db (query/with-git-content db content-pattern) eid)))
 
 (defn ^:no-doc entity-tx
   "The content `entity` of one database as it is transacted in another, which has
@@ -450,14 +442,27 @@
 (defn ^:no-doc ensure-tx
   "Transaction function: make `db` have the chunked content `entity` and what Git
   calls it. It must decide in the writer, as chunks written twice would double the
-  file."
+  file. Content that `db` has in another representation keeps that, beside the
+  chunks that Git clients are sent."
   [db {:geschichte.content/keys [id blob-oid] :as entity}]
-  (let [known (stored db id)]
+  (let [{:geschichte.content/keys [kind chunks] :as known} (stored db id)]
     (cond
-      (nil? (:geschichte.content/kind known)) [(entity-tx entity)]
+      (nil? kind) [(entity-tx entity)]
+      (not (or (= :chunks kind) (seq chunks)))
+      [(dissoc (entity-tx entity) :geschichte.content/kind :geschichte.content/payload
+               :geschichte.content/base :geschichte.content/depth)]
       (and blob-oid (nil? (:geschichte.content/blob-oid known)))
       [{:geschichte.content/id id :geschichte.content/blob-oid blob-oid}]
       :else [])))
+
+(defn- publication-tx
+  "The new contents `entities`, then `tx-data`. Others may be saving the same."
+  [db entities tx-data]
+  (into (if (some #(or (:geschichte.content/git-oid %) (:geschichte.content/blob-oid %)) entities)
+          (schema/missing-git-content (d/schema db))
+          [])
+        cat [(map #(if (= :chunks (:geschichte.content/kind %)) [:db.fn/call ensure-tx %] %) entities)
+             tx-data]))
 
 (defn- store-byte-chunks! [conn value compiled opts]
   (async+sync (:sync? opts)
@@ -534,7 +539,7 @@
                                                   [:geschichte.content/id base])))]
                             (await
                              (transact-data
-                              conn (with-attributes @conn [entity] (tx-fn id)) opts))
+                              conn (publication-tx @conn [entity] (tx-fn id)) opts))
                             id))))
            #(guard/done! sid token)
            opts))))))
@@ -634,7 +639,7 @@
                          entity (update :entities conj entity))))
                    {:prepared {} :entities [] :publications [] :ids []}
                    items)
-                  tx-data (with-attributes @conn entities publications)]
+                  tx-data (publication-tx @conn entities publications)]
               (when (seq tx-data) (d/transact conn tx-data))
               ids)
             (finally (guard/done! sid token))))))))
@@ -781,13 +786,13 @@
                 (if existing
                   (transact-data conn (vec (tx-fn id)) opts)
                   (transact-data conn
-                                 (with-attributes
-                                   @conn
-                                   [(merge {:geschichte.content/id id
-                                            :geschichte.content/depth 0
-                                            :geschichte.content/size (long @counted)}
-                                           metadata)]
-                                   (tx-fn id)) opts))
+                                 (publication-tx
+                                  @conn
+                                  [(merge {:geschichte.content/id id
+                                           :geschichte.content/depth 0
+                                           :geschichte.content/size (long @counted)}
+                                          metadata)]
+                                  (tx-fn id)) opts))
                 id))
             (finally (guard/done! sid token))))))))
 
@@ -827,7 +832,7 @@
                                  :geschichte.content/depth 0
                                  :geschichte.content/size (long logical-size)}
                                 metadata)]
-                    (transact-data conn (with-attributes @conn [entity] (tx-fn id)) opts)
+                    (transact-data conn (publication-tx @conn [entity] (tx-fn id)) opts)
                     id)))
               (finally
                 (guard/done! sid token)))))))))

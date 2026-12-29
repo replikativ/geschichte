@@ -208,12 +208,13 @@
     (when-let [eid (:e (first (d/datoms db :avet :geschichte.content/blob-oid oid)))]
       (doseq [_ (when operation (d/datoms db :eavt eid :geschichte.content/chunks))]
         (budget/charge! operation :pack-metadata-parts 1))
-      (let [{:geschichte.content/keys [size chunks]}
-            (d/pull db [:geschichte.content/size
+      (let [{:geschichte.content/keys [size kind chunks]}
+            (d/pull db [:geschichte.content/size :geschichte.content/kind
                         {[:geschichte.content/chunks :limit nil]
                          [:geschichte.chunk/index :geschichte.chunk/size :geschichte.chunk/payload]}]
                     eid)]
-        (when (seq chunks)
+        ;; An empty file may have no chunk at all.
+        (when (or (= :chunks kind) (seq chunks))
           {:geschichte.git.object/oid oid
            :geschichte.git.object/type :blob
            :geschichte.git.object/size size

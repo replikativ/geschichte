@@ -266,8 +266,7 @@
                              (bridge/unwrap-result (<! (take-cps (repo/commit! worker {:message "tip"}))))
                              (bridge/unwrap-result (<! (take-cps (workspace/publish! canonical worker))))
                              (let [entry (get (bridge/unwrap-result (<! (take-cps (repo/tree-at canonical commit)))) "old")]
-                               (is (= (= :chunks kind)
-                                      (some? (d/q '[:find ?e . :in $ ?id :where [?e :geschichte.content/id ?id]] @canonical (:content entry)))))
+                               (is (nil? (d/q '[:find ?e . :in $ ?id :where [?e :geschichte.content/id ?id]] @canonical (:content entry))))
                                (let [historical (bridge/unwrap-result (<! (take-cps (repo/read-entry canonical entry commit))))]
                                  (is (= text (bytes/decode-utf8 historical))))
                                (bridge/unwrap-result (<! (take-cps (repo/restore-paths! canonical ["old"] {:source commit :staged? true}))))
