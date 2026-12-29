@@ -383,6 +383,51 @@
                             (consume! slice)))))
                     true))))))
 
+#?(:clj
+   (defn range-stream
+     "The `length` logical bytes from `offset` on as an InputStream, which reads one
+     chunk at a time. Checks what `consume-range-by-id!` checks."
+     ^InputStream [conn id offset length]
+     (let [conn (atom @conn)
+           {:geschichte.content/keys [size kind] :as entity}
+           (or (content-entity @conn id) (throw (ex-info "Unknown content" {:content id})))
+           _ (when-not (and (range-integer? offset) (range-integer? length) (<= offset size) (<= length (- size offset)))
+               (throw (ex-info "Logical content range is outside the file"
+                               {:content id :offset offset :length length :size size})))
+           end (+ (long offset) (long length))
+           ;; Functions that read one part each.
+           remaining (volatile!
+                      (cond
+                        (zero? (long length)) nil
+                        (= :chunks kind)
+                        (for [{:geschichte.chunk/keys [index payload] start :geschichte.chunk/offset known :geschichte.chunk/size}
+                              (range-chunks entity size)
+                              :when (and (< (long start) end) (> (+ (long start) (long known)) (long offset)))]
+                          (fn []
+                            (let [value ^bytes (checked-payload conn payload execution/default-opts)
+                                  from (max 0 (- (long offset) (long start)))]
+                              (when-not (= known (alength value))
+                                (throw (ex-info "Content chunk size mismatch" {:content id :index index})))
+                              (ByteArrayInputStream. value from (- (min (long known) (- end (long start))) from)))))
+                        :else [#(ByteArrayInputStream. (read-by-id conn id) (int offset) (int length))]))
+           current (volatile! (ByteArrayInputStream. (byte-array 0)))
+           advance! (fn [] (when-let [[part] (seq @remaining)]
+                             (vswap! remaining rest)
+                             (vreset! current (part))))]
+       (proxy [InputStream] []
+         (read
+           ([] (loop []
+                 (let [value (.read ^InputStream @current)]
+                   (if (and (neg? value) (advance!)) (recur) value))))
+           ([buffer] (.read ^InputStream this buffer 0 (alength ^bytes buffer)))
+           ([buffer start wanted]
+            (if (zero? (int wanted))
+              0
+              (loop []
+                (let [found (.read ^InputStream @current ^bytes buffer (int start) (int wanted))]
+                  (if (and (neg? found) (advance!)) (recur) found))))))
+         (close [] (vreset! remaining nil) (vreset! current (ByteArrayInputStream. (byte-array 0))))))))
+
 (defn- choose-representation [conn value base-id provided-opts]
   (let [opts (merge default-options (execution/opts provided-opts))]
     (async+sync (:sync? opts)

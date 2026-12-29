@@ -63,6 +63,9 @@ same store writes only its content entity, not its bytes. Only the JVM and the n
 `ges` read packs: check out with `:copy-contents? true` what ClojureScript will read.
 Repositories from before this keep their copies.
 
+Files that may have to be erased can be [beside the history](storage.md#files-beside-the-history),
+in a second database without history, with a Git LFS pointer in the repository.
+
 ## Required Datahike extension
 
 `:geschichte.commit/snapshot` is currently a UUID. Before history-window GC is

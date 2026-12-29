@@ -12,6 +12,7 @@
             [datahike.api :as d]
             [geschichte.git.cache :as cache]
             [geschichte.git.store :as store]
+            [geschichte.lfs.store :as lfs]
             [geschichte.projection :as projection]
             [geschichte.repo :as repo]
             [geschichte.server :as server]
@@ -46,7 +47,10 @@
       (with-open [^InputStream body (or body (InputStream/nullInputStream))]
         (if (or (= 500 status) (= "HEAD" (.getRequestMethod exchange)))
           (.sendResponseHeaders exchange status -1)
-          (do (.sendResponseHeaders exchange status 0)
+          (do (.sendResponseHeaders exchange status
+                                    (let [length (some-> (get headers "Content-Length") parse-long)]
+                                      ;; Zero stands for a length that is not known.
+                                      (cond (nil? length) 0 (zero? length) -1 :else length)))
               (try (.transferTo body (.getResponseBody exchange))
                    (catch IOException _ nil)))))))) ; the client is gone
 
@@ -72,7 +76,7 @@
   "The repositories in a directory: `ada/notes` is that of `directory/ada/notes`,
   as `ges init` would make it. Each is opened when it is first asked for."
   [directory]
-  {:directory directory :opened (atom {}) :cache (cache/create)})
+  {:directory directory :opened (atom {}) :large (atom {}) :cache (cache/create)})
 
 (defn- root ^File [{:keys [directory]} name] (io/file directory name))
 
@@ -96,7 +100,20 @@
                     (repo/set-config! conn "core.bare" "true"))
                   (get (swap! opened assoc name (store/open conn {:cache cache})) name))))))))
 
-(defn- close-repositories! [{:keys [opened cache]}]
+(defn- open-large!
+  "The store of a repository's large files, or nil if it has none and none is to be
+  made."
+  [{:keys [opened large]} name create?]
+  (or (get @large name)
+      (locking large
+        (or (get @large name)
+            (let [{:keys [conn]} (get @opened name)
+                  config (lfs/beside (:config @conn))]
+              (when (or create? (.exists (io/file (get-in config [:store :path]))))
+                (get (swap! large assoc name (lfs/open! config)) name)))))))
+
+(defn- close-repositories! [{:keys [opened large cache]}]
+  (run! lfs/close! (vals @large))
   (doseq [[_ {:keys [conn] :as object-store}] @opened]
     (store/close! object-store)
     ;; An index that was stopped may have left a transaction on its way.
@@ -163,8 +180,9 @@
     :public?  whether everyone may read everything
     :index?   whether to answer questions about the code, true by default
     :host, :port  127.0.0.1 and a free port by default
-    :max-pack-bytes  of a push, 2 GiB by default"
-  [{:keys [directory users public? index? max-pack-bytes] :or {index? true} :as opts}]
+    :max-pack-bytes  of a push, 2 GiB by default
+    :origin  the address clients reach the server by if a proxy hides it, for Git LFS"
+  [{:keys [directory users public? index? max-pack-bytes origin] :or {index? true} :as opts}]
   (let [users (or users (io/file directory "users.edn"))
         repositories (repositories directory)
         indexer (when index? (queries/indexer))
@@ -176,6 +194,8 @@
                   :may-update? #(if (checked-out? repositories %) "the branch is checked out" true)
                   :readers (when index? queries/readers)
                   :indexer indexer
+                  :lfs #(open-large! repositories %1 %2)
+                  :origin origin
                   :max-pack-bytes (or max-pack-bytes (* 2 1024 1024 1024))})]
     (assoc (start-http! handler opts) :repositories repositories :indexer indexer)))
 
@@ -188,6 +208,7 @@
   [["-d" "--dir DIRECTORY" "where the repositories are" :default "."]
    ["-p" "--port PORT" "port" :default 8080 :parse-fn parse-long]
    [nil "--host HOST" "address to listen at; 0.0.0.0 for all" :default "127.0.0.1"]
+   [nil "--origin URL" "what clients reach the server by, if a proxy hides it, like https://git.example.org"]
    [nil "--users FILE" "accounts; users.edn in the directory by default"]
    [nil "--public" "let everyone read everything"]
    [nil "--no-index" "answer no questions about the code"]
@@ -195,7 +216,7 @@
    ["-h" "--help"]])
 
 (defn -main [& args]
-  (let [{:keys [errors summary] {:keys [dir port host users public no-index token help]} :options}
+  (let [{:keys [errors summary] {:keys [dir port host origin users public no-index token help]} :options}
         (cli/parse-opts args options)
         users (io/file (or users (io/file dir "users.edn")))]
     (cond
@@ -203,7 +224,7 @@
       help (println (str "Serve a directory of Geschichte repositories to Git clients.\n\n" summary))
       token (println (add-token! users token))
       :else
-      (let [running (start! {:directory dir :port port :host host :users users :public? public :index? (not no-index)})]
+      (let [running (start! {:directory dir :port port :host host :origin origin :users users :public? public :index? (not no-index)})]
         (.addShutdownHook (Runtime/getRuntime) (Thread. ^Runnable #(stop! running)))
         (println (str "Serving " (.getCanonicalPath (io/file dir)) " at http://" host ":" (:port running) "/"))
         (when (empty? (read-users users)) (println "Nobody may push yet: see --token"))

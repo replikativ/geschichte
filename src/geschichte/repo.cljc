@@ -15,6 +15,7 @@
             [geschichte.content :as content]
             [geschichte.merge.text :as text]
             [geschichte.query :as query]
+            [geschichte.lfs :as lfs]
             [geschichte.schema :as schema]
             [geschichte.tree :as path-tree]
             [is.simm.partial-cps.async :refer [await]]
@@ -1371,11 +1372,12 @@
       (= ours base) theirs)))
 
 (defn- utf8-text
-  "The text in `value`, or nil if it is not UTF-8 or contains a NUL."
+  "The text in `value`, or nil if it is not UTF-8, contains a NUL, or is a pointer of
+  Git LFS, which stands for a file that has no lines."
   [value]
   (let [text (try (bytes/decode-utf8-strict value)
                   (catch #?(:clj Exception :cljs :default) _ nil))]
-    (when-not (or (nil? text) (str/includes? text "\u0000"))
+    (when-not (or (nil? text) (str/includes? text "\u0000") (lfs/parse-pointer text))
       text)))
 
 (defn content-merger
