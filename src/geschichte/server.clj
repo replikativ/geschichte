@@ -7,6 +7,7 @@
   `geschichte.server.standalone` is a small host that serves a directory."
   (:require [clojure.string :as str]
             [geschichte.git.http-backend :as http-backend]
+            [geschichte.lfs.http :as lfs-http]
             [geschichte.repo :as repo]
             [geschichte.server.queries :as queries]
             [jsonista.core :as json])
@@ -43,15 +44,16 @@
             {"WWW-Authenticate" (str "Basic realm=\"" realm "\", charset=\"UTF-8\"")}))
 
 (defn- route
-  "The `:repository` and either Git's `:service` or the `:question` of a path like
-  \"/ada/notes.git/info/refs\" or \"/ada/notes/-/uses\"."
+  "The `:repository` and Git's `:service`, the `:question`, or what is asked of Git LFS
+  as `:lfs`, of a path like \"/ada/notes.git/info/refs\", \"/ada/notes/-/uses\" or
+  \"/ada/notes.git/info/lfs/objects/batch\"."
   [prefix ^String uri]
   (when (str/starts-with? uri (str prefix "/"))
-    (when-let [[_ name service question]
-               (re-matches #"/((?:[\w.+~-]+/)*?[\w.+~-]+?)(?:\.git)?/(?:(info/refs|git-(?:upload-pack|receive-pack|upload-archive))|-/(\w+))"
+    (when-let [[_ name service lfs question]
+               (re-matches #"/((?:[\w.+~-]+/)*?[\w.+~-]+?)(?:\.git)?/(?:(info/refs|git-(?:upload-pack|receive-pack|upload-archive))|info/lfs/(objects/(?:batch|[0-9a-f]{64}))|-/(\w+))"
                            (subs uri (count prefix)))]
       (when-not (some #(or (= "-" %) (str/starts-with? % ".")) (str/split name #"/"))
-        {:repository name :service service :question question}))))
+        {:repository name :service service :lfs lfs :question question}))))
 
 (defn- parameters [query-string]
   (into {}
@@ -85,6 +87,13 @@
             (response status (ex-message error) (when (= 503 status) {"Retry-After" "10"}))
             (throw error)))))))
 
+(defn- lfs-url
+  "The address of Git LFS as the client sees it, who asked for `uri`, which ends with
+  `path`."
+  [origin {:keys [scheme headers ^String uri]} ^String path]
+  (str (or origin (str (name (or scheme :http)) "://" (get headers "host")))
+       (subs uri 0 (- (count uri) (count path)))))
+
 (defn handler
   "A Ring handler for repositories by their names, which may have slashes:
   \"/ada/notes.git\" is \"ada/notes\". At \"/ada/notes/-/\" it answers the questions
@@ -113,27 +122,43 @@
     :prefix     where the repositories are, like \"/git\"
     :realm      what a client shows when it asks for a password
     :max-pack-bytes  of a push
+    :lfs        the open `geschichte.lfs.store` for a repository's large files, or nil:
+                a function of its name and of whether to make one. Without it clients
+                are told that there is no Git LFS
+    :origin     like \"https://git.example.org\", what clients reach this server by. Git
+                LFS needs it if a proxy hides that; else it is what a request names
+    :max-file-bytes  of one large file
 
   Who may not read a repository is told that there is none, or asked for a
   password if they gave none."
-  [{:keys [open create! principal may? may-update? on-push readers indexer prefix realm max-pack-bytes]
+  [{:keys [open create! principal may? may-update? on-push readers indexer prefix realm max-pack-bytes
+           lfs origin max-file-bytes]
     :or {prefix "" realm "Geschichte" may-update? (constantly true)}}]
   (when (and readers (not indexer)) (throw (ex-info "Readers need an :indexer" {})))
   (fn [{:keys [uri query-string] :as request}]
-    (if-let [{:keys [repository service question]} (route prefix (or uri ""))]
+    (if-let [{:keys [repository service question] asked :lfs} (route prefix (or uri ""))]
       (let [who (principal request)
             may? (fn [op] (true? (may? {:principal who :repository repository :op op})))
+            read? (may? :read)
+            ;; This reads the body, so not for everyone.
+            request (if (and asked lfs read?) (lfs-http/prepare asked request) request)
             write? (or (= "git-receive-pack" service)
+                       (and asked (lfs-http/write? request))
                        (and (= "info/refs" service)
                             (= "git-receive-pack" (get (parameters query-string) "service"))))]
         (cond
-          (not (may? :read)) (if who (response 404 "Repository not found") (ask realm))
+          (not read?) (if who (response 404 "Repository not found") (ask realm))
           (and write? (not (may? :write)))
           (if who (response 403 "You may not write to this repository") (ask realm))
+          (and asked (nil? lfs)) (response 404 "There is no Git LFS here")
           :else
           (if-let [{:keys [conn] :as object-store} (or (open repository) (when (and write? create!) (create! repository)))]
             (cond
               question (answer object-store indexer readers question request)
+              asked (lfs-http/handle {:store #(lfs repository %)
+                                      :url (lfs-url origin request (str "/" asked))
+                                      :max-file-bytes max-file-bytes}
+                                     asked request)
               write?
               ((http-backend/handler
                 object-store

@@ -54,3 +54,36 @@ Full or delta representations reconstruct the complete value before slicing;
 historical or custom-threshold values can therefore require more memory. The
 caller remains responsible for authorization, operation lifetime and retaining
 the referenced content against garbage collection.
+
+## Files beside the history
+
+What is in the history stays there. Files that may have to be erased, like recordings,
+can be kept beside it: the history gets a pointer in the format of Git LFS, and
+`geschichte.lfs.store` the bytes.
+
+```clojure
+(require '[geschichte.lfs :as lfs] '[geschichte.lfs.store :as large])
+
+(def files (large/open! (large/beside config)))    ; config of the repository
+(def file (large/put! files in size))              ; {:oid "…" :size …}, reads a chunk at a time
+(lfs/pointer file)                                 ; the text to commit
+(lfs/attributes "*.mp4")                           ; the line for .gitattributes
+(large/open-stream files (:oid file) offset length)
+(large/erase! files (:oid file) {:by "ada" :reason "asked to"})
+```
+
+The store is a Datahike database of its own, without history, for all branches of a
+repository. Whoever replicates the repository gets only the pointers. Its files are in
+content-defined chunks, which files share.
+
+`erase!` retracts a file, collects the garbage of the store, and checks that its chunks
+are gone, but for those that other files have as well. If it is interrupted, `open!`
+finishes it. The commits with the pointer stay valid, a note of who erased it when stays,
+and the file is not taken again. It does not reach backups, clones, or what the disk
+below keeps of deleted files.
+
+One process may have a store open at a time, through one handle. It must be on disk or
+remote: Datahike does not collect the garbage of a store in memory. Copy it with the
+repository. What a failed upload leaves is removed. Files that no pointer leads to are not removed by themselves; `files` lists
+all there are. Pointers are never merged line by line: if both sides changed one, it is a
+conflict.

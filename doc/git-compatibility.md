@@ -94,6 +94,9 @@ Differences from Git:
   REF_DELTA bases outside an incoming thin pack are resolved through the
   existing exact-object store, so incremental fetches use the same bounded
   primitive scanner as full clones.
+- `ges` applies no filters of `.gitattributes`. Of a repository with Git LFS it checks
+  out the pointers, and a large file that it adds is in the history itself. The
+  [server](server.md#large-files) does speak Git LFS.
 - Pull accepts only explicit fast-forward-only behavior at the command layer.
 - `merge`, `checkout`, `switch` and `pull` keep local changes and untracked
   files as Git does, but `cherry-pick` and `rebase` still need a clean worktree.

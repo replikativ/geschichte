@@ -46,6 +46,26 @@ A repository made by a push has no checkout (`core.bare`). One that `ges init`
 made in the directory is served, too, but the branch checked out there cannot be
 pushed to.
 
+## Large files
+
+Clients with [Git LFS](https://git-lfs.com) can keep videos and other large files
+beside the history, which then has only a small pointer to each:
+
+```console
+$ git lfs track '*.mp4'
+$ git add .gitattributes call.mp4 && git commit -m 'A call' && git push
+```
+
+They use the account of the repository. Whoever may read it may read them, also in parts
+(`Range`), and whoever may write may add to them. There are no locks. The files are
+in a store next to that of the repository, `store-lfs`, which has to be part of its
+backups. Behind a proxy with TLS say `--origin https://git.example.org`, as clients are
+told the addresses of the files. A file can be [erased](storage.md#files-beside-the-history)
+for good; clients are then told so (410).
+
+`ges` does not use Git LFS yet: it shows the pointers, and adds large files to the
+history itself.
+
 ## Questions
 
 Below `/-/` of a repository are answers in JSON, or in EDN with
@@ -109,6 +129,8 @@ with `Retry-After`.
   :may-update? (fn [{:keys [principal repository ref kind fast-forward? push-options object-store]}]
                  (or (not= ref "refs/heads/main") fast-forward? "main cannot be rewritten"))
   :on-push   (fn [{:keys [principal repository updates push-options]}] …)
+  :lfs       (fn [name create?] (large-files-of name)) ; from geschichte.lfs.store/open!, or nil
+  :origin    "https://git.example.org"
   :prefix    "/git"})
 ```
 

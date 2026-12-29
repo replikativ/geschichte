@@ -14,6 +14,7 @@
             [geschichte.git-pack-index-test]
             [geschichte.git-pkt-line-test]
             [geschichte.git-wire-test]
+            [geschichte.lfs-pointer-test]
             [geschichte.merge-core-test]
             [geschichte.merge-node-test]
             [geschichte.merge.whitespace-test]
@@ -47,6 +48,7 @@
                   'geschichte.git-pack-index-test
                   'geschichte.git-pkt-line-test
                   'geschichte.git-wire-test
+                  'geschichte.lfs-pointer-test
                   'geschichte.merge-core-test
                   'geschichte.merge-node-test
                   'geschichte.merge.whitespace-test

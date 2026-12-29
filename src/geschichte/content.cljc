@@ -323,6 +323,18 @@
           (when-not (= offset logical-size) (invalid!))))
       ordered)))
 
+(defn- checked-range
+  "The chunks in order of an `entity` that is stored in chunks, once it is sure that the
+  range is in the content and its metadata make sense."
+  [{:geschichte.content/keys [id size kind] :as entity} offset length]
+  (when-not (and (range-integer? offset) (range-integer? length) (range-integer? size)
+                 (<= offset size) (<= length (- size offset)))
+    (throw (ex-info "Logical content range is outside the file"
+                    {:content id :offset offset :length length :size size})))
+  (when-not (#{:chunks :full :line-delta :git} kind)
+    (throw (ex-info "Unknown content representation" {:content id :kind kind})))
+  (when (= :chunks kind) (range-chunks entity size)))
+
 (defn consume-range-by-id!
   "Pass exactly `length` logical bytes starting at `offset` to `consume!`.
 
@@ -348,14 +360,8 @@
                         entity (or (await (content-entity @snapshot id opts))
                                    (throw (ex-info "Unknown content" {:content id})))
                         size (:geschichte.content/size entity)
-                        _ (when-not (and (range-integer? size) (<= offset size)
-                                         (<= length (- size offset)))
-                            (throw (ex-info "Logical content range is outside the file"
-                                            {:content id :offset offset :length length :size size})))
                         kind (:geschichte.content/kind entity)
-                        _ (when-not (#{:chunks :full :line-delta :git} kind)
-                            (throw (ex-info "Unknown content representation" {:content id :kind kind})))
-                        chunks (when (= :chunks kind) (range-chunks entity size))
+                        chunks (checked-range entity offset length)
                         end (+ offset length)]
                     (when (pos? length)
                       (if (= :chunks kind)
@@ -382,6 +388,53 @@
                             (await (consume! slice))
                             (consume! slice)))))
                     true))))))
+
+#?(:clj
+   (defn range-stream
+     "The `length` logical bytes from `offset` on as an InputStream, which reads one
+     chunk at a time. Checks what `consume-range-by-id!` checks."
+     ^InputStream [conn id offset length]
+     (let [conn (atom @conn)
+           {:geschichte.content/keys [kind] :as entity}
+           (or (content-entity @conn id) (throw (ex-info "Unknown content" {:content id})))
+           chunks (checked-range entity offset length)
+           end (+ (long offset) (long length))
+           ;; Functions that read one part each.
+           remaining (volatile!
+                      (cond
+                        (zero? (long length)) nil
+                        (= :chunks kind)
+                        (for [{:geschichte.chunk/keys [index payload] start :geschichte.chunk/offset known :geschichte.chunk/size}
+                              chunks
+                              :when (and (< (long start) end) (> (+ (long start) (long known)) (long offset)))]
+                          (fn []
+                            (let [value ^bytes (checked-payload conn payload execution/default-opts)
+                                  from (max 0 (- (long offset) (long start)))]
+                              (when-not (= known (alength value))
+                                (throw (ex-info "Content chunk size mismatch" {:content id :index index})))
+                              (ByteArrayInputStream. value from (- (min (long known) (- end (long start))) from)))))
+                        :else [(fn []
+                                 (let [value ^bytes (read-by-id conn id)]
+                                   (when-not (= (:geschichte.content/size entity) (alength value))
+                                     (throw (ex-info "Logical content size mismatch" {:content id})))
+                                   (ByteArrayInputStream. value (int offset) (int length))))]))
+           current (volatile! (ByteArrayInputStream. (byte-array 0)))
+           advance! (fn [] (when-let [[part] (seq @remaining)]
+                             (vswap! remaining rest)
+                             (vreset! current (part))))]
+       (proxy [InputStream] []
+         (read
+           ([] (loop []
+                 (let [value (.read ^InputStream @current)]
+                   (if (and (neg? value) (advance!)) (recur) value))))
+           ([buffer] (.read ^InputStream this buffer 0 (alength ^bytes buffer)))
+           ([buffer start wanted]
+            (if (zero? (int wanted))
+              0
+              (loop []
+                (let [found (.read ^InputStream @current ^bytes buffer (int start) (int wanted))]
+                  (if (and (neg? found) (advance!)) (recur) found))))))
+         (close [] (vreset! remaining nil) (vreset! current (ByteArrayInputStream. (byte-array 0))))))))
 
 (defn- choose-representation [conn value base-id provided-opts]
   (let [opts (merge default-options (execution/opts provided-opts))]

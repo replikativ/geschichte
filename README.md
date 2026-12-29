@@ -132,6 +132,7 @@ src/geschichte/
   fs.cljc              versioned filesystem over the repository
   content.cljc         content-addressed blobs; logical IDs, physical is a choice
   chunk.cljc           content-defined chunking for binary content
+  lfs/                 large files beside the history, for Git LFS clients
   diff.cljc            line-vector Myers/bisect over text
   merge/               three-way merge
   query.cljc           Datalog-shaped views (commits, refs, paths)
