@@ -59,7 +59,7 @@
                     (if content
                       (do (budget/bound! (:import-budget opts) :object-bytes size)
                           (budget/charge! (:import-budget opts) :checkout-bytes size)
-                          {:content content :size size})
+                          {::repo/stored #:geschichte.content{:id content :size size}})
                       (let [{bytes :payload pack :geschichte.git.object/pack}
                             (stored-metadata object-store oid :blob opts)]
                         (budget/charge! (:import-budget opts) :checkout-bytes (alength ^bytes bytes))

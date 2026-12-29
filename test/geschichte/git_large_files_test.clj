@@ -250,6 +250,19 @@
         (is (< (packed-bytes conn) 5000))
         (is (same? [one two] (cloned-versions conn "video")))))))
 
+(deftest nothing-is-shared-with-a-closed-store
+  (with-repository
+    (fn [conn]
+      (with-workspace
+        conn "work"
+        (fn [work]
+          (let [value (noise 100000 47) _ (persist! work (commit! work "video" value))
+                to (doto (store/open conn) store/close!)]
+            (with-open [from (store/open work)]
+              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"closed"
+                                    (transfer/copy! to from [(object/object-id :blob value)]))))
+            (is (nil? (content/stored @conn (content-of work "video"))))))))))
+
 (deftest a-large-file-moves-to-another-store
   (with-repository
     (fn [conn]

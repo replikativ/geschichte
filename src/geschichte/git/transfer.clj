@@ -33,26 +33,29 @@
   many of these were `:shared` and how many objects were `:copied`."
   ([destination source oids] (copy! destination source oids nil))
   ([destination source oids {:keys [known] :or {known (constantly false)} :as opts}]
-   (let [oids (into [] (distinct) oids)
-         shared (if (content/same-store? @(:conn source) @(:conn destination))
-                  (into {} (filter (comp :geschichte.git.object/content val)) (store/locate source oids))
-                  {})
-         others (into [] (remove shared) oids)]
+   (store/with-store
+     destination
+     (fn [destination]
+       (let [oids (into [] (distinct) oids)
+             shared (if (content/same-store? @(:conn source) @(:conn destination))
+                      (into {} (filter (comp :geschichte.git.object/content val)) (store/locate source oids))
+                      {})
+             others (into [] (remove shared) oids)]
      ;; First, as commits, trees and deltas refer to them.
-     (when (seq shared) (share-chunked! destination source shared))
-     (when (seq others)
-       (store/import-pack-producer!
-        destination
-        (fn [write!]
-          (pack-write/write! source others
-                             (proxy [OutputStream] []
-                               (write
-                                 ([value]
-                                  (if (bytes? value)
-                                    (write! value 0 (alength ^bytes value))
-                                    (write! (byte-array [(unchecked-byte value)]) 0 1)))
-                                 ([value offset length] (write! value offset length))))
-                             {:known #(or (contains? shared %) (known %))})
-          nil)
-        (select-keys opts [:max-pack-objects :delta-cache-bytes])))
-     {:shared (count shared) :copied (count others)})))
+         (when (seq shared) (share-chunked! destination source shared))
+         (when (seq others)
+           (store/import-pack-producer!
+            destination
+            (fn [write!]
+              (pack-write/write! source others
+                                 (proxy [OutputStream] []
+                                   (write
+                                     ([value]
+                                      (if (bytes? value)
+                                        (write! value 0 (alength ^bytes value))
+                                        (write! (byte-array [(unchecked-byte value)]) 0 1)))
+                                     ([value offset length] (write! value offset length))))
+                                 {:known #(or (contains? shared %) (known %))})
+              nil)
+            (select-keys opts [:max-pack-objects :delta-cache-bytes])))
+         {:shared (count shared) :copied (count others)})))))

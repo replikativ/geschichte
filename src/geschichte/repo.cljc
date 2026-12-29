@@ -1142,12 +1142,12 @@
 
 #?(:clj
    (defn- work-item [[path {:keys [mode] ::keys [read-content] :as entry}]]
-     (let [{:keys [bytes git content] known-size :size} (if read-content (read-content) entry)
+     (let [{:keys [bytes git] ::keys [stored]} (if read-content (read-content) entry)
            path (normalize-path path)
-           size (long (if (nil? bytes) known-size (bytes/length bytes)))
+           size (long (if stored (:geschichte.content/size stored) (bytes/length bytes)))
            mode (long (or mode default-mode))]
        {:value bytes
-        :id (when (nil? bytes) content)
+        :id (:geschichte.content/id stored)
         :base-id nil
         :git git
         :tx-fn (fn [id] [[:db.fn/call write-work-tx path id size mode]])})))
@@ -1155,7 +1155,7 @@
 (defn- write-files!
   "Write `[path entry]` pairs to the worktree in bounded batches. A Git checkout
   supplies ::read-content to load :bytes and :git only as each item is consumed, or
-  the :content and :size of what `conn` has already."
+  as ::stored the id and size of content that `conn` has already."
   [conn files]
   (platform-async
    #?(:clj
