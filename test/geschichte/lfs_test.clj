@@ -9,6 +9,7 @@
             [geschichte.content :as content]
             [geschichte.git.object :as object]
             [geschichte.lfs :as lfs]
+            [geschichte.lfs.http :as lfs-http]
             [geschichte.lfs.store :as store]
             [geschichte.repo :as repo]
             [geschichte.server :as server]
@@ -212,7 +213,12 @@
           (is (= [404] (map (comp :code :error) (second (batch bob "download" [pointer])))))
           (is (= 422 (:status (request port ada "PUT" other {:body video}))) "must be what it says")
           (is (= 200 (:status (request port ada "PUT" path {:body video})) (:status (request port ada "PUT" path {:body video}))))
-          (is (nil? (:actions (first (second (batch ada "upload" [pointer])))))))
+          (is (nil? (:actions (first (second (batch ada "upload" [pointer]))))))
+          (let [body (ByteArrayInputStream. video) files (get @(:large (:repositories running)) "ada/app")]
+            (is (= [200 0] [(:status (lfs-http/handle {:store (constantly files)} (str "objects/" oid)
+                                                      {:request-method :put :headers {"content-length" "5000000"} :body body}))
+                            (.available body)])
+                "all is read, also of a file that is there, or the client may see only that the connection is closed")))
         (testing "a download, whole and in parts"
           (is (same? video (:body (request port nil "GET" path))) "everyone may read here")
           (let [{:keys [status header body]} (part "10-19")]
@@ -224,8 +230,8 @@
           (is (= [200 "5000000" 0] (let [{:keys [status header body]} (request port bob "HEAD" path)]
                                      [status (header "content-length") (alength ^bytes body)]))))
         (testing "who may write"
-          (is (= 401 (:status (request port nil "PUT" path {:body video})) (first (batch nil "upload" [pointer]))))
-          (is (= 403 (:status (request port bob "PUT" path {:body video})) (first (batch bob "upload" [pointer]))))
+          (is (= 401 (:status (request port nil "PUT" path {:body (byte-array 5)})) (first (batch nil "upload" [pointer]))))
+          (is (= 403 (:status (request port bob "PUT" path {:body (byte-array 5)})) (first (batch bob "upload" [pointer]))))
           (is (= 200 (first (batch nil "download" [pointer])))))
         (testing "what is not there and what makes no sense"
           (is (= [404 422] (map (comp :code :error) (second (batch bob "download" [{:oid nowhere :size 1} (assoc pointer :size 1)])))))

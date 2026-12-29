@@ -7,7 +7,7 @@
             [geschichte.lfs :as lfs]
             [geschichte.lfs.store :as store]
             [jsonista.core :as json])
-  (:import [java.io ByteArrayInputStream InputStream]
+  (:import [java.io ByteArrayInputStream InputStream OutputStream]
            [java.nio.charset StandardCharsets]))
 
 (def ^:private max-request-bytes (* 1024 1024))
@@ -103,20 +103,28 @@
                   found (assoc "Content-Range" (str "bytes " from "-" to "/" size)))
        :body body})))
 
+(defn- drained
+  "The `answer`, once what the client still sends is read. Web servers close the
+  connection otherwise, and the client may see that instead of the answer."
+  [answer ^InputStream body]
+  (.transferTo body (OutputStream/nullOutputStream))
+  answer)
+
 (defn- upload! [{:keys [store max-file-bytes]} {:keys [headers ^InputStream body]} oid]
-  (let [size (some->> (get headers "content-length") (re-matches #"\d{1,18}") parse-long)]
+  (let [body (or body (InputStream/nullInputStream))
+        size (some->> (get headers "content-length") (re-matches #"\d{1,18}") parse-long)]
     (cond
       (nil? size) (refusal 411 "The length of the file is missing")
       (and max-file-bytes (< (long max-file-bytes) (long size))) (refusal 413 "This file is too large")
       :else
       (if-let [store (store true)]
         (try
-          (store/put! store (or body (InputStream/nullInputStream)) size {:oid oid})
-          (answer 200 {})
+          (store/put! store body size {:oid oid})
+          (drained (answer 200 {}) body)
           (catch clojure.lang.ExceptionInfo error
             (case (:type (ex-data error))
-              :geschichte.lfs.store/erased (refusal 410 erased)
-              (:geschichte.lfs.store/mismatch :geschichte.content/stream-size-mismatch) (refusal 422 (ex-message error))
+              :geschichte.lfs.store/erased (drained (refusal 410 erased) body)
+              (:geschichte.lfs.store/mismatch :geschichte.content/stream-size-mismatch) (drained (refusal 422 (ex-message error)) body)
               (throw error))))
         (refusal 404 "This repository takes no large files")))))
 

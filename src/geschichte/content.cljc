@@ -413,7 +413,11 @@
                               (when-not (= known (alength value))
                                 (throw (ex-info "Content chunk size mismatch" {:content id :index index})))
                               (ByteArrayInputStream. value from (- (min (long known) (- end (long start))) from)))))
-                        :else [#(ByteArrayInputStream. (read-by-id conn id) (int offset) (int length))]))
+                        :else [(fn []
+                                 (let [value ^bytes (read-by-id conn id)]
+                                   (when-not (= (:geschichte.content/size entity) (alength value))
+                                     (throw (ex-info "Logical content size mismatch" {:content id})))
+                                   (ByteArrayInputStream. value (int offset) (int length))))]))
            current (volatile! (ByteArrayInputStream. (byte-array 0)))
            advance! (fn [] (when-let [[part] (seq @remaining)]
                              (vswap! remaining rest)
