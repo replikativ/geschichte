@@ -93,10 +93,17 @@
     (mapv (fn [{:keys [name mode oid]}] {:name name :kind (kind mode) :mode mode :oid oid})
           (object/parse-tree (store/read-payload object-store oid)))))
 
-(defn- content ^bytes [object-store rev path]
+(def ^:private max-file-bytes
+  "Larger files are not sent, as they would have to fit in memory."
+  (* 64 1024 1024))
+
+(defn- content [object-store rev path]
   (let [{:keys [oid kind]} (entry-at object-store rev path)]
     (when-not (#{"file" "link"} kind) (refuse! 404 (str "Not a file: " path)))
-    (store/read-payload object-store oid)))
+    (let [found (store/read-payload-within object-store oid max-file-bytes)]
+      (when (= :too-large found)
+        (refuse! 422 (str "This file is too large for the server to send. Clone the repository instead: " path)))
+      found)))
 
 ;; ---------------------------------------------------------------------------
 ;; Differences
@@ -107,13 +114,15 @@
 
 (defn- text
   "The text of a file, or nil for other contents."
-  [^bytes payload]
-  (when (and (<= (alength payload) (long max-text-bytes))
+  [payload]
+  (when (and (not= :too-large payload)
+             (<= (alength ^bytes payload) (long max-text-bytes))
              (not-any? zero? (take 8000 payload)))
-    (String. payload "UTF-8")))
+    (String. ^bytes payload "UTF-8")))
 
 (defn- file-difference [object-store readers patch? [path [old new]]]
-  (let [[before after] (map #(when % (store/read-payload object-store %)) [old new])
+  (let [largest (max (long max-text-bytes) (long (or (when (some-> readers seq) (code/max-bytes path {:readers readers})) 0)))
+        [before after] (map #(when % (store/read-payload-within object-store % largest)) [old new])
         code (when (some-> readers seq)
                (try (code/diff path before after {:readers readers})
                     (catch Exception error {:errors {:diff (ex-message error)}})))

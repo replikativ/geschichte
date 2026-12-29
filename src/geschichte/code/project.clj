@@ -455,12 +455,11 @@
 (defn- text
   "Of a file that is a `blob` in a version, or nil. `:too-large` for one that is."
   [{:keys [object-store]} version path blob]
-  (let [stored (when (and blob (not (map? version))) (get (store/locate object-store [blob]) blob))]
-    (if (and stored (< (long longest) (long (store/stored-size object-store stored))))
+  (when-let [payload (cond (map? version) ((:read version) path)
+                           blob (store/read-payload-within object-store blob longest))]
+    (if (or (= :too-large payload) (< (long longest) (alength ^bytes payload)))
       :too-large
-      (when-let [^bytes payload (cond (map? version) ((:read version) path)
-                                      blob (store/read-payload object-store blob))]
-        (if (< (long longest) (alength payload)) :too-large (String. payload "UTF-8"))))))
+      (String. ^bytes payload "UTF-8"))))
 
 (defn- text-at [project version path]
   (let [found (text project version path (when-not (map? version) (get (files-in project version #(= path %)) path)))]

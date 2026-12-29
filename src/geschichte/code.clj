@@ -159,10 +159,20 @@
 (defn- reader-for [readers path] (readers (read/extension path)))
 (defn- tags [readers] (into #{} (map tag) (vals readers)))
 
-(defn- too-large? [{:keys [max-bytes]} ^bytes payload]
-  (> (alength payload) (or max-bytes default-max-bytes)))
+(defn- most-bytes [{:keys [max-bytes]}] (or max-bytes default-max-bytes))
 
-(defn- read-file [{:keys [read] :as reader} path ^bytes payload]
+(defn max-bytes
+  "How large a file at `path` may be so that one of the `:readers` reads it, nil if
+  none reads such files."
+  [path opts]
+  (some-> (reader-for (options->readers opts) path) most-bytes))
+
+(defn- too-large?
+  "`payload` is `:too-large` if it was not even read."
+  [reader payload]
+  (or (= :too-large payload) (> (alength ^bytes payload) (long (most-bytes reader)))))
+
+(defn- read-file [{:keys [read] :as reader} path payload]
   (if (too-large? reader payload)
     {:error "Too large"}
     (try (read path payload)
@@ -292,7 +302,8 @@
     (mapv f items)))
 
 (defn- file-reader
-  "Functions of the files whose bytes `payload` returns by path and blob. `:ahead!`
+  "Functions of the files whose bytes `payload` returns by path and blob, or
+  `:too-large`. `:ahead!`
   takes a lazy sequence of `[path blob]`, the files that `:read!` will be asked for,
   in about that order: `threads` read some of them before. Only the caller's thread
   calls `payload`.
@@ -324,10 +335,11 @@
                             (vswap! upcoming rest)
                             (let [reader (reader-for readers path) id (id-of reader path oid)]
                               (when-not (or (.containsKey known id) (.containsKey ahead id))
-                                (let [^bytes payload (payload-of path oid)
+                                (let [payload (payload-of path oid)
+                                      size (if (= :too-large payload) 0 (alength ^bytes payload))
                                       ^Callable task #(read-all reader path payload)]
-                                  (.put ahead id [(.submit threads task) (alength payload)])
-                                  (vswap! ahead-bytes + (alength payload)))))
+                                  (.put ahead id [(.submit threads task) size])
+                                  (vswap! ahead-bytes + size))))
                             (recur)))))
         ;; The version before is mostly the one read last.
         recent (volatile! ())
@@ -748,7 +760,9 @@
               {:ref ref :commit nil :commits 0 :unreadable {}})
             (let [commits (commits-to-index @conn object-store readers tip)
                   threads (reading-threads)
-                  reading (file-reader (fn [_ oid] (store/read-payload object-store oid)) readers threads)]
+                  reading (file-reader (fn [path oid]
+                                         (store/read-payload-within object-store oid (most-bytes (reader-for readers path))))
+                                       readers threads)]
               (try
                 ;; The newest first: they record their ancestors with them.
                 (doseq [{:keys [oid]} (rseq commits)]
@@ -1009,7 +1023,8 @@
 
 (defn diff
   "What differs between the bytes `before` and `after` of the file `path`,
-  either of them nil when there is no file. Needs no repository. A map with
+  either of them nil when there is no file, or `:too-large` when it has more than
+  `max-bytes` and was not read. Needs no repository. A map with
 
     :changes   forms that were added, removed or edited, as `:kind`, `:name`,
                `:defines`, and the text `:before` and `:after`, nil for none.
@@ -1788,7 +1803,9 @@
                            (changed-files object-store wanted? (tree from) (tree to)))
                payload (fn [version path blob]
                          (when blob
-                           (if (map? version) ((:read version) path) (store/read-payload object-store blob))))
+                           (if (map? version)
+                             ((:read version) path)
+                             (store/read-payload-within object-store blob (most-bytes (reader-for readers path))))))
                rows (into []
                           (comp
                            ;; Not all files at once in memory, and read by this thread alone.

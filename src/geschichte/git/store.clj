@@ -390,6 +390,18 @@
   ([store-or-conn oid] (read-payload store-or-conn oid nil))
   ([store-or-conn oid opts] (:payload (read-object store-or-conn oid opts))))
 
+(defn read-payload-within
+  "The payload of `oid` if it has at most `max-bytes`, else `:too-large`, which only
+  reads its header if the object is in this repository. Nil if there is none."
+  [{:keys [elsewhere] :as store} oid max-bytes]
+  (let [{:keys [payload]} (when elsewhere (elsewhere oid))
+        found (when-not payload (object store oid))
+        size (cond payload (alength ^bytes payload)
+                   found (stored-size store found))]
+    (cond (nil? size) nil
+          (< (long max-bytes) (long size)) :too-large
+          :else (or payload (:payload (read-object* store oid))))))
+
 (defonce ^{:private true
            :doc "The cache of `read-packed`. Its keys name the store and immutable
   values in it; the JVM may drop it when it needs the memory."}
