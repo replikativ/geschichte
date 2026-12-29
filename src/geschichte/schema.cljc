@@ -21,14 +21,20 @@
     :db/cardinality :db.cardinality/one}])
 
 (def git-content
-  "Attributes of content that is a blob in a stored Git pack. Installed like
-  `commit-identity`."
+  "Attributes of content that is a blob in a stored Git pack, or that Git knows as
+  a blob. Installed like `commit-identity`."
   [{:db/ident :geschichte.content/git-oid
     :db/valueType :db.type/string
     :db/cardinality :db.cardinality/one}
    {:db/ident :geschichte.content/git-pack
     :db/valueType :db.type/ref
-    :db/cardinality :db.cardinality/one}])
+    :db/cardinality :db.cardinality/one}
+   ;; The other way round: the id as a Git blob of content that is stored here in
+   ;; chunks. Git clients are sent those, so that large files are stored once.
+   {:db/ident :geschichte.content/blob-oid
+    :db/valueType :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/index true}])
 
 (def ^:private base-schema
   [;; Repository singleton. The symbolic head names a logical Geschichte ref;

@@ -1,0 +1,244 @@
+(ns geschichte.git-large-files-test
+  "Large files made in Geschichte are stored once, in chunks, and native Git
+  clients are sent those."
+  (:require [clojure.java.io :as io]
+            [clojure.java.shell :as shell]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [datahike.api :as d]
+            [geschichte.content :as content]
+            [geschichte.git-http-server :as server]
+            [geschichte.git.http-backend :as backend]
+            [geschichte.git.object :as object]
+            [geschichte.git.pack-write :as pack-write]
+            [geschichte.git.project :as project]
+            [geschichte.git.store :as store]
+            [geschichte.repo :as repo]
+            [geschichte.workspace :as workspace]
+            [konserve.core :as k])
+  (:import [java.io ByteArrayInputStream ByteArrayOutputStream]
+           [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]
+           [java.util Arrays Random]))
+
+(def ^:private small-chunks
+  {:chunk-threshold 20000 :chunk-min-size 2048 :chunk-size 8192 :chunk-max-size 32768})
+
+(defn- noise [size seed]
+  (let [value (byte-array size)]
+    (.nextBytes (Random. seed) value)
+    value))
+
+(defn- joined [& parts] (apply object/concat-bytes parts))
+
+(defn- with-repository [f]
+  (let [cfg {:store {:backend :memory :id (random-uuid)} :schema-flexibility :write
+             :keep-history? true :commit-graph? true}]
+    (d/create-database cfg)
+    (let [conn (d/connect cfg)]
+      (try
+        (repo/init! conn {:branch "refs/heads/main"})
+        (f conn)
+        (finally (d/release conn) (d/delete-database cfg))))))
+
+(defn- commit! [conn path value]
+  (repo/write! conn path value small-chunks)
+  (repo/stage-all! conn)
+  (:geschichte.commit/id (repo/commit! conn {:message path :author "Ada <ada@example.org>"})))
+
+(defn- persist! [conn id]
+  (with-open [objects (store/open conn)] (:oid (project/persist-missing! conn objects id))))
+
+(defn- git [directory & args]
+  (let [{:keys [exit out err]}
+        (apply shell/sh "git" "-C" (str directory) "-c" "user.name=Grace"
+               "-c" "user.email=grace@example.org" "-c" "commit.gpgsign=false" "-c" "gc.auto=0" args)]
+    (when-not (zero? exit) (throw (ex-info err {:args args})))
+    (str/trim out)))
+
+(defn- serving [conn f]
+  (let [directory (.toFile (Files/createTempDirectory "geschichte-large-" (make-array FileAttribute 0)))]
+    (try
+      (with-open [objects (store/open conn)]
+        (server/with-server (backend/handler objects {:authorize-push (constantly true)})
+          #(f % directory)))
+      (finally (run! io/delete-file (reverse (file-seq directory)))))))
+
+(defn- cloned-versions
+  "The bytes of `path` in every commit of a fresh native clone, oldest first."
+  [conn path]
+  (serving conn
+           (fn [url directory]
+             (git directory "clone" "-q" url "clone")
+             (let [clone (io/file directory "clone")]
+               (is (= "" (git clone "fsck" "--strict" "--no-dangling")))
+               (mapv (fn [oid]
+                       (git clone "checkout" "-q" oid)
+                       (Files/readAllBytes (.toPath (io/file clone path))))
+                     (str/split-lines (git clone "rev-list" "--reverse" "main" "--" path)))))))
+
+(defn- same? [expected actual]
+  (and (= (count expected) (count actual)) (every? true? (map #(Arrays/equals ^bytes %1 ^bytes %2) expected actual))))
+
+(defn- packed-bytes [conn]
+  (reduce + 0 (map first (d/q '[:find ?size ?p :where [?p :geschichte.git.pack/size ?size]] @conn))))
+
+(defn- chunk-count [conn id]
+  (count (d/q '[:find ?chunk :in $ ?id :where [?c :geschichte.content/id ?id]
+                [?c :geschichte.content/chunks ?chunk]] @conn id)))
+
+(defn- content-of [conn path]
+  (:content (get (repo/tree conn :head) path)))
+
+(deftest a-large-file-is-stored-once
+  (with-repository
+    (fn [conn]
+      (let [one (noise 200000 1)
+            two (joined (object/utf8 "a longer beginning") one)
+            text (object/utf8 (apply str (repeat 5000 "a line that shrinks\n")))]
+        (commit! conn "video" one)
+        (commit! conn "video" two)
+        (commit! conn "text" text)
+        (is (= (object/object-id :blob two)
+               (:geschichte.content/blob-oid (content/info conn (content-of conn "video"))))
+            "Git's id is known as soon as the file is saved")
+        (is (same? [one two] (cloned-versions conn "video")))
+        (is (same? [text] (cloned-versions conn "text")))
+        (is (< (packed-bytes conn) 5000) "only commits and trees went into packs")
+        (testing "and is found like any other object"
+          (with-open [objects (store/open conn)]
+            (let [oid (object/object-id :blob one)
+                  found (get (store/locate objects [oid]) oid)]
+              (is (= :blob (store/stored-type objects oid) (:geschichte.git.object/type (store/object objects oid))))
+              (is (= 200000 (store/stored-size objects found)))
+              (is (Arrays/equals ^bytes one ^bytes (store/read-payload objects oid)))
+              (is (= ::store/object-too-large
+                     (:type (ex-data (is (thrown? clojure.lang.ExceptionInfo
+                                                  (#'store/assemble objects (assoc found :geschichte.git.object/size 3000000000) nil))))))))))))))
+
+(deftest a-partial-clone-fetches-a-large-file-when-it-is-read
+  (with-repository
+    (fn [conn]
+      (let [value (noise 100000 2)]
+        (commit! conn "video" value)
+        (commit! conn "note" (object/utf8 "small"))
+        (serving conn
+                 (fn [url directory]
+                   (git directory "clone" "-q" "--no-checkout" "--filter=blob:limit=1k" url "clone")
+                   (let [clone (io/file directory "clone")]
+                     (is (str/includes? (git clone "rev-list" "--objects" "--missing=print" "main")
+                                        (str "?" (object/object-id :blob value))))
+                     (git clone "checkout" "-q" "main")
+                     (is (Arrays/equals ^bytes value (Files/readAllBytes (.toPath (io/file clone "video"))))))))))))
+
+(deftest every-published-version-arrives
+  (let [one (noise 100000 3) two (noise 110000 4) three (joined two (noise 500 5))]
+    (testing "from a workspace, also those that only its earlier commits have"
+      (with-repository
+        (fn [conn]
+          (commit! conn "note" (object/utf8 "small"))
+          (workspace/fork! conn "work")
+          (let [work (d/connect (assoc (:config @conn) :branch (workspace/branch-key "work")))]
+            (try
+              (persist! work (commit! work "video" one))
+              (commit! work "video" two)
+              (persist! work (commit! work "video" three))
+              (repo/write! work "draft" (noise 90000 6) small-chunks)
+              (workspace/publish! conn work)
+              (is (nil? (content/info conn (:content (get (repo/tree work :worktree) "draft"))))
+                  "but nothing that was never committed")
+              (finally (d/release work))))
+          (workspace/remove! conn "work")
+          (is (same? [one two three] (cloned-versions conn "video"))))))
+    (testing "in a workspace that follows"
+      (with-repository
+        (fn [conn]
+          (commit! conn "note" (object/utf8 "small"))
+          (workspace/fork! conn "follower")
+          (persist! conn (commit! conn "video" one))
+          (commit! conn "video" two)
+          (persist! conn (commit! conn "video" three))
+          (let [work (d/connect (assoc (:config @conn) :branch (workspace/branch-key "follower")))]
+            (try
+              (workspace/advance! conn work)
+              (is (same? [one two three] (cloned-versions work "video")))
+              (finally (d/release work)))))))))
+
+(defn- with-older-file
+  "Call `f` with a repository that has the `value` as \"video\", its content id, and
+  no record of what Git calls it."
+  [value f]
+  (with-repository
+    (fn [conn]
+      (commit! conn "video" value)
+      (let [id (content-of conn "video")]
+        (d/transact conn [[:db/retract [:geschichte.content/id id] :geschichte.content/blob-oid
+                           (object/object-id :blob value)]])
+        (is (nil? (:geschichte.content/blob-oid (content/info conn id))))
+        (f conn id)))))
+
+(deftest files-from-before-git-ids-were-kept
+  (let [value (noise 100000 7)]
+    (testing "are named when a client needs them, and not stored again"
+      (with-older-file
+        value
+        (fn [conn id]
+          (let [chunks (chunk-count conn id)]
+            (is (same? [value] (cloned-versions conn "video")))
+            (repo/write! conn "again" value small-chunks)
+            (is (Arrays/equals ^bytes value ^bytes (repo/read conn "again")))
+            (is (= chunks (chunk-count conn id)))))))
+    (testing "are named by a publication if the target has them already"
+      (with-older-file
+        value
+        (fn [conn _]
+          (workspace/fork! conn "work")
+          (let [work (d/connect (assoc (:config @conn) :branch (workspace/branch-key "work")))]
+            (try
+              (persist! work (commit! work "copy" value))
+              (workspace/publish! conn work)
+              (finally (d/release work))))
+          (is (same? [value] (cloned-versions conn "copy"))))))))
+
+(deftest git-changes-a-large-file
+  (with-repository
+    (fn [conn]
+      (let [value (noise 300000 8)]
+        (commit! conn "video" value)
+        (serving conn
+                 (fn [url directory]
+                   (git directory "clone" "-q" url "clone")
+                   (let [clone (io/file directory "clone") file (io/file clone "video")]
+                     (with-open [out (io/output-stream file :append true)] (.write out (noise 300 9)))
+                     (git clone "commit" "-qam" "Append")
+                     (git clone "push" "-q" "origin" "main")
+                     (is (< (packed-bytes conn) 10000) "a delta against what is stored in chunks arrived"))))
+        (is (same? [value (joined value (noise 300 9))] (cloned-versions conn "video")))))))
+
+(deftest a-damaged-file-is-not-sent
+  (with-repository
+    (fn [conn]
+      (let [value (noise 100000 10)]
+        (persist! conn (commit! conn "video" value))
+        (let [chunk (:geschichte.chunk/payload
+                     (second (sort-by :geschichte.chunk/index
+                                      (:geschichte.content/chunks (content/info conn (content-of conn "video"))))))]
+          (doseq [damage! [#(k/bassoc (:store @conn) chunk (noise 100 11) {:sync? true})
+                           #(k/dissoc (:store @conn) chunk {:sync? true})]]
+            (damage!)
+            (with-open [objects (store/open conn)]
+              (is (thrown? clojure.lang.ExceptionInfo
+                           (pack-write/write! objects [(object/object-id :blob value)] (ByteArrayOutputStream.)))))
+            (serving conn (fn [url directory]
+                            (is (thrown? clojure.lang.ExceptionInfo (git directory "clone" "-q" url "clone")))))))))))
+
+(deftest a-file-with-very-many-chunks
+  (with-repository
+    (fn [conn]
+      (let [value (noise 200000 12)
+            id (content/transact-stream! conn (ByteArrayInputStream. value) (alength value) (constantly [])
+                                         {:chunk-min-size 64 :chunk-size 128 :chunk-max-size 256})]
+        (is (< 1000 (chunk-count conn id)) "Datahike pulls a thousand unless told otherwise")
+        (is (Arrays/equals ^bytes value ^bytes (content/read-by-id conn id)))
+        (with-open [objects (store/open conn)]
+          (is (Arrays/equals ^bytes value ^bytes (store/read-payload objects (object/object-id :blob value)))))))))

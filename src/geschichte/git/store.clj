@@ -4,6 +4,7 @@
             [datahike.gc-guard :as guard]
             [geschichte.git.budget :as budget]
             [geschichte.git.cache :as cache]
+            [geschichte.git.object :as object]
             [geschichte.git.pack :as pack]
             [geschichte.git.pack-index :as pack-index]
             [geschichte.git.pack-read :as pack-read]
@@ -101,7 +102,7 @@
     [:geschichte.git.index/prefix
      :geschichte.git.index/count
      :geschichte.git.index/payload]}
-   {:geschichte.git.pack/chunks
+   {[:geschichte.git.pack/chunks :limit nil]
     [:geschichte.chunk/index
      :geschichte.chunk/offset
      :geschichte.chunk/size
@@ -198,6 +199,54 @@
                :geschichte.git.object/pack pack})))
         packs))
 
+(defn- content-object
+  "The blob `oid` if it is a large file made here, which is in no pack: its chunks
+  are read instead, see `:geschichte.content/blob-oid`. `db` is one immutable
+  database, so that they are those of one moment."
+  [db oid operation]
+  (when (contains? (d/schema db) :geschichte.content/blob-oid)
+    (when-let [eid (:e (first (d/datoms db :avet :geschichte.content/blob-oid oid)))]
+      (doseq [_ (when operation (d/datoms db :eavt eid :geschichte.content/chunks))]
+        (budget/charge! operation :pack-metadata-parts 1))
+      (let [{:geschichte.content/keys [size chunks]}
+            (d/pull db [:geschichte.content/size
+                        {[:geschichte.content/chunks :limit nil]
+                         [:geschichte.chunk/index :geschichte.chunk/size :geschichte.chunk/payload]}]
+                    eid)]
+        (when (seq chunks)
+          {:geschichte.git.object/oid oid
+           :geschichte.git.object/type :blob
+           :geschichte.git.object/size size
+           :geschichte.git.object/chunks (vec (sort-by :geschichte.chunk/index chunks))})))))
+
+(defn consume-chunks!
+  "Pass the bytes of an object that `locate` found in chunks to `consume!`, one
+  chunk at a time. Throws at the end if they are not the object."
+  [{:keys [conn]} {:geschichte.git.object/keys [oid size chunks]} consume! operation]
+  (let [digest (object/digest :sha1 :blob size)]
+    (doseq [{:geschichte.chunk/keys [payload]} chunks]
+      (budget/check! operation)
+      (let [^bytes value (or (payload/get-bytes conn payload
+                                                (when operation {:merge-budget operation}))
+                             (throw (ex-info "A chunk of a Git object is missing" {:oid oid :chunk payload})))]
+        (.update digest value)
+        (consume! value)))
+    (when-not (= oid (object/bytes->hex (.digest digest)))
+      (throw (ex-info "The chunks of a Git object are not the object" {:oid oid})))))
+
+(defn- assemble [store {:geschichte.git.object/keys [oid size] :as found} operation]
+  (budget/bound! operation :object-bytes size)
+  (when (> (long size) (- Integer/MAX_VALUE 8))
+    (throw (ex-info "The Git object is too large to read as a whole"
+                    {:type ::object-too-large :oid oid :size size})))
+  (let [out (byte-array (int size)) position (int-array 1)]
+    (consume-chunks! store found
+                     (fn [^bytes value]
+                       (System/arraycopy value 0 out (aget position 0) (alength value))
+                       (aset position 0 (+ (aget position 0) (alength value))))
+                     operation)
+    (assoc found :payload out :delta-depth 0)))
+
 (defn object
   "Return Git object metadata by OID. The lookup table is loaded through the
   pack's store-ref and cached outside Datahike's indices."
@@ -207,18 +256,23 @@
     (fn [{:keys [elsewhere] :as store}]
       (or (when elsewhere (dissoc (elsewhere oid) :payload))
           (object-in-packs store (known-packs store) oid nil)
+          (content-object @(:conn store) oid nil)
          ;; A peer may have published another pack since this handle populated
          ;; its manifest. A miss is the inexpensive invalidation boundary.
           (object-in-packs store (refresh-packs! store) oid nil)))))
 
 (defn locate
   "Metadata of the stored objects among `oids`, by OID, from one reading of the
-  pack catalog."
+  pack catalog. Large files made here are in no pack and have
+  `:geschichte.git.object/chunks`, for `consume-chunks!`."
   [store oids]
   (ensure-open! store)
-  (let [packs (refresh-packs! store)]
+  (let [packs (refresh-packs! store)
+        db @(:conn store)]
     (into {}
-          (keep #(when-let [found (object-in-packs store packs % nil)] [% found]))
+          (keep #(when-let [found (or (object-in-packs store packs % nil)
+                                      (content-object db % nil))]
+                   [% found]))
           oids)))
 
 (defn stored-type
@@ -226,7 +280,8 @@
   [store oid]
   (ensure-open! store)
   (:geschichte.git.object/type (or (when-let [elsewhere (:elsewhere store)] (elsewhere oid))
-                                   (object-in-packs store (known-packs store) oid nil))))
+                                   (object-in-packs store (known-packs store) oid nil)
+                                   (content-object @(:conn store) oid nil))))
 
 (defn stored?
   "Whether this handle's view of the pack catalog contains `oid`."
@@ -247,11 +302,12 @@
 
 (defn stored-size
   "Size of an object found by `locate`, read from its header."
-  [store {:geschichte.git.object/keys [offset pack]}]
-  (let [{:geschichte.git.pack/keys [object-format size]} pack]
-    (pack-read/object-size (opened-source store pack) offset
-                           (- (long size) (case object-format :sha1 20 :sha256 32))
-                           object-format)))
+  [store {:geschichte.git.object/keys [offset pack] known :geschichte.git.object/size}]
+  (or known
+      (let [{:geschichte.git.pack/keys [object-format size]} pack]
+        (pack-read/object-size (opened-source store pack) offset
+                               (- (long size) (case object-format :sha1 20 :sha256 32))
+                               object-format))))
 
 (declare read-object*)
 
@@ -265,48 +321,52 @@
                          ;; One exact immutable catalog, one admitted scan,
                          ;; including misses; no eager full manifest or retry.
                          (let [db @(:conn store)]
-                           (object-in-packs store (captured-packs db operation) oid operation))
+                           (or (object-in-packs store (captured-packs db operation) oid operation)
+                               (content-object db oid operation)))
                          (or (object-in-packs store (known-packs store) oid nil)
+                             (content-object @(:conn store) oid nil)
                              (object-in-packs store (refresh-packs! store) oid nil)))]
-     (let [pack (:geschichte.git.object/pack metadata)
-           {pack-source :source resolution :objects} (cached-pack store pack)
-           resolved
-           (try
-             (pack-read/resolve-at
-              pack-source (:geschichte.git.object/offset metadata)
-              {:object-format (:geschichte.git.pack/object-format pack)
-               :import-budget (:import-budget opts)
-               :import-depth (:import-depth opts 0)
-               :cache (when-not (:import-budget opts) resolution)
-               :resolve-ref-context
-               (fn [base-oid depth]
-                 (when-let [base (read-object* store base-oid
-                                               (assoc opts :import-depth depth
-                                                      :import-seen (conj (:import-seen opts #{}) oid)))]
-                   {:type (:geschichte.git.object/type base)
-                    :delta-depth (:delta-depth base 0)
-                    :payload (:payload base)}))
-               :resolve-ref
-               (fn [base-oid]
-                 (when-let [base (read-object* store base-oid)]
-                   {:type (:geschichte.git.object/type base)
-                    :payload (:payload base)}))})
-             (catch clojure.lang.ExceptionInfo error
-               (throw
-                (ex-info
-                 (ex-message error)
-                 (merge (ex-data error)
-                        {:oid oid
-                         :indexed-offset (:geschichte.git.object/offset metadata)
-                         :pack-id (:geschichte.git.pack/id pack)})
-                 error))))]
-       (when-not (= (:geschichte.git.object/type metadata) (:type resolved))
-         (throw (ex-info "Packed Git object type mismatch"
-                         {:oid oid
-                          :expected (:geschichte.git.object/type metadata)
-                          :actual (:type resolved)})))
-       (budget/bound! (:import-budget opts) :object-bytes (alength ^bytes (:payload resolved)))
-       (assoc metadata :payload (:payload resolved) :delta-depth (:delta-depth resolved 0))))))
+     (if (:geschichte.git.object/chunks metadata)
+       (assemble store metadata (:import-budget opts))
+       (let [pack (:geschichte.git.object/pack metadata)
+             {pack-source :source resolution :objects} (cached-pack store pack)
+             resolved
+             (try
+               (pack-read/resolve-at
+                pack-source (:geschichte.git.object/offset metadata)
+                {:object-format (:geschichte.git.pack/object-format pack)
+                 :import-budget (:import-budget opts)
+                 :import-depth (:import-depth opts 0)
+                 :cache (when-not (:import-budget opts) resolution)
+                 :resolve-ref-context
+                 (fn [base-oid depth]
+                   (when-let [base (read-object* store base-oid
+                                                 (assoc opts :import-depth depth
+                                                        :import-seen (conj (:import-seen opts #{}) oid)))]
+                     {:type (:geschichte.git.object/type base)
+                      :delta-depth (:delta-depth base 0)
+                      :payload (:payload base)}))
+                 :resolve-ref
+                 (fn [base-oid]
+                   (when-let [base (read-object* store base-oid)]
+                     {:type (:geschichte.git.object/type base)
+                      :payload (:payload base)}))})
+               (catch clojure.lang.ExceptionInfo error
+                 (throw
+                  (ex-info
+                   (ex-message error)
+                   (merge (ex-data error)
+                          {:oid oid
+                           :indexed-offset (:geschichte.git.object/offset metadata)
+                           :pack-id (:geschichte.git.pack/id pack)})
+                   error))))]
+         (when-not (= (:geschichte.git.object/type metadata) (:type resolved))
+           (throw (ex-info "Packed Git object type mismatch"
+                           {:oid oid
+                            :expected (:geschichte.git.object/type metadata)
+                            :actual (:type resolved)})))
+         (budget/bound! (:import-budget opts) :object-bytes (alength ^bytes (:payload resolved)))
+         (assoc metadata :payload (:payload resolved) :delta-depth (:delta-depth resolved 0)))))))
 
 (defn read-object
   "Return exact Git object metadata with its lazily resolved payload."
@@ -362,7 +422,7 @@
         commits))
 
 (defn- persist-graph*!
-  [store {:keys [objects commits] :as graph}]
+  [store {:keys [objects commits tx-data] :as graph}]
   (let [conn (:conn store)
         present (locate store (keys objects))
         missing (into (sorted-map)
@@ -374,13 +434,15 @@
                 indexed (pack-read/scan (pack-source/byte-array-source bytes))]
             (persist-pack! store bytes indexed :sha1))
           0)
-        mapping-tx (commit-mapping-tx @conn commits)]
+        ;; Together, as a commit that is mapped counts as complete.
+        mapping-tx (into (vec tx-data) (commit-mapping-tx @conn commits))]
     (when (seq mapping-tx) (d/transact conn mapping-tx))
     (assoc graph :persisted persisted)))
 
 (defn persist-graph!
   "Persist a graph returned by `geschichte.git.project/project` and record each
-  Geschichte commit's corresponding Git OID. Existing OIDs deduplicate."
+  Geschichte commit's corresponding Git OID, together with its `:tx-data` if it has
+  any. Existing OIDs deduplicate."
   [store-or-conn graph]
   (with-store store-or-conn #(persist-graph*! % graph)))
 

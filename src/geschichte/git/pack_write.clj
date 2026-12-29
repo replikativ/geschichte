@@ -14,7 +14,8 @@
             [geschichte.git.store :as store])
   (:import [java.io BufferedOutputStream FilterOutputStream OutputStream]
            [java.security DigestOutputStream MessageDigest]
-           [java.util Arrays HashMap]))
+           [java.util Arrays HashMap]
+           [java.util.zip Deflater DeflaterOutputStream]))
 
 (defn- ofs-distance
   "Git's offset encoding of the distance from a delta back to its base."
@@ -47,19 +48,50 @@
         (recur (+ position (long length)))))))
 
 (defn- locate
-  "Items to pack: stored ones with `:pack` and `:offset`, others with `:object`."
+  "Items to pack: stored ones with `:pack` and `:offset`, large files with
+  `:chunked`, others with `:object`."
   [object-store oids objects]
   (let [stored (store/locate object-store oids)]
     (mapv (fn [oid]
-            (if-let [{:geschichte.git.object/keys [pack offset]} (stored oid)]
-              (do (when-not (= :sha1 (:geschichte.git.pack/object-format pack))
-                    (throw (ex-info "Only SHA-1 objects can be packed" {:oid oid})))
-                  {:oid oid :pack pack :offset offset})
+            (if-let [{:geschichte.git.object/keys [pack offset chunks] :as found} (stored oid)]
+              (if chunks
+                {:oid oid :chunked found}
+                (do (when-not (= :sha1 (:geschichte.git.pack/object-format pack))
+                      (throw (ex-info "Only SHA-1 objects can be packed" {:oid oid})))
+                    {:oid oid :pack pack :offset offset}))
               {:oid oid
                :object (or (get objects oid)
                            (throw (ex-info "Object to pack is not stored"
                                            {:oid oid})))}))
           oids)))
+
+(defn- shrinks?
+  "Whether compressing the beginning of `chunk` is worth the time. Videos, pictures
+  and archives are compressed already."
+  [^bytes chunk]
+  (let [size (min 65536 (alength chunk))
+        out (byte-array size)
+        deflater (doto (Deflater. Deflater/BEST_SPEED) (.setInput chunk 0 size) (.finish))]
+    (try (< (.deflate deflater out) (* 0.95 size)) (finally (.end deflater)))))
+
+(defn- write-chunked!
+  "Write the entry of a large file, with one of its chunks in memory at a time. If
+  they can't be read or are not the object, this throws and the pack stays without
+  its end, so that no receiver accepts it."
+  [object-store ^OutputStream out {:geschichte.git.object/keys [size] :as found}]
+  (.write out ^bytes (pack/entry-header :blob size))
+  (let [deflater (Deflater. Deflater/DEFAULT_COMPRESSION)
+        compressed (DeflaterOutputStream. out deflater 65536)]
+    (try
+      (store/consume-chunks! object-store found
+                             (fn [^bytes chunk]
+                               (.setLevel deflater (if (shrinks? chunk)
+                                                     Deflater/DEFAULT_COMPRESSION
+                                                     Deflater/NO_COMPRESSION))
+                               (.write compressed chunk 0 (alength chunk)))
+                             nil)
+      (.finish compressed)
+      (finally (.end deflater)))))
 
 (defn write!
   "Write a pack of the objects `oids` to `out`, which stays open. Every object
@@ -149,6 +181,12 @@
                (.put written (:oid item) (aget position 0))
                (encode! type payload)
                (recur (rest pending)))
+
+             (:chunked item)
+             (do (.put written (:oid item) (aget position 0))
+                 (vswap! encoded inc)
+                 (write-chunked! object-store stream (:chunked item))
+                 (recur (rest pending)))
 
              :else
              (let [{:keys [base-oid] :as found} (entry item)

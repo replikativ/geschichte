@@ -44,15 +44,21 @@
   ^bytes [type ^bytes payload]
   (concat-bytes (utf8 (str (name type) " " (alength payload) "\u0000")) payload))
 
+(defn digest
+  "A digest for the id of an object of `size` bytes, which are to follow in any
+  number of updates."
+  ^MessageDigest [algorithm type size]
+  (doto (MessageDigest/getInstance
+         (case algorithm :sha1 "SHA-1" :sha256 "SHA-256"
+               (throw (ex-info "Unsupported Git object format"
+                               {:algorithm algorithm}))))
+    (.update (utf8 (str (name type) " " size "\u0000")))))
+
 (defn object-id
   "Hash a framed object. Algorithm is :sha1 (Git's default) or :sha256."
   ([type payload] (object-id :sha1 type payload))
   ([algorithm type ^bytes payload]
-   (let [digest (MessageDigest/getInstance
-                 (case algorithm :sha1 "SHA-1" :sha256 "SHA-256"
-                       (throw (ex-info "Unsupported Git object format"
-                                       {:algorithm algorithm}))))]
-     (bytes->hex (.digest digest (frame type payload))))))
+   (bytes->hex (.digest (digest algorithm type (alength payload)) payload))))
 
 (defn blob [^bytes payload]
   {:type :blob :payload payload :oid (object-id :blob payload)})

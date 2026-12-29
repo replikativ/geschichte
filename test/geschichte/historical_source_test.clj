@@ -69,7 +69,7 @@
 
 (deftest content-preparation-failure-preserves-public-state
   (fixture/with-archive
-    :chunks
+    :full
     (fn [{:keys [conn c1 id]}]
       (let [before (fixture/state conn) writer content/transact-content!]
         (with-redefs [content/transact-content!

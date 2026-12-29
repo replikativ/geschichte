@@ -26,6 +26,13 @@ deduplicate poorly; Geschichte does not run expensive format-specific transforms
 Payload writes are guarded until the store-ref transaction succeeds. A crash may
 leave an unreferenced blob eligible for GC, but not a published dangling reference.
 
+Git clients are sent the same chunks, one at a time, so a large file made here is not
+stored again as a Git object. Chunks that hardly shrink, as those of videos, are sent
+uncompressed, which is about fifty times as fast. The SHA-1 of the file is checked on
+the way; a pack with a damaged or missing chunk stays without its end and no client
+accepts it. Files that arrive in a Git pack are read as a whole and, once checked out,
+are stored both in the pack and in chunks.
+
 Replication must copy store-ref targets as well as Datahike indices. This is the
 remaining integration requirement for complete large-file transport through
 Datahike/Konserve synchronization.
