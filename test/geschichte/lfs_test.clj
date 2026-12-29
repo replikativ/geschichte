@@ -11,6 +11,7 @@
             [geschichte.lfs :as lfs]
             [geschichte.lfs.store :as store]
             [geschichte.repo :as repo]
+            [geschichte.server :as server]
             [geschichte.server.standalone :as standalone]
             [jsonista.core :as json])
   (:import [java.io ByteArrayInputStream]
@@ -53,7 +54,7 @@
             one (noise 200000 1)
             two (byte-array (concat (take 150000 one) (noise 50000 2)))
             {:keys [oid] :as stored} (put! files one)
-            other (put! files two)]
+            other (delay (put! files two))]
         (try
           (is (= {:oid oid :size 200000} stored (put! files one) (put! files one {:oid oid})))
           (is (same? one (.readAllBytes (store/open-stream files oid))))
@@ -68,11 +69,19 @@
                 #(with-open [in (store/open-stream files oid)] (.read in) (is (= 1 @read))))))
           (testing "an upload must be the file that it says"
             (is (= ::store/mismatch (failure #(put! files two {:oid (apply str (repeat 64 "0"))}))))
-            (is (some? (failure #(store/put! files (ByteArrayInputStream. (byte-array 5)) 6)))))
+            (is (some? (failure #(store/put! files (ByteArrayInputStream. (byte-array 5)) 6))))
+            (is (not (in-files? directory two 170000)) "and leaves nothing if it is not"))
+          (testing "uploads at the same time, of which one fails"
+            (let [values (mapv #(noise 60000 (+ 10 %)) (range 4))
+                  results (doall (pmap #(failure (fn [] (put! files % (when (= % (first values)) {:oid (apply str (repeat 64 "0"))})))) values))]
+              (is (= [::store/mismatch nil nil nil] results))
+              (is (= [false true true true] (mapv #(in-files? directory % 50000) values)))
+              (is (empty? (d/datoms @(:conn files) :aevt :geschichte.lfs/uploading)))))
           (testing "an empty file"
             (let [{:keys [oid size]} (put! files (byte-array 0))]
               (is (= 0 size (alength (.readAllBytes (store/open-stream files oid)))))))
           (testing "erased for good"
+            @other
             (is (in-files? directory one 170000))
             (is (= {:oid oid :size 200000 :erased-by "Ada" :reason "Asked to"}
                    (dissoc (store/erase! files oid {:by "Ada" :reason "Asked to"}) :erased)))
@@ -83,21 +92,21 @@
             (is (some? (failure #(store/put! files (ByteArrayInputStream. one) 200001 small-chunks))))
             (is (not (in-files? directory one 170000)) "nor one that broke off")
             (is (nil? (store/erase! files (apply str (repeat 64 "0")))))
-            (is (same? two (.readAllBytes (store/open-stream files (:oid other)))) "a file with the same parts stays")
-            (is (= #{[oid true] [(:oid other) false]}
-                   (set (map (juxt :oid (comp some? :erased)) (filter #(pos? (:size %)) (store/files files)))))))
+            (is (same? two (.readAllBytes (store/open-stream files (:oid @other)))) "a file with the same parts stays")
+            (is (= #{[oid true] [(:oid @other) false]}
+                   (set (map (juxt :oid (comp some? :erased)) (filter #(= 200000 (:size %)) (store/files files)))))))
           (finally (store/close! files)))
         (testing "an interrupted erasure is finished when the store is opened"
           (let [files (store/open! config)]
             (try
               (with-redefs [d/gc-storage (fn [& _] (throw (ex-info "Stopped" {:type ::stopped})))]
-                (is (= ::stopped (failure #(store/erase! files (:oid other))))))
+                (is (= ::stopped (failure #(store/erase! files (:oid @other))))))
               (is (in-files? directory two 170000))
               (finally (store/close! files))))
           (let [files (store/open! config)]
             (try
               (is (not (in-files? directory two 170000)))
-              (is (some? (:erased (store/info files (:oid other)))))
+              (is (some? (:erased (store/info files (:oid @other)))))
               (finally (store/close! files)))))
         (testing "what a stopped process left of an erased file goes when the store is opened"
           (let [files (store/open! config)]
@@ -165,6 +174,11 @@
             [ada bob] (mapv #(standalone/add-token! users %) ["ada" "bob"])
             running (standalone/start! {:directory repositories :index? false :public? true})]
         (try (f directory running ada bob) (finally (standalone/stop! running)))))))
+
+(deftest a-repository-may-be-called-lfs
+  (is (= [{:repository "ada/info/lfs/project" :service "info/refs"} {:repository "ada" :lfs "objects/batch"}]
+         (map (fn [path] (into {} (filter val) (#'server/route nil path)))
+              ["/ada/info/lfs/project/info/refs" "/ada.git/info/lfs/objects/batch"]))))
 
 (deftest files-over-http
   (with-server

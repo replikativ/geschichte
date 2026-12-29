@@ -50,7 +50,7 @@
   [prefix ^String uri]
   (when (str/starts-with? uri (str prefix "/"))
     (when-let [[_ name service lfs question]
-               (re-matches #"/((?:[\w.+~-]+/)*?[\w.+~-]+?)(?:\.git)?/(?:(info/refs|git-(?:upload-pack|receive-pack|upload-archive))|info/lfs/([\w/]+)|-/(\w+))"
+               (re-matches #"/((?:[\w.+~-]+/)*?[\w.+~-]+?)(?:\.git)?/(?:(info/refs|git-(?:upload-pack|receive-pack|upload-archive))|info/lfs/(objects/(?:batch|[0-9a-f]{64}))|-/(\w+))"
                            (subs uri (count prefix)))]
       (when-not (some #(or (= "-" %) (str/starts-with? % ".")) (str/split name #"/"))
         {:repository name :service service :lfs lfs :question question}))))

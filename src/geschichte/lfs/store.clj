@@ -26,7 +26,8 @@
    {:db/ident :geschichte.lfs/erased-by :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
    {:db/ident :geschichte.lfs/reason :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
    ;; Its chunks until they are gone from the store. No store-refs: these would keep them.
-   {:db/ident :geschichte.lfs/erasing :db/valueType :db.type/uuid :db/cardinality :db.cardinality/many}])
+   {:db/ident :geschichte.lfs/erasing :db/valueType :db.type/uuid :db/cardinality :db.cardinality/many}
+   {:db/ident :geschichte.lfs/uploading :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}])
 
 (defn beside
   "A configuration for the large files of the repository with the Datahike `config`,
@@ -69,34 +70,40 @@
   (d/q '[:find [?payload ...] :in $ ?content :where [?content :geschichte.content/chunks ?chunk] [?chunk :geschichte.chunk/payload ?payload]]
        db content))
 
+(defn- remains
+  "What says that there may be bytes in the store that no file has: chunks of erased
+  files, and uploads that did not end well, or not yet."
+  [db]
+  (concat (d/datoms db :aevt :geschichte.lfs/erasing) (d/datoms db :aevt :geschichte.lfs/uploading)))
+
+(defn- retract-remains! [conn]
+  (when-let [remains (seq (remains @conn))]
+    (d/transact conn (mapv (fn [{:keys [e a v]}] [:db/retract e a v]) remains))))
+
 (defn- sweep!
   "Remove what no file has from the store, and look whether that of erased files is
-  gone. Bytes of an erased file can also be left by an upload that was refused or
-  interrupted, so this is needed after each of these once a file was erased."
-  [{:keys [conn unswept]}]
-  (when (seq (d/datoms @conn :aevt :geschichte.lfs/erased))
-    (reset! unswept true)
-    ;; No other process writes here, and no `put!` of this one is under way.
-    (let [result (d/gc-storage conn (Date.) {:min-age-ms 0})]
-      (when (instance? clojure.lang.IDeref result)
-        (let [found (deref result)] (when (instance? Throwable found) (throw found)))))
-    (let [db @conn
-          pending (d/datoms db :aevt :geschichte.lfs/erasing)
-          used? #(seq (d/q '[:find ?chunk :in $ ?payload :where [?chunk :geschichte.chunk/payload ?payload]] db %))
-          left (filterv #(and (k/exists? (:store db) (:v %) {:sync? true}) (not (used? (:v %)))) pending)]
-      (when (seq left)
-        (throw (ex-info "Parts of erased files are still in the store" {:type ::not-erased :parts (count left)})))
-      (when (seq pending)
-        (d/transact conn (mapv (fn [{:keys [e v]}] [:db/retract e :geschichte.lfs/erasing v]) pending)))))
-  (reset! unswept false))
+  gone. No `put!` may be under way, and no other process writes here."
+  [{:keys [conn failed]}]
+  (let [result (d/gc-storage conn (Date.) {:min-age-ms 0})]
+    (when (instance? clojure.lang.IDeref result)
+      (let [found (deref result)] (when (instance? Throwable found) (throw found)))))
+  (let [db @conn
+        used? #(seq (d/q '[:find ?chunk :in $ ?payload :where [?chunk :geschichte.chunk/payload ?payload]] db %))
+        left (filterv #(and (k/exists? (:store db) (:v %) {:sync? true}) (not (used? (:v %))))
+                      (d/datoms db :aevt :geschichte.lfs/erasing))]
+    (when (seq left)
+      (throw (ex-info "Parts of erased files are still in the store" {:type ::not-erased :parts (count left)}))))
+  (retract-remains! conn)
+  (reset! failed false))
 
-(defn- sweep-uploads!
-  "Sweep if an upload failed. If others are under way, the last of them does it."
-  [{:keys [unswept ^ReentrantReadWriteLock lock] :as store}]
-  (when @unswept
+(defn- end-uploads!
+  "After an upload. If others are under way, the last of them does this."
+  [{:keys [conn failed ^ReentrantReadWriteLock lock] :as store}]
+  (when (seq (remains @conn))
     (let [lock (.writeLock lock)]
       (when (.tryLock lock)
-        (try (when @unswept (sweep! store)) (finally (.unlock lock)))))))
+        (try (if @failed (sweep! store) (retract-remains! conn))
+             (finally (.unlock lock)))))))
 
 (defn- put-tx [db oid content size]
   (refuse-erased! db oid)
@@ -104,9 +111,12 @@
     [{:geschichte.lfs/oid oid :geschichte.lfs/size (long size) :geschichte.lfs/added (Date.)
       :geschichte.lfs/content [:geschichte.content/id content]}]))
 
-(defn- write! [{:keys [conn unswept]} in size {:keys [oid] :as opts}]
+(defn- write! [{:keys [conn failed]} in size {:keys [oid] :as opts}]
   (let [digest (MessageDigest/getInstance "SHA-256")
         found (volatile! nil)]
+    ;; For `open!`, if this process stops.
+    (when (empty? (d/datoms @conn :aevt :geschichte.lfs/uploading))
+      (d/transact conn [{:geschichte.lfs/uploading true}]))
     (try
       (content/transact-stream!
        conn (DigestInputStream. in digest) size
@@ -118,7 +128,7 @@
        (dissoc opts :oid))
       {:oid @found :size size}
       ;; Its chunks are in the store by now.
-      (catch Throwable error (reset! unswept true) (throw error)))))
+      (catch Throwable error (reset! failed true) (throw error)))))
 
 (defn put!
   "Store the `size` bytes of `in`, a chunk at a time. Returns the `:oid` and `:size`
@@ -134,7 +144,7 @@
            {:oid oid :size known}
            (throw (ex-info "This file has another size" {:type ::mismatch :oid oid :size known})))
          (write! store in size opts)))
-     (finally (sweep-uploads! store)))))
+     (finally (end-uploads! store)))))
 
 (defn open-stream
   "The bytes of the file `oid`, or `length` of them from `offset` on, which are read
@@ -143,20 +153,21 @@
    (when-let [{:keys [size erased]} (info store oid)]
      (when-not erased (open-stream store oid 0 size))))
   (^InputStream [{:keys [conn]} oid offset length]
-   (when-let [id (get-in (entity @conn oid) [:geschichte.lfs/content :geschichte.content/id])]
-     (let [^InputStream in (content/range-stream conn id offset length)
-           checked (volatile! nil)
-           check! (fn []
-                    (let [db @conn]
-                      (when-not (identical? db @checked)
-                        (refuse-erased! db oid)
-                        (vreset! checked db))))]
-       (proxy [InputStream] []
-         (read
-           ([] (check!) (.read in))
-           ([buffer] (check!) (.read in ^bytes buffer))
-           ([buffer start wanted] (check!) (.read in ^bytes buffer (int start) (int wanted))))
-         (close [] (.close in)))))))
+   (let [db @conn]
+     (when-let [id (get-in (entity db oid) [:geschichte.lfs/content :geschichte.content/id])]
+       (let [^InputStream in (content/range-stream (atom db) id offset length)
+             checked (volatile! nil)
+             check! (fn []
+                      (let [db @conn]
+                        (when-not (identical? db @checked)
+                          (refuse-erased! db oid)
+                          (vreset! checked db))))]
+         (proxy [InputStream] []
+           (read
+             ([] (check!) (.read in))
+             ([buffer] (check!) (.read in ^bytes buffer))
+             ([buffer start wanted] (check!) (.read in ^bytes buffer (int start) (int wanted))))
+           (close [] (.close in))))))))
 
 (defn erase!
   "Remove the bytes of the file `oid` from the store for good, and check that they are
@@ -175,7 +186,7 @@
                                    [:db/retractEntity (:db/id content)]]
                             by (conj [:db/add id :geschichte.lfs/erased-by by])
                             reason (conj [:db/add id :geschichte.lfs/reason reason]))))
-       (sweep! store)
+       (when (seq (remains @conn)) (sweep! store))
        (info store oid)))))
 
 (defn open!
@@ -185,13 +196,13 @@
   (let [config (assoc config :schema-flexibility :write :keep-history? false :commit-graph? false)]
     (when-not (d/database-exists? config) (d/create-database config))
     (let [conn (d/connect config)
-          store {:conn conn :lock (ReentrantReadWriteLock.) :unswept (atom false)}]
+          store {:conn conn :lock (ReentrantReadWriteLock.) :failed (atom false)}]
       (try
         (when (some #(% (:config @conn)) [:keep-history? :commit-graph?])
           (throw (ex-info "A store of large files must keep no history" {})))
         (when-let [missing (seq (remove (comp (d/schema @conn) :db/ident) (concat schema/schema attributes)))]
           (d/transact conn (vec missing)))
-        (sweep! store)
+        (when (seq (remains @conn)) (sweep! store))
         store
         (catch Throwable error (d/release conn) (throw error))))))
 

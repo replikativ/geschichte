@@ -84,6 +84,6 @@ below keeps of deleted files.
 
 One process may have a store open at a time, through one handle. It must be on disk or
 remote: Datahike does not collect the garbage of a store in memory. Copy it with the
-repository. Files that no pointer leads to are not removed by themselves; `files` lists
+repository. What a failed upload leaves is removed. Files that no pointer leads to are not removed by themselves; `files` lists
 all there are. Pointers are never merged line by line: if both sides changed one, it is a
 conflict.
