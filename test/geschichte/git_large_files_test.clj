@@ -330,6 +330,28 @@
             (workspace/publish! conn work)))
         (is (same? [changed] (cloned-versions conn "video")))))))
 
+(deftest history-that-git-knows-only-after-it-was-published
+  (with-repository
+    (fn [conn]
+      (commit! conn "note" (object/utf8 "small"))
+      (let [value (noise 100000 21)]
+        (with-workspace
+          conn "work"
+          (fn [work]
+            (commit! work "video" value)
+            (repo/remove! work "video")
+            (commit! work "note" (object/utf8 "without it"))
+            (workspace/publish! conn work)
+            (persist! work (commit! work "note" (object/utf8 "later")))
+            (workspace/publish! conn work)))
+        (serving conn
+                 (fn [url directory]
+                   (git directory "clone" "-q" url "clone")
+                   (let [clone (io/file directory "clone")]
+                     (is (= "" (git clone "fsck" "--strict" "--no-dangling")))
+                     (git clone "checkout" "-q" "main~2")
+                     (is (Arrays/equals ^bytes value (Files/readAllBytes (.toPath (io/file clone "video"))))))))))))
+
 (deftest an-empty-streamed-file
   (with-repository
     (fn [conn]

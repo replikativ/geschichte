@@ -329,7 +329,8 @@
   (platform-async
    (let [reachable (reachable-ids commits tip)
          ;; Ancestors imported from Git have no snapshot until one is selected.
-         target-commits (cond-> (set (map :geschichte.commit/id (query/commits target)))
+         target-catalog (query/commits target)
+         target-commits (cond-> (set (map :geschichte.commit/id target-catalog))
                           (nil? (:geschichte.commit/snapshot (query/commit target tip)))
                           (disj tip))
          copied-commit-ids (->> reachable
@@ -347,7 +348,13 @@
          ;; even when the tip needs no new file contents from Git.
          packs? (or (some :geschichte.content/git-oid tip-content)
                     (some :geschichte.commit/git-oid copied-commits))
-         earlier (await (earlier-chunked source target copied-commits packs?))
+         ;; Git needs the whole history of what it knows. The target may have had the
+         ;; beginning of it since before Git did.
+         named-commits (when (some :geschichte.commit/git-oid copied-commits)
+                         (let [complete (into #{} (comp (filter :geschichte.commit/git-oid) (map :geschichte.commit/id))
+                                              target-catalog)]
+                           (into [] (comp (clojure.core/remove complete) (map commits)) reachable)))
+         earlier (await (earlier-chunked source target named-commits packs?))
          tip-ids (into #{} (map :geschichte.content/id) tip-content)
          copied-content (into tip-content
                               (clojure.core/remove (comp tip-ids :geschichte.content/id))
