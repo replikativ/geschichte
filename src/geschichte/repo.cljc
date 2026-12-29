@@ -122,7 +122,7 @@
                [db path] opts)))
 
 (defn- explicit-directories [db]
-  (when (contains? (d/schema db) :geschichte.work-dir/path)
+  (when (contains? (schema/installed db) :geschichte.work-dir/path)
     (d/q '[:find [?path ...] :where [_ :geschichte.work-dir/path ?path]] db)))
 
 (defn validate-worktree!
@@ -132,10 +132,10 @@
   (path-tree/assert-valid! tree (explicit-directories db)))
 
 (defn- descendant [db attr path]
-  (when-let [attribute (get (d/schema db) attr)]
+  (when (contains? (schema/installed db) attr)
     ;; Unlike Datalog, index-range expects the stored attribute representation.
     ;; Public schema metadata supplies its numeric ID in attribute-ref mode.
-    (let [attrid (if (get-in db [:config :attribute-refs?]) (:db/id attribute) attr)
+    (let [attrid (if (get-in db [:config :attribute-refs?]) (get-in (d/schema db) [attr :db/id]) attr)
           prefix (str path "/")]
       (some (fn [datom] (when (str/starts-with? (:v datom) prefix) (:v datom)))
             (d/index-range db {:attrid attrid :start prefix :end (str path "0")})))))
@@ -153,7 +153,7 @@
   [db path]
   (boolean
    (or (descendant db :geschichte.work/path path)
-       (when (contains? (d/schema db) :geschichte.work-dir/path)
+       (when (contains? (schema/installed db) :geschichte.work-dir/path)
          (or (d/q '[:find ?e . :in $ ?path
                     :where [?e :geschichte.work-dir/path ?path]] db path)
              (descendant db :geschichte.work-dir/path path))))))
@@ -166,7 +166,7 @@
   (when-let [child (descendant db :geschichte.work/path path)]
     (throw (ex-info "Cannot replace a repository directory with a file"
                     {:type ::path-tree/path-conflict :path path :descendant child})))
-  (when-let [directory (or (when (and (contains? (d/schema db) :geschichte.work-dir/path)
+  (when-let [directory (or (when (and (contains? (schema/installed db) :geschichte.work-dir/path)
                                       (d/q '[:find ?e . :in $ ?path
                                              :where [?e :geschichte.work-dir/path ?path]] db path)) path)
                            (descendant db :geschichte.work-dir/path path))]
@@ -320,7 +320,7 @@
             ;; Its chunks are in the store already.
               (do (budget/charge! merge-budget :merge-output-bytes size)
                   (await (transact-data conn (into (if (:geschichte.content/blob-oid stored)
-                                                     (schema/missing-git-content (d/schema @conn))
+                                                     (schema/missing-git-content (schema/installed @conn))
                                                      [])
                                                    [[:db.fn/call content/ensure-tx stored]]))))
               (let [value (await (content/read-by-id (atom source) content
@@ -700,7 +700,7 @@
                     first-parent
                     (assoc :geschichte.commit/first-parent first-parent))
            tx-data
-           (-> (schema/missing-commit-identity (d/schema @conn))
+           (-> (schema/missing-commit-identity (schema/installed @conn))
                (into [commit
                       {:geschichte.ref/name ref-name
                        :geschichte.ref/target [:geschichte.commit/id id]}])
@@ -791,7 +791,7 @@
   (path-tree/assert-valid! index)
   (if (:noop? plan)
     []
-    (into (schema/missing-commit-identity (d/schema db))
+    (into (schema/missing-commit-identity (schema/installed db))
           [commit {:geschichte.ref/name ref
                    :geschichte.ref/target [:geschichte.commit/id (:geschichte.commit/id commit)]}])))
 
@@ -1647,7 +1647,7 @@
             _ (validate-worktree! db work)
             _ (path-tree/assert-valid! index)
             tx-data
-            (-> (schema/missing-pending-merge (d/schema db))
+            (-> (schema/missing-pending-merge (schema/installed db))
                 (into (replace-tree-tx db :geschichte.work/path work-entry-tx (query/worktree db) work))
                 (into (replace-tree-tx db :geschichte.stage/path stage-entry-tx staged index))
                 (into (map (fn [[path {:keys [sides]}]] (unmerged-tx path sides))) open)

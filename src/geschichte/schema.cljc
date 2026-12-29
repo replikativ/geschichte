@@ -1,5 +1,12 @@
 (ns geschichte.schema
-  "Datahike schema for Geschichte repositories.")
+  "Datahike schema for Geschichte repositories."
+  (:require [datahike.db.interface :as dbi]))
+
+(defn installed
+  "The attributes of `db` by ident, for looking some up. `datahike.api/schema`
+  also joins them with their entities, and builds that anew for each call."
+  [db]
+  (dbi/-schema db))
 
 (def commit-identity
   "Commit attributes added after repositories already existed. Writers install
@@ -302,8 +309,8 @@
   (filterv #(not (contains? installed (:db/ident %))) attributes))
 
 (defn missing-commit-identity
-  "Definitions of `commit-identity` attributes absent from `installed`, the
-  schema map of the target database. They may lead a transaction that uses them."
+  "Definitions of `commit-identity` attributes absent from those `installed`
+  in the target database. They may lead a transaction that uses them."
   [installed]
   (absent commit-identity installed))
 

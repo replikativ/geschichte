@@ -262,7 +262,7 @@
          ;; state where identities exist but the graph/ref publication is incomplete.
          (budget/check! (:import-budget opts))
          (d/transact conn
-                     (into (into (schema/missing-commit-identity (d/schema @conn)) tx)
+                     (into (into (schema/missing-commit-identity (schema/installed @conn)) tx)
                            [{:geschichte.commit/id id
                              :geschichte.commit/snapshot snapshot}
                             {:geschichte.ref/name ref
@@ -295,7 +295,7 @@
          (or object-store conn)
          (fn [object-store]
            (let [{:keys [ids tx]} (history conn object-store [oid] history-materialization-limit opts)]
-             (d/transact conn (into (schema/missing-commit-identity (d/schema @conn)) tx))
+             (d/transact conn (into (schema/missing-commit-identity (schema/installed @conn)) tx))
              (ids oid)))))))
 
 (defn record-older!
@@ -313,7 +313,7 @@
   `:tx`, and their Geschichte commit `:ids` by OID."
   [conn object-store oids]
   (let [{:keys [ids tx]} (history conn object-store oids default-history-limit nil)]
-    {:ids ids :tx (into (schema/missing-commit-identity (d/schema @conn)) tx)}))
+    {:ids ids :tx (into (schema/missing-commit-identity (schema/installed @conn)) tx)}))
 
 (defn load-files!
   "Make the files of the imported commit `id` available, if they are not yet.

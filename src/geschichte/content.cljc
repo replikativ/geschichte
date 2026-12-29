@@ -549,7 +549,7 @@
   "The new contents `entities`, then `tx-data`. Others may be saving the same."
   [db entities tx-data]
   (into (if (some #(or (:geschichte.content/git-oid %) (:geschichte.content/blob-oid %)) entities)
-          (schema/missing-git-content (d/schema db))
+          (schema/missing-git-content (schema/installed db))
           [])
         cat [(map #(if (= :chunks (:geschichte.content/kind %)) [:db.fn/call ensure-tx %] %) entities)
              tx-data]))

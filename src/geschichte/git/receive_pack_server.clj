@@ -245,7 +245,7 @@
 (defn- refs-tx
   "Move refs of which none is checked out. `ids` are the commits by OID."
   [db ids updates]
-  (into (schema/missing-ref-connection (d/schema db))
+  (into (schema/missing-ref-connection (schema/installed db))
         (mapcat (fn [{:keys [ref new]}]
                   (let [branch? (str/starts-with? ref "refs/heads/")]
                     (concat
