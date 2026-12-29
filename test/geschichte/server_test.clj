@@ -10,6 +10,7 @@
             [geschichte.projection :as projection]
             [geschichte.repo :as repo]
             [geschichte.server :as server]
+            [geschichte.git.store :as store]
             [geschichte.server.queries :as queries]
             [geschichte.server.standalone :as standalone]
             [jsonista.core :as json])
@@ -255,6 +256,29 @@
          (let [{:keys [type body]} (ask server "bob" "/ada/app/-/uses?name=app.core/add" "application/edn")]
            (is (= "application/edn; charset=utf-8" type))
            (is (= :defn (:kind (first (edn/read-string body)))))))))))
+
+(deftest large-files-are-not-read-for-answers
+  (serving
+   {}
+   (fn [{:keys [url work] :as server}]
+     (commit! work {"README.md" "# App\n"} "one")
+     (commit! work {"large.bin" (apply str (repeat 300000 "large"))
+                    "src/large.clj" (str "(ns large)" (apply str (repeat 300000 "    ")))} "two")
+     (git work "push" "-q" (url "ada" "/ada/app") "main")
+     (let [read-object @#'store/read-object*
+           ask* (partial question server "bob")
+           largest (atom 0)]
+       (with-redefs-fn {#'store/read-object* (fn [& args]
+                                               (let [{:keys [^bytes payload] :as found} (apply read-object args)]
+                                                 (when payload (swap! largest max (alength payload)))
+                                                 found))
+                        #'queries/max-file-bytes 1000000}
+         #(do (is (= [["large.bin" "added" nil nil] ["src/large.clj" "added" nil {:after "Too large"}]]
+                     (map (juxt :path :status :patch (comp :errors :code)) (:files (ask* "diff")))))
+              (is (= [] (ask* "definitions" "name" "large")))
+              (is (= [422 "This file is too large for the server to send. Clone the repository instead: large.bin"]
+                     (ask* "file" "path" "large.bin")))))
+       (is (< 0 @largest 1000000))))))
 
 (deftest questions-about-code-do-not-hold-the-index
   (let [indexer (assoc (queries/indexer) :patience-ms 50)
