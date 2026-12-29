@@ -240,11 +240,12 @@
   "Pass the bytes of an object that `locate` found as `:content` to `consume!`, one
   chunk at a time. Throws at the end if they are not the object."
   [{:keys [conn]} {:geschichte.git.object/keys [oid size content]} consume! operation]
-  (let [digest (object/digest :sha1 :blob size)]
-    (doseq [{:geschichte.chunk/keys [payload]} (content-chunks @conn content operation)]
+  (let [db @conn
+        digest (object/digest :sha1 :blob size)]
+    (doseq [{:geschichte.chunk/keys [payload]} (content-chunks db content operation)]
       (budget/check! operation)
       (let [^bytes value (or (payload/get-bytes conn payload
-                                                (when operation {:merge-budget operation}))
+                                                (cond-> {:read-db db} operation (assoc :merge-budget operation)))
                              (throw (ex-info "A chunk of a Git object is missing" {:oid oid :chunk payload})))]
         (.update digest value)
         (consume! value)))

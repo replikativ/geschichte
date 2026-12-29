@@ -271,7 +271,8 @@
      them at a time. Throws if together they are not that content: Git would take
      whatever they are."
      [conn id]
-     (let [{:geschichte.content/keys [size blob-oid] :as entity} (info conn id)]
+     (let [conn (atom @conn)
+           {:geschichte.content/keys [size blob-oid] :as entity} (info conn id)]
        (or blob-oid
            (let [^MessageDigest digest (git-object/digest :sha1 :blob size)
                  counted (volatile! 0)
