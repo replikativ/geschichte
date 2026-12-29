@@ -53,8 +53,8 @@
   [object-store oids objects]
   (let [stored (store/locate object-store oids)]
     (mapv (fn [oid]
-            (if-let [{:geschichte.git.object/keys [pack offset chunks] :as found} (stored oid)]
-              (if chunks
+            (if-let [{:geschichte.git.object/keys [pack offset content] :as found} (stored oid)]
+              (if content
                 {:oid oid :chunked found}
                 (do (when-not (= :sha1 (:geschichte.git.pack/object-format pack))
                       (throw (ex-info "Only SHA-1 objects can be packed" {:oid oid})))

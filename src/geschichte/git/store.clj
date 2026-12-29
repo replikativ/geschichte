@@ -140,11 +140,16 @@
 (defn- refresh-manifest!
   "The `:packs`, and which blobs are `:chunked` content, of one database."
   [{:keys [conn manifest unpublished]}]
-  (let [db @conn]
-    (reset! manifest {:packs (into (vec (captured-packs db nil)) unpublished)
-                      :chunked (if (contains? (d/schema db) :geschichte.content/blob-oid)
-                                 (into #{} (map :v) (d/datoms db :aevt :geschichte.content/blob-oid))
-                                 #{})})))
+  (let [db @conn
+        basis [(d/commit-id db) (:max-tx db)]
+        known @manifest]
+    (if (= basis (:basis known))
+      known
+      (reset! manifest {:basis basis
+                        :packs (into (vec (captured-packs db nil)) unpublished)
+                        :chunked (if (contains? (d/schema db) :geschichte.content/blob-oid)
+                                   (into #{} (map :v) (d/datoms db :aevt :geschichte.content/blob-oid))
+                                   #{})}))))
 
 (defn- known-manifest [{:keys [manifest] :as store}]
   (or @manifest (refresh-manifest! store)))
@@ -204,40 +209,39 @@
         packs))
 
 (defn- content-object
-  "The blob `oid` if it is a large file made here, whose chunks are read, see
-  `:geschichte.content/blob-oid`. `db` is one immutable database, so that they are
-  those of one moment."
-  [db oid operation]
+  "The blob `oid` if it is a large file made here, by its `:content`. That is what
+  has its chunks, see `:geschichte.content/blob-oid`."
+  [db oid]
   (when (contains? (d/schema db) :geschichte.content/blob-oid)
     (when-let [eid (:e (first (d/datoms db :avet :geschichte.content/blob-oid oid)))]
-      (doseq [_ (when operation (d/datoms db :eavt eid :geschichte.content/chunks))]
-        (budget/charge! operation :pack-metadata-parts 1))
-      (let [{:geschichte.content/keys [size kind chunks]}
-            (d/pull db [:geschichte.content/size :geschichte.content/kind
-                        {[:geschichte.content/chunks :limit nil]
-                         [:geschichte.chunk/index :geschichte.chunk/size :geschichte.chunk/payload]}]
-                    eid)]
-        ;; An empty file may have no chunk at all.
-        (when (or (= :chunks kind) (seq chunks) (= 0 size))
-          {:geschichte.git.object/oid oid
-           :geschichte.git.object/type :blob
-           :geschichte.git.object/size size
-           :geschichte.git.object/chunks (vec (sort-by :geschichte.chunk/index chunks))})))))
+      (let [{:geschichte.content/keys [id size]} (d/pull db [:geschichte.content/id :geschichte.content/size] eid)]
+        {:geschichte.git.object/oid oid
+         :geschichte.git.object/type :blob
+         :geschichte.git.object/size size
+         :geschichte.git.object/content id}))))
+
+(defn- content-chunks [db id operation]
+  (let [eid (:e (first (d/datoms db :avet :geschichte.content/id id)))]
+    (doseq [_ (when operation (d/datoms db :eavt eid :geschichte.content/chunks))]
+      (budget/charge! operation :pack-metadata-parts 1))
+    (->> (d/pull db [{[:geschichte.content/chunks :limit nil] [:geschichte.chunk/index :geschichte.chunk/payload]}] eid)
+         :geschichte.content/chunks
+         (sort-by :geschichte.chunk/index))))
 
 (defn- find-object
   "Where `oid` is, by a manifest. Chunks come first: they need no delta base, so a
   pack that also has the blob, as a delta of something that was a delta of it, makes
   no cycle."
   [store {:keys [packs chunked]} oid]
-  (or (when (contains? chunked oid) (content-object @(:conn store) oid nil))
+  (or (when (contains? chunked oid) (content-object @(:conn store) oid))
       (object-in-packs store packs oid nil)))
 
 (defn consume-chunks!
-  "Pass the bytes of an object that `locate` found in chunks to `consume!`, one
+  "Pass the bytes of an object that `locate` found as `:content` to `consume!`, one
   chunk at a time. Throws at the end if they are not the object."
-  [{:keys [conn]} {:geschichte.git.object/keys [oid size chunks]} consume! operation]
+  [{:keys [conn]} {:geschichte.git.object/keys [oid size content]} consume! operation]
   (let [digest (object/digest :sha1 :blob size)]
-    (doseq [{:geschichte.chunk/keys [payload]} chunks]
+    (doseq [{:geschichte.chunk/keys [payload]} (content-chunks @conn content operation)]
       (budget/check! operation)
       (let [^bytes value (or (payload/get-bytes conn payload
                                                 (when operation {:merge-budget operation}))
@@ -276,7 +280,7 @@
 (defn locate
   "Metadata of the stored objects among `oids`, by OID, from one reading of the
   pack catalog. Large files made here have
-  `:geschichte.git.object/chunks`, for `consume-chunks!`."
+  `:geschichte.git.object/content`, for `consume-chunks!`."
   [store oids]
   (ensure-open! store)
   (let [manifest (refresh-manifest! store)]
@@ -325,13 +329,13 @@
                          ;; One exact immutable catalog, one admitted scan,
                          ;; including misses; no eager full manifest or retry.
                          (let [db @(:conn store)]
-                           (or (content-object db oid operation)
+                           (or (content-object db oid)
                                (object-in-packs store (captured-packs db operation) oid operation)))
                          (or (find-object store (known-manifest store) oid)
                              (find-object store (refresh-manifest! store) oid)))]
      (when (and (:geschichte.git.object/pack metadata) (contains? (:import-seen opts #{}) oid))
        (throw (ex-info "Cyclic external Git delta base" {:oid oid})))
-     (if (:geschichte.git.object/chunks metadata)
+     (if (:geschichte.git.object/content metadata)
        (assemble store metadata (:import-budget opts))
        (let [pack (:geschichte.git.object/pack metadata)
              {pack-source :source resolution :objects} (cached-pack store pack)
