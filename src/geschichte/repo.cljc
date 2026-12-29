@@ -307,10 +307,10 @@
       (when-not (d/q '[:find ?e . :in $ ?id :where [?e :geschichte.content/id ?id]] @conn content)
         (let [source (or (source-db path entry)
                          (throw (ex-info "Selected entry has no content source" {:path path :content content})))
-              stored (when (content/same-store? source @conn) (content/stored source content))
+              stored (when (content/same-store? source @conn) (content/stored-chunks source content merge-budget))
               _ (when (and stored (not= size (:geschichte.content/size stored)))
                   (throw (ex-info "Historical content size mismatch" {:path path})))]
-          (if (= :chunks (:geschichte.content/kind stored))
+          (if stored
             ;; Its chunks are in the store already.
             (do (budget/charge! merge-budget :merge-output-bytes size)
                 (await (transact-data conn (into (if (:geschichte.content/blob-oid stored)

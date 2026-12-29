@@ -6,6 +6,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [geschichte.budget :as budget]
             [geschichte.code :as code]
             [geschichte.code.project :as project-code]
             [geschichte.content :as content]
@@ -19,6 +20,7 @@
             [geschichte.git.receive-pack-server :as receive-pack]
             [geschichte.git.store :as store]
             [geschichte.git.transfer :as transfer]
+            [geschichte.merge :as merge]
             [geschichte.query :as query]
             [geschichte.repo :as repo]
             [geschichte.store.blob :as payload]
@@ -277,7 +279,18 @@
               (d/transact work [[:db/retractEntity [:geschichte.content/id content]]])
               (is (nil? (content/stored @work content)))
               (let [[_ largest] (reading #(repo/ensure-tree-content! work {"video" {:content content :size 200000}} (constantly db)))]
-                (is (= 0 largest))))
+                (is (= 0 largest)))
+              (d/transact work [[:db/retractEntity [:geschichte.content/id content]]])
+              (is (= :content-parts
+                     (:metric (ex-data (is (thrown? clojure.lang.ExceptionInfo
+                                                    (repo/ensure-tree-content!
+                                                     work {"video" {:content content :size 200000}} (constantly db)
+                                                     {:merge-budget (budget/create (assoc-in (merge/recommended-budget-policy)
+                                                                                             [:limits :content-parts] 2))})))))))
+              (is (nil? (content/stored @work content)))
+              (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown content"
+                                    (content/transact-content-batch! work [{:id content :tx-fn (constantly [])}])))
+              (repo/ensure-tree-content! work {"video" {:content content :size 200000}} (constantly db)))
             (is (Arrays/equals ^bytes value ^bytes (content/read-by-id work content)))))))))
 
 (deftest git-changes-a-large-file

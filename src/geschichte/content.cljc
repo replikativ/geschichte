@@ -438,6 +438,17 @@
   (when-let [eid (:e (first (d/datoms db :avet :geschichte.content/id id)))]
     (d/pull db (query/with-git-content db content-pattern) eid)))
 
+(defn ^:no-doc stored-chunks
+  "`stored` if the content is kept in chunks, else nil. The budget `operation`, which
+  may be nil, counts them before they are read."
+  [db id operation]
+  (let [eid (:e (first (d/datoms db :avet :geschichte.content/id id)))]
+    (when (and eid (= :chunks (:v (first (d/datoms db :eavt eid :geschichte.content/kind)))))
+      (budget/charge! operation :content-visits 1)
+      (doseq [_ (when operation (d/datoms db :eavt eid :geschichte.content/chunks))]
+        (budget/charge! operation :content-parts 1))
+      (stored db id))))
+
 (defn ^:no-doc entity-tx
   "The content `entity` of one database as it is transacted in another, which has
   the entities it refers to."
@@ -608,9 +619,11 @@
                   (reduce
                    (fn [{:keys [prepared] :as result}
                         {:keys [value base-id tx-fn git] :as item}]
-                     (let [id (or (:id item) (blob/blob-id value))
+                     (let [id (if (nil? value) (:id item) (blob/blob-id value))
                            known? (or (contains? prepared id)
                                       (content-entity @conn id))
+                           _ (when (and (nil? value) (not known?))
+                               (throw (ex-info "Unknown content" {:content id})))
                            [entity prepared]
                            (if known?
                              [nil prepared]
