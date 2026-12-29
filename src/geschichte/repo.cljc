@@ -1142,12 +1142,12 @@
 
 #?(:clj
    (defn- work-item [[path {:keys [mode] ::keys [read-content] :as entry}]]
-     (let [{:keys [bytes git content] :as found} (if read-content (read-content) entry)
+     (let [{:keys [bytes git content] known-size :size} (if read-content (read-content) entry)
            path (normalize-path path)
-           size (long (if content (:size found) (bytes/length bytes)))
+           size (long (if (nil? bytes) known-size (bytes/length bytes)))
            mode (long (or mode default-mode))]
        {:value bytes
-        :id content
+        :id (when (nil? bytes) content)
         :base-id nil
         :git git
         :tx-fn (fn [id] [[:db.fn/call write-work-tx path id size mode]])})))

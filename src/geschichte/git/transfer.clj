@@ -16,7 +16,9 @@
                 (into (schema/missing-git-content (d/schema @conn))
                       (map (fn [{:geschichte.git.object/keys [content]}]
                              [:db.fn/call content/ensure-tx (content/chunked-tx (content/stored db content))]))
-                      (vals located)))))
+                      (vals located)))
+    ;; It may remember that it lacked them.
+    (reset! (:manifest destination) nil)))
 
 (defn copy!
   "Copy the objects `oids` of the object store `source` to `destination`, where no ref

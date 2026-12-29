@@ -57,7 +57,8 @@
                   ;; What the repository has in chunks already is not read again.
                   (let [{:geschichte.git.object/keys [content size]} (some-> (::destination opts) deref (store/content-object oid))]
                     (if content
-                      (do (budget/charge! (:import-budget opts) :checkout-bytes size)
+                      (do (budget/bound! (:import-budget opts) :object-bytes size)
+                          (budget/charge! (:import-budget opts) :checkout-bytes size)
                           {:content content :size size})
                       (let [{bytes :payload pack :geschichte.git.object/pack}
                             (stored-metadata object-store oid :blob opts)]

@@ -11,6 +11,7 @@
             [geschichte.code.project :as project-code]
             [geschichte.content :as content]
             [geschichte.git-http-server :as server]
+            [geschichte.git.budget :as import-budget]
             [geschichte.git.checkout :as checkout]
             [geschichte.git.http-backend :as backend]
             [geschichte.git.object :as object]
@@ -204,8 +205,10 @@
   (let [tip (persist! source id)]
     (with-open [from (store/open source) to (store/open conn)]
       (let [{:keys [oids known?]} (reachable/missing from [tip] [])
+            _ (is (not-any? #(store/stored? to %) oids))
             copied (transfer/copy! to from oids {:known known?})
             update {:ref (str "refs/heads/" branch) :old nil :new tip}]
+        (is (every? #(store/stored? to %) oids))
         (is (= [update] (:updates (receive-pack/update-refs! to [update]))))
         copied))))
 
@@ -255,6 +258,18 @@
           (let [value (noise 200000 43) id (commit! other "video" value)]
             (is (= 0 (:shared (copy-commit! conn other id "main"))))
             (is (same? [value] (cloned-versions conn "video")))))))))
+
+(deftest a-checkout-of-stored-chunks-has-the-same-limits
+  (with-repository
+    (fn [conn]
+      (let [tip (persist! conn (commit! conn "video" (noise 200000 46)))
+            limited {:limits {:object-bytes 100000}}]
+        (is (= :object-bytes
+               (:metric (ex-data (is (thrown? clojure.lang.ExceptionInfo
+                                              (checkout/materialize! conn tip {:force? true :import-budget (import-budget/create limited)})))))))
+        (testing "and new bytes of an entry count, not what it was before"
+          (repo/materialize-bytes! conn {"video" (assoc (repo/worktree-entry @conn "video") :bytes (object/utf8 "new"))} {:force? true})
+          (is (= [3 "new"] [(:size (repo/worktree-entry @conn "video")) (String. ^bytes (repo/read conn "video"))])))))))
 
 (deftest a-checkout-from-the-objects-of-another-store
   (with-repository
