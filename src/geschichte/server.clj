@@ -137,15 +137,17 @@
   (when (and readers (not indexer)) (throw (ex-info "Readers need an :indexer" {})))
   (fn [{:keys [uri query-string] :as request}]
     (if-let [{:keys [repository service question] asked :lfs} (route prefix (or uri ""))]
-      (let [request (if asked (lfs-http/prepare asked request) request)
-            who (principal request)
+      (let [who (principal request)
             may? (fn [op] (true? (may? {:principal who :repository repository :op op})))
+            read? (may? :read)
+            ;; This reads the body, so not for everyone.
+            request (if (and asked lfs read?) (lfs-http/prepare asked request) request)
             write? (or (= "git-receive-pack" service)
                        (and asked (lfs-http/write? request))
                        (and (= "info/refs" service)
                             (= "git-receive-pack" (get (parameters query-string) "service"))))]
         (cond
-          (not (may? :read)) (if who (response 404 "Repository not found") (ask realm))
+          (not read?) (if who (response 404 "Repository not found") (ask realm))
           (and write? (not (may? :write)))
           (if who (response 403 "You may not write to this repository") (ask realm))
           (and asked (nil? lfs)) (response 404 "There is no Git LFS here")

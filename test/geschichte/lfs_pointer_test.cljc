@@ -8,7 +8,8 @@
   (let [file {:oid (apply str (repeat 64 "a")) :size 12345} text (lfs/pointer file)]
     (is (= (str "version https://git-lfs.github.com/spec/v1\noid sha256:" (:oid file) "\nsize 12345\n") text))
     (is (= file (lfs/parse-pointer text) (lfs/read-pointer (bytes/utf8 text))
-           (lfs/parse-pointer (str/replace text "\n" "\r\n"))))
+           (lfs/parse-pointer (str/replace text "\n" "\r\n"))
+           (lfs/parse-pointer (str/replace text "git-lfs" "hawser"))))
     (is (= file (lfs/parse-pointer (str/replace text "oid" "ext-0-foo sha256:abc\noid"))))
     (doseq [other ["" "version 1\n" (str/replace text "aaaa" "xyz") (str/replace text "12345" "-1")
                    (str text (apply str (repeat 1024 " ")))]]

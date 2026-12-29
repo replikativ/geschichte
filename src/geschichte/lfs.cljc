@@ -6,6 +6,8 @@
             [geschichte.bytes :as bytes]))
 
 (def ^:private version "https://git-lfs.github.com/spec/v1")
+(def ^:private versions "Git LFS still reads the pointers that it wrote under its first name."
+  #{(str "version " version) "version https://hawser.github.com/spec/v1"})
 
 (def max-pointer-bytes "Larger files are no pointers." 1024)
 
@@ -23,7 +25,7 @@
   "The `:oid` and `:size` that the text of a file points to, or nil if it is no
   pointer."
   [text]
-  (when (and (<= (count text) max-pointer-bytes) (= (str "version " version) (first (str/split-lines text))))
+  (when (and (<= (count text) max-pointer-bytes) (versions (first (str/split-lines text))))
     (let [{:strs [oid size]} (into {} (map #(let [[k v] (str/split % #" " 2)] [k v])) (str/split-lines text))
           [_ oid] (re-matches #"sha256:([0-9a-f]{64})" (or oid ""))]
       (when (and oid (re-matches #"0|[1-9][0-9]{0,15}" (or size "")))

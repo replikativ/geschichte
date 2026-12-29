@@ -323,6 +323,18 @@
           (when-not (= offset logical-size) (invalid!))))
       ordered)))
 
+(defn- checked-range
+  "The chunks in order of an `entity` that is stored in chunks, once it is sure that the
+  range is in the content and its metadata make sense."
+  [{:geschichte.content/keys [id size kind] :as entity} offset length]
+  (when-not (and (range-integer? offset) (range-integer? length) (range-integer? size)
+                 (<= offset size) (<= length (- size offset)))
+    (throw (ex-info "Logical content range is outside the file"
+                    {:content id :offset offset :length length :size size})))
+  (when-not (#{:chunks :full :line-delta :git} kind)
+    (throw (ex-info "Unknown content representation" {:content id :kind kind})))
+  (when (= :chunks kind) (range-chunks entity size)))
+
 (defn consume-range-by-id!
   "Pass exactly `length` logical bytes starting at `offset` to `consume!`.
 
@@ -348,14 +360,8 @@
                         entity (or (await (content-entity @snapshot id opts))
                                    (throw (ex-info "Unknown content" {:content id})))
                         size (:geschichte.content/size entity)
-                        _ (when-not (and (range-integer? size) (<= offset size)
-                                         (<= length (- size offset)))
-                            (throw (ex-info "Logical content range is outside the file"
-                                            {:content id :offset offset :length length :size size})))
                         kind (:geschichte.content/kind entity)
-                        _ (when-not (#{:chunks :full :line-delta :git} kind)
-                            (throw (ex-info "Unknown content representation" {:content id :kind kind})))
-                        chunks (when (= :chunks kind) (range-chunks entity size))
+                        chunks (checked-range entity offset length)
                         end (+ offset length)]
                     (when (pos? length)
                       (if (= :chunks kind)
@@ -389,11 +395,9 @@
      chunk at a time. Checks what `consume-range-by-id!` checks."
      ^InputStream [conn id offset length]
      (let [conn (atom @conn)
-           {:geschichte.content/keys [size kind] :as entity}
+           {:geschichte.content/keys [kind] :as entity}
            (or (content-entity @conn id) (throw (ex-info "Unknown content" {:content id})))
-           _ (when-not (and (range-integer? offset) (range-integer? length) (<= offset size) (<= length (- size offset)))
-               (throw (ex-info "Logical content range is outside the file"
-                               {:content id :offset offset :length length :size size})))
+           chunks (checked-range entity offset length)
            end (+ (long offset) (long length))
            ;; Functions that read one part each.
            remaining (volatile!
@@ -401,7 +405,7 @@
                         (zero? (long length)) nil
                         (= :chunks kind)
                         (for [{:geschichte.chunk/keys [index payload] start :geschichte.chunk/offset known :geschichte.chunk/size}
-                              (range-chunks entity size)
+                              chunks
                               :when (and (< (long start) end) (> (+ (long start) (long known)) (long offset)))]
                           (fn []
                             (let [value ^bytes (checked-payload conn payload execution/default-opts)

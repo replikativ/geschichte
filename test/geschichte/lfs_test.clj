@@ -183,6 +183,15 @@
          (map (fn [path] (into {} (filter val) (#'server/route nil path)))
               ["/ada/info/lfs/project/info/refs" "/ada.git/info/lfs/objects/batch"]))))
 
+(deftest nothing-is-read-of-the-body-of-a-stranger
+  (let [read? (atom false)
+        body (proxy [java.io.InputStream] [] (read ([] (reset! read? true) -1) ([_] (reset! read? true) -1) ([_ _ _] (reset! read? true) -1)))
+        asked {:request-method :post :uri "/ada/app.git/info/lfs/objects/batch" :headers {} :body body}
+        answer (fn [options] (:status ((server/handler (merge {:open (constantly nil) :principal (constantly nil)} options)) asked)))]
+    (is (= 401 (answer {:may? (constantly false) :lfs (constantly nil)})))
+    (is (= 404 (answer {:may? (constantly true)})) "nor without Git LFS")
+    (is (not @read?))))
+
 (deftest files-over-http
   (with-server
     (fn [_ {:keys [port] :as running} ada bob]
