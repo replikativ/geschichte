@@ -152,6 +152,10 @@
   "Object bytes gathered before they are stored as one pack."
   (* 16 1024 1024))
 
+(def ^:private chunk-bytes
+  "About what the description of a chunk of a large file takes in a batch."
+  1024)
+
 (defn- pending-commits
   "Commits without a stored Git counterpart, ancestors first."
   [conn stored-oid commit-id]
@@ -200,7 +204,7 @@
                            ;; last read the pack catalog.
                            (when (store/object object-store oid) oid))))
         flush! (fn []
-                 (when (or (seq (:objects @batch)) (seq (:commits @batch)))
+                 (when (some (comp seq @batch) [:objects :commits :tx-data])
                    (store/persist-graph! object-store (dissoc @batch :bytes))
                    (vreset! batch nothing)))
         add! (fn [type ^bytes payload]
@@ -220,11 +224,15 @@
           (let [oid (or (:geschichte.content/blob-oid (content/stored @conn id))
                         (content/blob-oid (atom db) id))]
             (when-not (store/stored? object-store oid)
-              (vswap! batch update :tx-data
-                      (fn [tx-data]
-                        (conj (if (seq tx-data) tx-data (schema/missing-git-content (d/schema @conn)))
-                              [:db.fn/call content/ensure-tx
-                               (assoc entity :geschichte.content/blob-oid oid)]))))
+              (vswap! batch
+                      (fn [{:keys [tx-data] :as batch}]
+                        (-> batch
+                            (assoc :tx-data
+                                   (conj (if (seq tx-data) tx-data (schema/missing-git-content (d/schema @conn)))
+                                         [:db.fn/call content/ensure-tx
+                                          (assoc entity :geschichte.content/blob-oid oid)]))
+                            (update :bytes + (* chunk-bytes (count (:geschichte.content/chunks entity)))))))
+              (when (> (:bytes @batch) batch-bytes) (flush!)))
             oid))
         blob! (fn [db id]
                 (or (@blob-oids id)

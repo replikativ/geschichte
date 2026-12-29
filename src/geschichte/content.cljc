@@ -25,12 +25,13 @@
   #?(:clj (:require [geschichte.macros :refer [async+sync]]
                     [is.simm.partial-cps.async :refer [async]]
                     [clojure.java.io :as io]))
-  #?(:clj (:import [java.io File FileInputStream FilterInputStream InputStream OutputStream]
+  #?(:clj (:import [java.io ByteArrayInputStream File FileInputStream FilterInputStream InputStream OutputStream
+                    SequenceInputStream]
                    [java.nio ByteBuffer]
                    [java.nio.charset CharacterCodingException CodingErrorAction
                     StandardCharsets]
-                   [java.security MessageDigest]
-                   [java.util Arrays])))
+                   [java.security DigestInputStream MessageDigest]
+                   [java.util Arrays Enumeration])))
 
 (def default-options
   {:max-delta-depth 8
@@ -266,12 +267,24 @@
 
 #?(:clj
    (defn blob-oid
-     "The id of the content `id` as a Git blob, reading one chunk at a time."
+     "The id as a Git blob of the content `id`, which is stored in chunks. Reads one of
+     them at a time. Throws if together they are not that content: Git would take
+     whatever they are."
      [conn id]
-     (let [{:geschichte.content/keys [size blob-oid]} (info conn id)]
+     (let [{:geschichte.content/keys [size blob-oid] :as entity} (info conn id)]
        (or blob-oid
-           (let [^MessageDigest digest (git-object/digest :sha1 :blob size)]
-             (consume-by-id! conn id #(do (.update digest ^bytes %) nil))
+           (let [^MessageDigest digest (git-object/digest :sha1 :blob size)
+                 values (.iterator ^Iterable
+                         (eduction (map #(ByteArrayInputStream.
+                                          (checked-payload conn (:geschichte.chunk/payload %) execution/default-opts)))
+                                   (ordered-chunks entity)))
+                 in (DigestInputStream. (SequenceInputStream. (reify Enumeration
+                                                                (hasMoreElements [_] (.hasNext values))
+                                                                (nextElement [_] (.next values))))
+                                        digest)
+                 actual (blob/blob-id in)]
+             (when-not (= id actual)
+               (throw (ex-info "Reconstructed content hash mismatch" {:expected id :actual actual})))
              (git-object/bytes->hex (.digest digest)))))))
 
 (defn- range-integer? [value]

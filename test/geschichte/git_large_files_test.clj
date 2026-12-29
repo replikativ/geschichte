@@ -247,6 +247,31 @@
             (serving conn (fn [url directory]
                             (is (thrown? clojure.lang.ExceptionInfo (git directory "clone" "-q" url "clone")))))))))))
 
+(deftest chunks-in-a-wrong-order-get-no-git-id
+  (with-repository
+    (fn [conn]
+      (let [value (noise 100000 24)
+            content (do (commit! conn "video" value) (content-of conn "video"))
+            [one two] (d/q '[:find [?chunk ...] :in $ ?id [?index ...]
+                             :where [?content :geschichte.content/id ?id] [?content :geschichte.content/chunks ?chunk]
+                             [?chunk :geschichte.chunk/index ?index]] @conn content [0 1])
+            index #(:geschichte.chunk/index (d/entity @conn %))]
+        (is (= (object/object-id :blob value) (content/blob-oid conn content)))
+        (d/transact conn [{:db/id one :geschichte.chunk/index (index two)} {:db/id two :geschichte.chunk/index (index one)}])
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"hash mismatch" (content/blob-oid conn content)))))))
+
+(deftest a-long-history-of-large-files-is-stored-in-batches
+  (with-repository
+    (fn [conn]
+      (let [values (mapv #(noise 30000 (+ 30 %)) (range 8))
+            transactions (atom 0) persist store/persist-graph!]
+        (run! #(commit! conn "video" %) values)
+        (with-redefs-fn {#'project/batch-bytes 8192
+                         #'store/persist-graph! (fn [& args] (swap! transactions inc) (apply persist args))}
+          #(persist! conn (:geschichte.commit/id (repo/head-commit conn))))
+        (is (< 1 @transactions))
+        (is (same? values (cloned-versions conn "video")))))))
+
 (deftest a-file-with-very-many-chunks
   (with-repository
     (fn [conn]
