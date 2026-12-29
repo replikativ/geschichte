@@ -79,6 +79,9 @@
             (is (not (in-files? directory one 170000)))
             (is (nil? (store/open-stream files oid)))
             (is (= ::store/erased (failure #(put! files one)) (failure #(put! files one {:oid oid}))))
+            (is (not (in-files? directory one 170000)) "nor does a refused upload leave it")
+            (is (some? (failure #(store/put! files (ByteArrayInputStream. one) 200001 small-chunks))))
+            (is (not (in-files? directory one 170000)) "nor one that broke off")
             (is (nil? (store/erase! files (apply str (repeat 64 "0")))))
             (is (same? two (.readAllBytes (store/open-stream files (:oid other)))) "a file with the same parts stays")
             (is (= #{[oid true] [(:oid other) false]}
@@ -95,6 +98,23 @@
             (try
               (is (not (in-files? directory two 170000)))
               (is (some? (:erased (store/info files (:oid other)))))
+              (finally (store/close! files)))))
+        (testing "what a stopped process left of an erased file goes when the store is opened"
+          (let [files (store/open! config)]
+            (try
+              (with-redefs [d/gc-storage (fn [& _] (throw (ex-info "Stopped" {:type ::stopped})))]
+                (is (= ::stopped (failure #(put! files one)))))
+              (is (in-files? directory one 170000))
+              (finally (store/close! files))))
+          (store/close! (store/open! config))
+          (is (not (in-files? directory one 170000))))
+        (testing "one that is being read stops"
+          (let [files (store/open! config) value (noise 5000 5) {:keys [oid]} (put! files value)]
+            (try
+              (with-open [in (store/open-stream files oid)]
+                (.read in)
+                (store/erase! files oid)
+                (is (= ::store/erased (failure #(.read in)) (failure #(.readAllBytes in)))))
               (finally (store/close! files)))))
         (testing "and one that did not work says so"
           (let [files (store/open! config) {:keys [oid]} (put! files (noise 50000 3))]
@@ -185,6 +205,13 @@
           (is (= [404 422] (map (comp :code :error) (second (batch bob "download" [{:oid nowhere :size 1} (assoc pointer :size 1)])))))
           (is (= 422 (first (batch ada "nonsense" [])) (first (batch ada "upload" [{:oid "../x" :size 1}]))))
           (is (= 404 (:status (request port ada "GET" other)) (:status (request port ada "POST" "/ada/app.git/info/lfs/locks/verify")))))
+        (is (= [422 422 200]
+               (mapv #(:status (request port bob "POST" "/ada/app.git/info/lfs/objects/batch"
+                                        {:body (json/write-value-as-bytes {:operation "download" :objects [pointer] :transfers %})}))
+                     [true ["tus"] ["tus" "basic"]])))
+        (testing "a file that is erased while a download begins"
+          (with-redefs [store/open-stream (fn [& _])]
+            (is (= 410 (:status (request port bob "GET" path))))))
         (testing "an erased file is not there and does not come back"
           (store/erase! (get @(:large (:repositories running)) "ada/app") oid)
           (is (= 410 (:status (request port bob "GET" path)) (:status (request port ada "PUT" path {:body video}))

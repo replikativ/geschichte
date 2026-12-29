@@ -49,6 +49,7 @@
         upload? (= "upload" operation)]
     (cond
       (not (and (#{"upload" "download"} operation) (sequential? objects) (<= (count objects) (long max-objects))
+                (or (nil? transfers) (sequential? transfers))
                 (every? #(and (map? %) (lfs/oid? (:oid %)) (int? (:size %)) (<= 0 (:size %))) objects)))
       (refusal 422 "Not a batch request")
       (and (seq transfers) (not-any? #{"basic"} transfers)) (refusal 422 "Only the basic transfer is supported")
@@ -85,11 +86,14 @@
         {:keys [size erased]} (when store (store/info store oid))
         found (when (and size (not erased)) (asked-range (get headers "range") size))
         [from to] (if (vector? found) found [0 (dec (long (or size 0)))])
-        length (inc (- (long to) (long from)))]
+        length (inc (- (long to) (long from)))
+        body (when (and size (not erased) (not= :invalid found)) (store/open-stream store oid from length))]
     (cond
       erased (refusal 410 geschichte.lfs.http/erased)
       (nil? size) (refusal 404 missing)
       (= :invalid found) (refusal 416 "The file has no such part" {"Content-Range" (str "bytes */" size)})
+      ;; Since it was looked up.
+      (nil? body) (refusal 410 geschichte.lfs.http/erased)
       :else
       {:status (if found 206 200)
        ;; Contents of others must not run in the browser as if they were ours.
@@ -97,7 +101,7 @@
                          "X-Content-Type-Options" "nosniff" "Accept-Ranges" "bytes" "Content-Length" (str length)
                          "Cache-Control" "private, no-cache" "ETag" (str "\"" oid "\"")}
                   found (assoc "Content-Range" (str "bytes " from "-" to "/" size)))
-       :body (or (store/open-stream store oid from length) (InputStream/nullInputStream))})))
+       :body body})))
 
 (defn- upload! [{:keys [store max-file-bytes]} {:keys [headers ^InputStream body]} oid]
   (let [size (some->> (get headers "content-length") (re-matches #"\d{1,18}") parse-long)]
