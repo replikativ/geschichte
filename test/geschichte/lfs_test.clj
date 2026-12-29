@@ -130,6 +130,9 @@
             (try
               (with-redefs [d/gc-storage (fn [& _] nil)]
                 (is (= ::store/not-erased (failure #(store/erase! files oid)))))
+              (is (in-files? directory (noise 50000 3) 40000))
+              (put! files (noise 5000 6))
+              (is (not (in-files? directory (noise 50000 3) 40000)) "the next upload tries again")
               (is (some? (:erased (store/erase! files oid))))
               (finally (store/close! files)))))))))
 

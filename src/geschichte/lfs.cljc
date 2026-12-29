@@ -23,7 +23,7 @@
   "The `:oid` and `:size` that the text of a file points to, or nil if it is no
   pointer."
   [text]
-  (when (and (<= (count text) max-pointer-bytes) (str/starts-with? text (str "version " version "\n")))
+  (when (and (<= (count text) max-pointer-bytes) (= (str "version " version) (first (str/split-lines text))))
     (let [{:strs [oid size]} (into {} (map #(let [[k v] (str/split % #" " 2)] [k v])) (str/split-lines text))
           [_ oid] (re-matches #"sha256:([0-9a-f]{64})" (or oid ""))]
       (when (and oid (re-matches #"0|[1-9][0-9]{0,15}" (or size "")))

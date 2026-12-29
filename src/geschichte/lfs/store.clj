@@ -102,7 +102,7 @@
   (when (seq (remains @conn))
     (let [lock (.writeLock lock)]
       (when (.tryLock lock)
-        (try (if @failed (sweep! store) (retract-remains! conn))
+        (try (if (or @failed (seq (d/datoms @conn :aevt :geschichte.lfs/erasing))) (sweep! store) (retract-remains! conn))
              (finally (.unlock lock)))))))
 
 (defn- put-tx [db oid content size]
