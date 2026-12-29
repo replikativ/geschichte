@@ -54,12 +54,16 @@
         [[path {:mode (mode-long mode)
                 ::repo/read-content
                 (fn []
-                  (let [{bytes :payload pack :geschichte.git.object/pack}
-                        (stored-metadata object-store oid :blob opts)]
-                    (budget/charge! (:import-budget opts) :checkout-bytes (alength ^bytes bytes))
-                    (cond-> {:bytes bytes}
-                      (not (:copy-contents? opts))
-                      (assoc :git {:oid oid :pack (:geschichte.git.pack/id pack)}))))}]]))))
+                  (let [{:geschichte.git.object/keys [content size]} (store/object object-store oid)]
+                    (if content
+                      (do (budget/charge! (:import-budget opts) :checkout-bytes size)
+                          {:content content :size size})
+                      (let [{bytes :payload pack :geschichte.git.object/pack}
+                            (stored-metadata object-store oid :blob opts)]
+                        (budget/charge! (:import-budget opts) :checkout-bytes (alength ^bytes bytes))
+                        (cond-> {:bytes bytes}
+                          (not (:copy-contents? opts))
+                          (assoc :git {:oid oid :pack (:geschichte.git.pack/id pack)}))))))}]]))))
 
 (defn- tree-files
   ([object-store tree-oid object-format opts]

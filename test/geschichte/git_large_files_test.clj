@@ -14,9 +14,13 @@
             [geschichte.git.object :as object]
             [geschichte.git.pack-write :as pack-write]
             [geschichte.git.project :as project]
+            [geschichte.git.reachable :as reachable]
+            [geschichte.git.receive-pack-server :as receive-pack]
             [geschichte.git.store :as store]
+            [geschichte.git.transfer :as transfer]
             [geschichte.query :as query]
             [geschichte.repo :as repo]
+            [geschichte.store.blob :as payload]
             [geschichte.workspace :as workspace]
             [konserve.core :as k])
   (:import [java.io ByteArrayInputStream ByteArrayOutputStream]
@@ -190,6 +194,80 @@
         (is (same? [value] (cloned-versions conn "copy")))
         (repo/write! conn "again" value small-chunks)
         (is (= chunks (chunk-count conn id)) "is not stored again")))))
+
+(defn- copy-commit!
+  "Copy the commit `id` of `source`, projected to Git, and point `branch` of `conn` at it."
+  [conn source id branch]
+  (let [tip (persist! source id)]
+    (with-open [from (store/open source) to (store/open conn)]
+      (let [{:keys [oids known?]} (reachable/missing from [tip] [])
+            copied (transfer/copy! to from oids {:known known?})
+            update {:ref (str "refs/heads/" branch) :old nil :new tip}]
+        (is (= [update] (:updates (receive-pack/update-refs! to [update]))))
+        copied))))
+
+(defn- reading
+  "What `f` returns, and the size of the largest payload that it read or wrote."
+  [f]
+  (let [largest (atom 0)
+        note (fn [^bytes value] (when value (swap! largest max (alength value))) value)
+        [get-bytes assemble transact] [payload/get-bytes @#'store/assemble content/transact-content!]]
+    [(with-redefs-fn {#'payload/get-bytes (fn [& args] (note (apply get-bytes args)))
+                      #'store/assemble (fn [& args] (doto (apply assemble args) (-> :payload note)))
+                      #'content/transact-content! (fn [conn value & more] (note value) (apply transact conn value more))}
+       f)
+     @largest]))
+
+(deftest a-large-file-moves-between-branches-of-a-store
+  (with-repository
+    (fn [conn]
+      (commit! conn "note" (object/utf8 "small"))
+      (let [one (noise 200000 41) two (joined one (noise 300 42))]
+        (with-workspace
+          conn "work"
+          (fn [work]
+            (commit! work "video" one)
+            (let [id (commit! work "video" two)
+                  chunks (chunk-count work (content-of work "video"))
+                  [[copied id] largest]
+                  (reading (fn []
+                             (let [copied (copy-commit! conn work id "proposal")
+                                   id (get (repo/refs conn) "refs/heads/proposal")]
+                               (repo/fast-forward! conn id)
+                               [copied id])))]
+              (is (= 2 (:shared copied)))
+              (is (<= largest 32768) "only chunks are read, and nothing is written whole")
+              (is (= chunks (chunk-count conn (content-of conn "video"))))
+              (is (= (sort (map :geschichte.chunk/payload (:geschichte.content/chunks (content/stored @work (content-of work "video")))))
+                     (sort (map :geschichte.chunk/payload (:geschichte.content/chunks (content/stored @conn (content-of conn "video")))))))
+              (is (Arrays/equals ^bytes two ^bytes (repo/read-at conn id "video"))))))
+        (is (< (packed-bytes conn) 5000))
+        (is (same? [one two] (cloned-versions conn "video")))))))
+
+(deftest a-large-file-moves-to-another-store
+  (with-repository
+    (fn [conn]
+      (with-repository
+        (fn [other]
+          (let [value (noise 200000 43) id (commit! other "video" value)]
+            (is (= 0 (:shared (copy-commit! conn other id "main"))))
+            (is (same? [value] (cloned-versions conn "video")))))))))
+
+(deftest an-old-large-file-is-restored-without-reading-it
+  (with-repository
+    (fn [conn]
+      (let [value (noise 200000 44) content (do (commit! conn "video" value) (content-of conn "video"))]
+        (with-workspace
+          conn "work"
+          (fn [work]
+            ;; As a branch that was made before the file was.
+            (let [db @work]
+              (repo/remove! work "video")
+              (d/transact work [[:db/retractEntity [:geschichte.content/id content]]])
+              (is (nil? (content/stored @work content)))
+              (let [[_ largest] (reading #(repo/ensure-tree-content! work {"video" {:content content :size 200000}} (constantly db)))]
+                (is (= 0 largest))))
+            (is (Arrays/equals ^bytes value ^bytes (content/read-by-id work content)))))))))
 
 (deftest git-changes-a-large-file
   (with-repository
