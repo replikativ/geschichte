@@ -13,7 +13,7 @@
   [destination source located]
   (let [db @(:conn source) conn (:conn destination)]
     (d/transact conn
-                (into (schema/missing-git-content (d/schema @conn))
+                (into (schema/missing-git-content (schema/installed @conn))
                       (map (fn [{:geschichte.git.object/keys [content]}]
                              [:db.fn/call content/ensure-tx (content/chunked-tx (content/stored db content))]))
                       (vals located)))

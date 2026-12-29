@@ -5,6 +5,7 @@
   (:refer-clojure :exclude [await])
   (:require [datahike.api :as d]
             [datahike.store :as store]
+            [geschichte.schema :as schema]
             [is.simm.partial-cps.async :refer [await]])
   #?(:cljs (:require-macros [is.simm.partial-cps.async :refer [async]])
      :clj (:require [is.simm.partial-cps.async :refer [async]])))
@@ -71,7 +72,7 @@
   "Extend a commit pull pattern with the later-added identity attributes `db`
   has. Pulling an attribute the schema lacks would throw."
   [db pattern]
-  (let [installed (d/schema db)]
+  (let [installed (schema/installed db)]
     (cond-> pattern
       (contains? installed :geschichte.commit/committer)
       (conj :geschichte.commit/committer)
@@ -91,25 +92,31 @@
                            %)))
     commit))
 
+(defn- commit-pattern [db]
+  (with-commit-identity db
+    [:geschichte.commit/id
+     :geschichte.commit/snapshot
+     :geschichte.commit/message
+     :geschichte.commit/author
+     :geschichte.commit/time
+     :geschichte.commit/git-oid
+     {:geschichte.commit/parents [:geschichte.commit/id]}]))
+
 (defn- commit-pull [db]
-  (list 'pull '?commit
-        (with-commit-identity db
-          [:geschichte.commit/id
-           :geschichte.commit/snapshot
-           :geschichte.commit/message
-           :geschichte.commit/author
-           :geschichte.commit/time
-           :geschichte.commit/git-oid
-           {:geschichte.commit/parents [:geschichte.commit/id]}])))
+  (list 'pull '?commit (commit-pattern db)))
 
 (defn commit
   "One commit's metadata. A merge lists its first parent first when recorded."
   ([db id] (commit db id nil))
   ([db id opts]
-   (view [:find (commit-pull db) '.
-          :in '$ '?id
-          :where '[?commit :geschichte.commit/id ?id]]
-         [db id] opts ordered-parents)))
+   (if (false? (:sync? opts))
+     (view [:find (commit-pull db) '.
+            :in '$ '?id
+            :where '[?commit :geschichte.commit/id ?id]]
+           [db id] opts ordered-parents)
+     ;; Asked for often. One index lookup is far cheaper than planning a query.
+     (when-let [eid (when id (:e (first (d/datoms db :avet :geschichte.commit/id id))))]
+       (ordered-parents (d/pull db (commit-pattern db) eid))))))
 
 (defn commits
   "All logical commit metadata currently catalogued in this workspace."
@@ -171,7 +178,7 @@
   with an entry for each side that has the file. Empty without such a merge."
   ([db] (unmerged db nil))
   ([db opts]
-   (if (contains? (d/schema db) :geschichte.unmerged/path)
+   (if (contains? (schema/installed db) :geschichte.unmerged/path)
      (let [side [:geschichte.stage/size :geschichte.stage/mode
                  {:geschichte.stage/content [:geschichte.content/id]}]]
        (view [:find (list 'pull '?entry [:geschichte.unmerged/path
@@ -203,7 +210,7 @@
   "The pull `pattern` for content, extended by what Git calls it and where in Git
   it is stored if `db` knows that."
   [db pattern]
-  (let [installed (d/schema db)]
+  (let [installed (schema/installed db)]
     (cond-> pattern
       (contains? installed :geschichte.content/git-oid)
       (conj :geschichte.content/git-oid {:geschichte.content/git-pack [:geschichte.git.pack/id]})

@@ -202,7 +202,7 @@
       (try
         (when (some #(% (:config @conn)) [:keep-history? :commit-graph?])
           (throw (ex-info "A store of large files must keep no history" {})))
-        (when-let [missing (seq (remove (comp (d/schema @conn) :db/ident) (concat schema/schema attributes)))]
+        (when-let [missing (seq (remove (comp (schema/installed @conn) :db/ident) (concat schema/schema attributes)))]
           (d/transact conn (vec missing)))
         (when (seq (remains @conn)) (sweep! store))
         store

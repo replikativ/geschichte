@@ -280,7 +280,7 @@
   `:geschichte.content/blob-oid`. Also all of them, whatever commit or pack needs
   them."
   [source target]
-  (let [named #(when (contains? (d/schema %) :geschichte.content/blob-oid)
+  (let [named #(when (contains? (schema/installed %) :geschichte.content/blob-oid)
                  (d/q '[:find ?id ?oid
                         :where [?content :geschichte.content/blob-oid ?oid]
                         [?content :geschichte.content/id ?id]] %))
@@ -327,9 +327,9 @@
                         (:geschichte.commit/committer-time %)
                         (:geschichte.commit/first-parent %))
                    copied-commits)
-         (schema/missing-commit-identity (d/schema target)))
+         (schema/missing-commit-identity (schema/installed target)))
        (when (or git? (some :geschichte.content/blob-oid copied-content))
-         (schema/missing-git-content (d/schema target)))
+         (schema/missing-git-content (schema/installed target)))
        (when git?
          (missing-packs source target))
        ;; Establish identities before any base/parent lookup refs resolve.

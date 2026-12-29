@@ -147,7 +147,7 @@
       known
       (reset! manifest {:basis basis
                         :packs (into (vec (captured-packs db nil)) unpublished)
-                        :chunked (if (contains? (d/schema db) :geschichte.content/blob-oid)
+                        :chunked (if (contains? (schema/installed db) :geschichte.content/blob-oid)
                                    (into #{} (map :v) (d/datoms db :aevt :geschichte.content/blob-oid))
                                    #{})}))))
 
@@ -212,7 +212,7 @@
   "The blob `oid` if it is a large file made here, by its `:content`. That is what
   has its chunks, see `:geschichte.content/blob-oid`."
   [db oid]
-  (when (contains? (d/schema db) :geschichte.content/blob-oid)
+  (when (contains? (schema/installed db) :geschichte.content/blob-oid)
     (when-let [eid (:e (first (d/datoms db :avet :geschichte.content/blob-oid oid)))]
       (let [{:geschichte.content/keys [id size]} (d/pull db [:geschichte.content/id :geschichte.content/size] eid)]
         {:geschichte.git.object/oid oid
@@ -598,7 +598,7 @@
         _ (when (and refs? verify-refs) (verify-refs with-pack (keep :oid refs)))
         refs-tx (when refs? (ref-tx-data remote refs (some? verify-refs)))
         tx-data (-> (if (and refs? verify-refs)
-                      (schema/missing-ref-connection (d/schema @conn))
+                      (schema/missing-ref-connection (schema/installed @conn))
                       [])
                     (into pack-tx) (into refs-tx))]
     (budget/check! (:import-budget opts))
@@ -721,7 +721,7 @@
    (let [tx (ref-tx-data remote refs connected?)]
      (when (seq tx)
        (d/transact conn (into (if connected?
-                                (schema/missing-ref-connection (d/schema @conn))
+                                (schema/missing-ref-connection (schema/installed @conn))
                                 [])
                               tx)))
      (count tx))))
@@ -732,7 +732,7 @@
   [conn]
   (let [db @conn
         values (fn [attribute]
-                 (when (contains? (d/schema db) attribute)
+                 (when (contains? (schema/installed db) attribute)
                    (into {} (map (juxt :e :v)) (d/datoms db :aevt attribute))))
         names (values :geschichte.git.ref/name)
         connected (values :geschichte.git.ref/connected)]
@@ -747,7 +747,7 @@
   "Record that everything reachable from the refs in `{name oid}` is stored."
   [conn refs]
   (when (seq refs)
-    (d/transact conn (into (schema/missing-ref-connection (d/schema @conn))
+    (d/transact conn (into (schema/missing-ref-connection (schema/installed @conn))
                            (map (fn [[name oid]]
                                   {:geschichte.git.ref/name name
                                    :geschichte.git.ref/connected oid}))

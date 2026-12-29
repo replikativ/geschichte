@@ -228,7 +228,7 @@
                       (fn [{:keys [tx-data] :as batch}]
                         (-> batch
                             (assoc :tx-data
-                                   (conj (if (seq tx-data) tx-data (schema/missing-git-content (d/schema @conn)))
+                                   (conj (if (seq tx-data) tx-data (schema/missing-git-content (schema/installed @conn)))
                                          [:db.fn/call content/ensure-tx
                                           (assoc entity :geschichte.content/blob-oid oid)]))
                             (update :bytes + (* chunk-bytes (count (:geschichte.content/chunks entity)))))))

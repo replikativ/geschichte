@@ -32,7 +32,8 @@
             [geschichte.git.store :as store]
             [geschichte.git.tree-changes :as tree-changes]
             [geschichte.query :as query]
-            [geschichte.repo :as repo])
+            [geschichte.repo :as repo]
+            [geschichte.schema :as repository-schema])
   (:import [java.math MathContext]
            [java.util HashMap HashSet LinkedHashMap]
            [java.util.concurrent Callable ExecutionException Executors ExecutorService Future ThreadFactory]))
@@ -707,7 +708,7 @@
    (let [db @conn
          ref (or ref (query/current-ref db))
          wanted (tags (options->readers opts))
-         {:code.ref/keys [commit readers]} (when (:code.ref/layout (d/schema db)) (d/entity db [:code.ref/name ref]))]
+         {:code.ref/keys [commit readers]} (when (:code.ref/layout (repository-schema/installed db)) (d/entity db [:code.ref/name ref]))]
      (boolean (and commit
                    (:geschichte.commit/git-oid commit)
                    (= (:geschichte.commit/id commit)
@@ -736,7 +737,7 @@
 (defn install!
   "Add the attributes of the index to a repository that lacks them."
   [conn]
-  (when-not (every? (d/schema @conn) (map :db/ident schema))
+  (when-not (every? (repository-schema/installed @conn) (map :db/ident schema))
     (d/transact conn schema))
   (add-listings! conn)
   nil)
