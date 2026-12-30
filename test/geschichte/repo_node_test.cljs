@@ -144,9 +144,20 @@
                                (<! (take-cps (repo/prepare-commit conn {:message "No change"}))))]
                      (is (:noop? noop))
                      (is (= [] (repo/prepared-commit-tx @conn noop)))))
+                 (let [input (bytes/utf8 "initial")
+                       before @conn
+                       {:keys [index stage!]} (bridge/unwrap-result
+                                               (<! (take-cps (repo/plan-files conn {"new.txt" input} {:message "Plan"}))))]
+                   (aset input 0 0)
+                   (is (identical? before @conn))
+                   (is (contains? index "new.txt"))
+                   (let [plan (bridge/unwrap-result (<! (take-cps (stage! conn))))
+                         tx (<! (d/transact! conn [[:db.fn/call repo/prepared-commit-tx plan]]))]
+                     (when (instance? js/Error tx) (throw tx))
+                     (is (= "initial" (bytes/decode-utf8 (bridge/unwrap-result (<! (take-cps (repo/read conn "new.txt")))))))))
                  (let [commit! (fn [files] (take-cps (repo/commit-files! conn files {:message "Files" :basis (:geschichte.commit/id (repo/head-commit conn))})))
                        commit (bridge/unwrap-result
-                               (<! (commit! {"a.txt" (bytes/utf8 "a") "b.txt" (bytes/utf8 "b") "wiki/brief.md" nil})))]
+                               (<! (commit! {"a.txt" (bytes/utf8 "a") "b.txt" (bytes/utf8 "b") "wiki/brief.md" nil "new.txt" nil})))]
                    (is (= (:geschichte.commit/id commit) (:geschichte.commit/id (repo/head-commit conn))))
                    (is (= ["a.txt" "b.txt"] (keys (bridge/unwrap-result (<! (take-cps (repo/tree conn :head)))))))
                    (is (= "b" (bytes/decode-utf8 (bridge/unwrap-result (<! (take-cps (repo/read conn "b.txt")))))))

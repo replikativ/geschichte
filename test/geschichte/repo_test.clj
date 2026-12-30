@@ -311,6 +311,40 @@
           (is (repo/commit-files! conn {"c.md" (->bytes "x") "draft.txt" (->bytes "x")} {:message "m"}))))
       (finally (cleanup f)))))
 
+(deftest planning-files-does-not-stage
+  (let [{:keys [conn cfg] :as f} (fixture)]
+    (try
+      (repo/init! conn)
+      (let [opts {:message "From a snapshot"}
+            before @conn
+            input (->bytes "original")
+            {:keys [index stage!]} (repo/plan-files conn {"a" input} opts)]
+        (aset-byte input 0 (byte 0))
+        (is (identical? before @conn))
+        (is (empty? (workspace/list conn)))
+        (is (nil? (repo/read conn "a")))
+        (workspace/fork! conn "other")
+        (let [other (d/connect (assoc cfg :branch :geschichte.workspace/other))]
+          (try
+            (is (= ::repo/stale-preparation (failure #(stage! other))))
+            (is (nil? (repo/read other "a")))
+            (finally (d/release other))))
+        (let [plan (stage! conn)]
+          (is (= index (repo/index-tree conn)))
+          (is (= "original" (text (repo/read conn "a"))))
+          (is (nil? (repo/head-commit conn)))
+          (d/transact conn [[:db.fn/call repo/prepared-commit-tx plan]])
+          (is (= "original" (text (repo/read-at conn (get-in plan [:commit :geschichte.commit/id]) "a")))))
+        (let [same (repo/plan-files conn {"a" (->bytes "original")} opts)
+              delete (repo/plan-files conn {"a" nil} opts)]
+          (is (:noop? ((:stage! same) conn)))
+          (is (empty? (:index delete)))
+          (repo/set-config! conn "x" "y")
+          (is (= ::repo/stale-preparation (failure #((:stage! same) conn))))
+          (is (= ::repo/stale-preparation (failure #((:stage! delete) conn))))
+          (is (= "original" (text (repo/read conn "a"))))))
+      (finally (cleanup f)))))
+
 (deftest an-interrupted-commit-of-files-leaves-nothing-behind
   (let [{:keys [conn] :as f} (fixture)]
     (try
