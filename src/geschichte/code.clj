@@ -389,12 +389,13 @@
   It gets those of one entity together, but not all entities, as all processors
   take part: most of the time goes into loading the index."
   [db attribute xform]
-  (when-let [{:keys [e]} (first (d/datoms db :aevt attribute))]
+  ;; `in`: the attribute as datoms hold it, which is its id in Datahike 0.9.
+  (when-let [{:keys [e] in :a} (first (d/datoms db :aevt attribute))]
     (let [end (inc (last-eid db))
           size (max 1000 (quot (- end (long e)) (* 4 (.availableProcessors (Runtime/getRuntime)))))]
       (into [] cat
             (on-threads (fn [from]
-                          (into [] (comp (take-while (fn [{:keys [a e]}] (and (= a attribute) (< (long e) (+ (long from) size)))))
+                          (into [] (comp (take-while (fn [{:keys [a e]}] (and (= a in) (< (long e) (+ (long from) size)))))
                                          xform)
                                 (d/seek-datoms db :aevt attribute from)))
                         (range e end size))))))
