@@ -19,7 +19,8 @@
             [geschichte.git.ssh :as ssh]
             [geschichte.git.store :as store]
             [geschichte.merge :as merge]
-            [geschichte.repo :as repo])
+            [geschichte.repo :as repo]
+            [geschichte.workspace :as workspace])
   (:import [java.io ByteArrayInputStream ByteArrayOutputStream IOException InputStream]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
@@ -610,7 +611,7 @@
               (git directory "clone" "-q" url "clone")
               (f conn url (io/file directory "clone"))))))
 
-(defn- workspaces [conn] (remove #{:db} (d/branches conn)))
+(defn- workspaces [conn] (remove #{workspace/canonical-branch} (d/branches conn)))
 
 (deftest a-push-updates-the-repository-and-its-files
   (cloned
@@ -894,9 +895,10 @@
          (testing "but not without --atomic"
            (is (= "*" (first (get-in (push clone "main" "main:topic") [:refs "refs/heads/topic"])))))
          (repo/write! conn "a.txt" (object/utf8 "one")))
-       (let [transactions (:max-tx @conn)]
+       (let [count-of #(or (:tx-count %) (:max-tx %)) ; 0.9 leaves gaps between ids
+             before (count-of @conn)]
          (is (zero? (:exit (push clone "--atomic" "main" "main:refs/tags/t" "main:other" ":topic"))))
-         (is (= 1 (- (:max-tx @conn) transactions))))
+         (is (= 1 (- (count-of @conn) before))))
        (is (= "b" (text-at conn "b")))
        (is (= #{"refs/heads/main" "refs/heads/other" "refs/tags/t"}
               (set (map second (re-seq #"(?m)\t(refs/\S+)$" (served))))))))))

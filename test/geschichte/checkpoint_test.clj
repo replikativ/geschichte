@@ -77,7 +77,7 @@
                    (type-of #(workspace/resolve-checkpoint conn descriptor opts))))
             (is (= ::workspace/invalid-checkpoint-mode
                    (type-of #(workspace/fork-at-checkpoint! conn "bad" descriptor db opts))))))
-        (is (= #{:db} (d/branches conn)))))))
+        (is (= #{workspace/canonical-branch} (d/branches conn)))))))
 
 (deftest existing-destination-is-preserved-and-changed-child-refuses
   (with-repo
@@ -87,7 +87,7 @@
             child (d/connect (assoc cfg :branch branch))]
         (try
           (is (= ::workspace/checkpoint-child-changed
-                 (type-of #(workspace/verify-checkpoint-workspace! db (update @child :max-eid inc) branch))))
+                 (type-of #(workspace/verify-checkpoint-workspace! db (update @child :op-count inc) branch))))
           (is (= ::workspace/checkpoint-child-changed
                  (type-of #(workspace/verify-checkpoint-workspace! db @child "wrong-branch"))))
           (write! child "keep.txt" "existing child")

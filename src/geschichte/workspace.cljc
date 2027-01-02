@@ -10,6 +10,7 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [datahike.api :as d]
+            [datahike.config :as config]
             [datahike.index.audit :as audit]
             [datahike.index.interface :as index]
             [datahike.store :as store]
@@ -25,7 +26,9 @@
   #?(:cljs (:require-macros [geschichte.macros :refer [platform-async]]))
   #?(:clj (:require [geschichte.macros :refer [platform-async]])))
 
-(def canonical-branch :db)
+(def canonical-branch
+  "Datahike's main branch: `:main`, or `:db` before Datahike 0.9."
+  config/*default-db-branch*)
 
 (defn branch-key
   "Return a Datahike branch keyword for a workspace name. Existing keywords
@@ -147,7 +150,7 @@
    A new physical branch identity is intentional; repository data, source
    configuration and index generations must remain exact. No files are read."
   [db child branch]
-  (let [state #(select-keys % [:hash :max-tx :max-eid :op-count :schema :secondary-index-keys])]
+  (let [state #(select-keys % [:hash :max-tx :max-eid :max-t :max-schema-id :op-count :schema :secondary-index-keys])]
     (when-not (and (= (d/commit-id db) (d/commit-id child))
                    (= (state db) (state child))
                    (same-checkpoint-roots? (checkpoint-roots db) (checkpoint-roots child))

@@ -378,13 +378,19 @@
                (when (:moves reader) (remember! [oid path] forms))
                result))))}))
 
+(defn- last-eid
+  "The highest entity id that `db` can hold. Datahike 0.9 counts entities in a
+  partition of its own."
+  ^long [db]
+  (long (or (:max-eid db) (+ 17592186044416 (long (:max-t db))))))
+
 (defn- scan
   "What `xform` makes of all datoms of `attribute`, in order of their entities.
   It gets those of one entity together, but not all entities, as all processors
   take part: most of the time goes into loading the index."
   [db attribute xform]
   (when-let [{:keys [e]} (first (d/datoms db :aevt attribute))]
-    (let [end (inc (long (:max-eid db)))
+    (let [end (inc (last-eid db))
           size (max 1000 (quot (- end (long e)) (* 4 (.availableProcessors (Runtime/getRuntime)))))]
       (into [] cat
             (on-threads (fn [from]
