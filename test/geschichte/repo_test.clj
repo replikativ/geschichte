@@ -265,6 +265,12 @@
 
 (defn- failure [f] (try (f) nil (catch Exception error (:type (ex-data error)))))
 
+(defn- transactions
+  "How many transactions `db` had. Datahike 0.9 counts them, and its transaction
+  ids leave gaps."
+  [db]
+  (or (:tx-count db) (:max-tx db)))
+
 (deftest files-are-committed-in-one-step
   (let [{:keys [conn] :as f} (fixture)]
     (try
@@ -279,10 +285,10 @@
           (d/transact conn [{:geschichte.work/path "a.md" :geschichte.work/mode 33261}])
           (repo/stage! conn ["a.md"])
           (repo/write! conn "docs/b.md" (->bytes "local edit"))
-          (let [before (:max-tx @conn)
+          (let [before (transactions @conn)
                 two (repo/commit-files! conn {"a.md" (->bytes "two") "c.md" (->bytes "two") "gone.md" nil}
                                         {:message "Two" :basis (:geschichte.commit/id one)})]
-            (is (= 2 (- (:max-tx @conn) before)))
+            (is (= 2 (- (transactions @conn) before)))
             (is (= [[:geschichte.commit/id (:geschichte.commit/id one)]] (:geschichte.commit/parents two)))
             (is (= "two" (text (repo/read-at conn (:geschichte.commit/id two) "a.md"))
                    (text (repo/read-at conn (:geschichte.commit/id two) "c.md"))))
@@ -291,9 +297,9 @@
             (is (= {:staged [] :unstaged ["docs/b.md"] :untracked ["draft.txt"]}
                    (select-keys (repo/status conn) [:staged :unstaged :untracked])))))
         (testing "nothing to commit"
-          (let [before (:max-tx @conn)]
+          (let [before (transactions @conn)]
             (is (nil? (repo/commit-files! conn {"a.md" (->bytes "two") "gone.md" nil} {:message "Same"})))
-            (is (= before (:max-tx @conn)))))
+            (is (= before (transactions @conn)))))
         (testing "a file becomes a directory"
           (repo/commit-files! conn {"a.md" nil "a.md/x" (->bytes "x")} {:message "Three"})
           (is (= ["a.md/x" "c.md" "docs/b.md"] (keys (repo/tree conn :head))))
@@ -322,9 +328,9 @@
         (is (= ["a" "b"] (keys (repo/tree conn :head))))
         (repo/prepare-files conn {"a" (->bytes "2") "b" nil "new" (->bytes "2")} opts)
         (repo/write! conn "untracked" (->bytes "3"))
-        (let [before (:max-tx @conn)]
+        (let [before (transactions @conn)]
           (repo/commit-files! conn {"c" (->bytes "c")} opts)
-          (is (= 2 (- (:max-tx @conn) before))))
+          (is (= 2 (- (transactions @conn) before))))
         (is (:clean? (repo/status conn)))
         (is (= {"a" "a" "b" "b" "c" "c"}
                (into {} (map (fn [path] [path (text (repo/read conn path))])) (repo/files conn))))

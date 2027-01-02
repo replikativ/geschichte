@@ -9,7 +9,8 @@
             [clojure.set :as set]
             [clojure.string :as str]
             [geschichte.bytes :as bytes]
-            [geschichte.repo :as repo])
+            [geschichte.repo :as repo]
+            [geschichte.workspace :as workspace])
   (:import [java.nio.file AtomicMoveNotSupportedException Files LinkOption Path
             StandardCopyOption]
            [java.nio.file.attribute BasicFileAttributes PosixFilePermission]
@@ -124,7 +125,9 @@
                (.getParentFile (.getParentFile marker))
                (.getParentFile marker))
         workspace-branch (or (:workspace/branch value)
-                             (:branch config) :db)
+                             (:branch config) workspace/canonical-branch)
+        ;; written with a Datahike whose main branch had that name
+        workspace-branch (if (= :db workspace-branch) workspace/canonical-branch workspace-branch)
         ;; A linked worktree has no store of its own, the checkout it belongs to
         ;; has one.
         canonical-marker (canonical-file
@@ -163,7 +166,7 @@
        (let [marker (marker-file root)]
          (write-marker! root config
                         {:workspace/id (UUID/randomUUID)
-                         :workspace/branch (or (:branch config) :db)
+                         :workspace/branch (or (:branch config) workspace/canonical-branch)
                          :workspace/publication :manual
                          :workspace/canonical-marker (.getPath marker)})
          (read-marker (marker-file root)))))))
