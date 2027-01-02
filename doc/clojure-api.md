@@ -365,6 +365,27 @@ commit, as below. If it stops in between, the files are left staged. An
 application whose repository serves only such commits passes
 `:discard-changes? true`, by which the next one undoes what is left.
 
+For an application that must check permission again before any write,
+`plan-files` computes the prospective index without staging. It takes the
+same arguments as `prepare-files`. Discarding the result leaves no branch,
+payload or transaction. On the JVM an owner can use it like this.
+
+```clojure
+(let [{:keys [index stage!]} (repo/plan-files conn files opts)
+      facts (project files index)]
+  (locking owner
+    (check-permission!)
+    (let [plan (stage! conn)]
+      (d/transact conn [[:db.fn/call publish plan facts]]))))
+```
+
+Here `publish` calls `prepared-commit-tx` as below. Check for a prior
+receipt under the same guard before staging a retry. Every writer to the
+workspace must respect the guard. Staging refuses a changed checkpoint or
+another physical workspace, even for a no-op. The plan copies its input
+bytes and keeps a database value alive in memory. It cannot protect history
+from collection. Use it promptly and keep the connection open.
+
 ## Atomic publication with application receipts
 
 `prepare-commit` captures one immutable repository DB after staging. It returns

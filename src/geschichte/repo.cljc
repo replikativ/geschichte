@@ -820,32 +820,33 @@
               (await (content/transact-content! conn value base-id (constantly []))))
             (await (transact-data conn tx-data)))))
 
-(defn prepare-files
-  "Write and stage `files`, a map from paths to their new bytes, nil to delete
-   one, and prepare a commit of just these changes on the current branch. On the
-   JVM this takes a single transaction, and none if nothing changes. Returns the
-   plan for `prepared-commit-tx`, as `prepare-commit` does, of which this takes
-   the options, and
+(defn- stage-plan! [db values tx-data opts deferred? conn]
+  (platform-async
+   (let [live @conn]
+     (when (and deferred?
+                (not (and (= (publication-workspace db) (publication-workspace live))
+                          (= (d/commit-id db) (d/commit-id live))
+                          (= (:max-tx db) (:max-tx live)))))
+       (throw (ex-info "The workspace changed before staging" {:type ::stale-preparation})))
+     (when (seq tx-data)
+       (await (transact-with-contents! conn values (into [[:db.fn/call unchanged-tx db]] tx-data))))
+     (await (prepare-commit conn (dissoc opts :basis :discard-changes?))))))
 
-     :basis             the id of the commit that `files` are meant for, nil for
-                        an unborn branch. Another head is refused with
-                        `::stale-basis`.
-     :discard-changes?  for a repository whose working tree and index serve only
-                        such commits: other changes in them, which an interrupted
-                        one has left, are undone. Without it, changes to other
-                        files stay in the working tree, and those in the index
-                        are refused with `::staged-changes`.
-
-   A file keeps its mode. The bytes replace local changes to the same file."
-  [conn files {:keys [basis message amend? discard-changes?] :as opts}]
+(defn- file-plan
+  [conn files {:keys [basis message amend? discard-changes?] :as opts} deferred?]
   (platform-async
    (let [db @conn
+         conn (atom db)
          _ (check-preparation! db message amend?)
          head-id (:geschichte.commit/id (head-commit conn))
          _ (when (and (contains? opts :basis) (not= basis head-id))
              (throw (ex-info "The branch has another head than the files are meant for"
                              {:type ::stale-basis :basis basis :head head-id})))
-         named (mapv (fn [[path value]] [(normalize-path path) value]) files)
+         named (mapv (fn [[path value]] [(normalize-path path)
+                                         (if (and deferred? value)
+                                           #?(:clj (aclone ^bytes value)
+                                              :cljs (js/Uint8Array. value))
+                                           value)]) files)
          files (into (sorted-map) named)
          _ (when-not (= (count named) (count files))
              (throw (ex-info "Two names of the same file" {:paths (mapv first named)})))
@@ -877,14 +878,45 @@
                           (work-entry-tx % entry)
                           [:db/retractEntity [:geschichte.work/path %]])
                        written))]
-     (when (seq tx-data)
-       (await (transact-with-contents!
-               conn
-               (vec (for [path (distinct (concat staged written))
-                          :let [value (get files path)] :when value]
-                      {:value value :base-id (:content (get head path))}))
-               (into [[:db.fn/call unchanged-tx db]] tx-data))))
-     (await (prepare-commit conn (dissoc opts :basis :discard-changes?))))))
+     (let [values (vec (for [path (distinct (concat staged written))
+                             :let [value (get files path)] :when value]
+                         {:value value :base-id (:content (get head path))}))]
+       {:index new-index :head head-id
+        :stage! (partial stage-plan! db values (vec tx-data) opts deferred?)}))))
+
+(defn plan-files
+  "Read-only part of prepare-files. Returns the prospective :index, the old
+   :head and a short-lived :stage! function. No payload, branch or transaction
+   is written. Bytes are copied. Discard the plan to abandon it.
+
+   Call (stage! conn) under the workspace owner's write guard, on the same
+   checkpoint and workspace. It returns the same plan as prepare-files.
+   Keep the guard through publication with prepared-commit-tx. A plan grants
+   no authority and retains no GC root."
+  [conn files opts]
+  (file-plan conn files opts true))
+
+(defn prepare-files
+  "Write and stage `files`, a map from paths to their new bytes, nil to delete
+   one, and prepare a commit of just these changes on the current branch. On the
+   JVM this takes a single transaction, and none if nothing changes. Returns the
+   plan for `prepared-commit-tx`, as `prepare-commit` does, of which this takes
+   the options, and
+
+     :basis             the id of the commit that `files` are meant for, nil for
+                        an unborn branch. Another head is refused with
+                        `::stale-basis`.
+     :discard-changes?  for a repository whose working tree and index serve only
+                        such commits: other changes in them, which an interrupted
+                        one has left, are undone. Without it, changes to other
+                        files stay in the working tree, and those in the index
+                        are refused with `::staged-changes`.
+
+   A file keeps its mode. The bytes replace local changes to the same file."
+  [conn files opts]
+  (platform-async
+   (let [{:keys [stage!]} (await (file-plan conn files opts false))]
+     (await (stage! conn)))))
 
 (defn commit-files!
   "Commit `files`, a map from paths to their new bytes, nil to delete one. Takes
